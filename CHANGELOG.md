@@ -6,7 +6,7 @@
 - zensim 0.3.0: the preview profiles require `legacy-models`, off by default; their scores are unchanged (`aab05bd1`).
 - zensim 0.3.0: remove the development-only `LegacyA` profile and its revision-1 372-feature MLP serving path (`7c2bf29c`, `788918cd`).
 - zensim 0.3.0: `compute_hdr` feeds the cube-root front end at 203 cd/m²; HDR scores change (`0b596aa0`).
-- zensim 0.3.0: research profiles `E` and `ECodec` are withdrawn; `codec_target()` returns `A` (`fdce4ac2`).
+- zensim 0.3.0: research profiles `E` and `ECodec` are withdrawn; `ZensimProfile::B` (`zensim-b`, `RefMoments2`) ships as the fast `codec_target()` profile while `latest()` returns `A`.
 <!-- Breaking changes that ship together in the next major (or minor for 0.x).
      Persist across patch releases. Only clear when the breaking release ships. -->
 - zensim 0.3.0: `ZensimProfile::A` is the adopted general model (the earlier development `A` was renamed
@@ -43,8 +43,8 @@
 - `ZensimProfile::A` (`zensim-a`, returned by `latest()`): the general-purpose model adopted on 2026-11-04, with
   full-resolution chroma inputs, trained with the human-rating legs narrowed to TID2013 and MDID
   and continued on the JPEG AIC-2026 public training set with rehearsal (`docs/PROFILES.md`).
-- Canonical profile string parsing via `FromStr`, including `zensim-a`.
-- `ZensimProfile::codec_target()`: selects the adopted `A` model for codec-quality targets.
+- Canonical profile string parsing via `FromStr`, including `zensim-a` and `zensim-b`.
+- `ZensimProfile::B` (`zensim-b`, returned by `ZensimProfile::codec_target()`): fast 288-input certified-monotone `RefMoments2` (`UltraFastRefUnifiedS4`) codec-tuning model (`weights/zensim_b_d1_2026-11-28.bin`, `8,293 B`) with `v4x`/`v4` AVX-512, `v3` AVX2, `neon` ARM64, `wasm128`, and `scalar` SIMD kernels, `WarmRefMoments2` cached-reference scoring (`1.484` `bc` blurs/px, `0`-ULP cold/warm/thread parity, zero-allocation `ZensimScratch` reuse), multi-scale `compute_with_diffmap` / `compute_with_ref_and_diffmap_linear_planar`, `203 cd/m²` cube-root `compute_hdr`, and `enough::Stop` cancellation (`docs/PROFILES.md`, `benchmarks/zensim_b_speed_2026-11-28.md`).
 - `Zensim::with_max_pixels` / `max_pixels` and `ZensimError::ImageTooLarge`: a pixel-count cap for untrusted input.
 - `Zensim::with_stop`, `ZensimError::Cancelled` and the `Stop`, `StopReason`, `Unstoppable` re-exports from `enough`.
 - `ZensimError::ModelLoadFailed`, `ModelForwardFailed`, `UnsupportedPixelFormat`, `FeatureWeightsLengthMismatch`.

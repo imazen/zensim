@@ -1072,6 +1072,9 @@ impl Zensim {
         source: &impl ImageSource,
         distorted: &impl ImageSource,
     ) -> Result<ZensimResult, ZensimError> {
+        if self.profile == ZensimProfile::B {
+            return crate::moments2::compute_b(self, source, distorted, self.parallel_now());
+        }
         let params = self.profile.params();
         validate_pair(source, distorted)?;
         check_within_max_pixels(source.width(), source.height(), self.max_pixels)?;
@@ -1111,6 +1114,15 @@ impl Zensim {
         // Sub-64px sources are reflect-padded inside `PrecomputedReference::new`
         // (matching the buffered path), so no 8px floor here.
         check_within_max_pixels(source.width(), source.height(), self.max_pixels)?;
+        if self.profile == ZensimProfile::B {
+            let warm = crate::moments2::precompute_b_reference(source);
+            return Ok(crate::streaming::PrecomputedReference::from_b_ref(
+                warm,
+                source.width(),
+                source.height(),
+                config_from_params(params, self.parallel_now()).revision(),
+            ));
+        }
         Ok(crate::streaming::PrecomputedReference::new(
             source,
             params.num_scales,
@@ -1228,6 +1240,27 @@ impl Zensim {
         // built on a reflect-padded source).
         validate_ref_match(precomputed, distorted)?;
         check_within_max_pixels(distorted.width(), distorted.height(), self.max_pixels)?;
+        if self.profile == ZensimProfile::B {
+            let warm = precomputed
+                .b_ref
+                .as_deref()
+                .ok_or(ZensimError::ModelLoadFailed {
+                    reason: "reference cache pyramid family differs from scorer; precompute with this profile",
+                })?;
+            let mut scratch = crate::moments2::WarmBScratch::default();
+            return crate::moments2::compute_b_with_ref_into(
+                self,
+                warm,
+                distorted,
+                &mut scratch,
+                self.parallel_now(),
+            );
+        }
+        if precomputed.b_ref.is_some() {
+            return Err(ZensimError::ModelLoadFailed {
+                reason: "reference cache pyramid family differs from scorer; precompute with this profile",
+            });
+        }
         // The precomputed reference was built via `precompute_reference`,
         // which already rejected HDR — so only check the distorted side
         // here. Symmetry across the call path is preserved.
@@ -1270,12 +1303,33 @@ impl Zensim {
         let params = self.profile.params();
         if distorted.width() == 0
             || distorted.height() == 0
-            || (distorted.width() < 8 || distorted.height() < 8)
+            || (self.profile != ZensimProfile::B
+                && (distorted.width() < 8 || distorted.height() < 8))
         {
             return Err(ZensimError::ImageTooSmall);
         }
         validate_ref_match(precomputed, distorted)?;
         check_within_max_pixels(distorted.width(), distorted.height(), self.max_pixels)?;
+        if self.profile == ZensimProfile::B {
+            let warm = precomputed
+                .b_ref
+                .as_deref()
+                .ok_or(ZensimError::ModelLoadFailed {
+                    reason: "reference cache pyramid family differs from scorer; precompute with this profile",
+                })?;
+            return crate::moments2::compute_b_with_ref_into(
+                self,
+                warm,
+                distorted,
+                &mut scratch.b_scratch,
+                self.parallel_now(),
+            );
+        }
+        if precomputed.b_ref.is_some() {
+            return Err(ZensimError::ModelLoadFailed {
+                reason: "reference cache pyramid family differs from scorer; precompute with this profile",
+            });
+        }
         let config = config_from_params(params, self.parallel_now());
         validate_cached_revision(precomputed, config.revision())?;
         let (ow, oh) = (distorted.width(), distorted.height());
@@ -1378,6 +1432,17 @@ impl Zensim {
                 return Err(ZensimError::InvalidDataLength);
             }
         }
+        if self.profile == ZensimProfile::B {
+            let warm = crate::moments2::precompute_b_reference_linear_planar(
+                planes, width, height, stride,
+            );
+            return Ok(crate::streaming::PrecomputedReference::from_b_ref(
+                warm,
+                width,
+                height,
+                config_from_params(params, self.parallel_now()).revision(),
+            ));
+        }
         Ok(crate::streaming::PrecomputedReference::from_linear_planar(
             planes,
             width,
@@ -1399,6 +1464,9 @@ impl Zensim {
         source: &impl ImageSource,
         distorted: &impl ImageSource,
     ) -> Result<ZensimResult, ZensimError> {
+        if self.profile == ZensimProfile::B {
+            return crate::moments2::compute_b(self, source, distorted, self.parallel_now());
+        }
         let params = self.profile.params();
         validate_pair(source, distorted)?;
         let mut config = config_from_params(params, self.parallel_now());
@@ -1465,6 +1533,15 @@ impl Zensim {
         distorted: &impl ImageSource,
         encoding: HdrEncoding,
     ) -> Result<ZensimResult, ZensimError> {
+        if self.profile == ZensimProfile::B {
+            return crate::moments2::compute_b_hdr(
+                self,
+                source,
+                distorted,
+                encoding,
+                self.parallel_now(),
+            );
+        }
         let params = self.profile.params();
         validate_pair(source, distorted)?;
         let config = config_from_params(params, self.parallel_now());

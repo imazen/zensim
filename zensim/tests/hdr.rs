@@ -105,13 +105,15 @@ fn sdr_pixel_formats_are_refused() {
     let _token = lock_token_testing();
     let px = vec![128u8; 64 * 64 * 3];
     let img = StridedBytes::try_new(&px, 64, 64, 64 * 3, PixelFormat::Srgb8Rgb).unwrap();
-    let err = Zensim::new(ZensimProfile::A)
-        .compute_hdr(&img, &img, HdrEncoding::Linear)
-        .unwrap_err();
-    assert!(
-        matches!(err, ZensimError::UnsupportedPixelFormat),
-        "{err:?}"
-    );
+    for profile in [ZensimProfile::A, ZensimProfile::B] {
+        let err = Zensim::new(profile)
+            .compute_hdr(&img, &img, HdrEncoding::Linear)
+            .unwrap_err();
+        assert!(
+            matches!(err, ZensimError::UnsupportedPixelFormat),
+            "{profile}: {err:?}"
+        );
+    }
 }
 
 /// Scores were captured through the research BakeScorer, never through this port.
@@ -214,20 +216,91 @@ fn a_hdr_at_reference_white_is_continuous_with_sdr() {
         };
         let hs = linear(bytemuck::cast_slice(&ns));
         let hd = linear(bytemuck::cast_slice(&nd));
-        for parallel in [false, true] {
-            let z = Zensim::new(ZensimProfile::A).with_parallel(parallel);
-            let sdr = z.compute(&src, &dst).unwrap().score();
-            let hdr = z
-                .compute_hdr(&hs, &hd, HdrEncoding::Linear)
-                .unwrap()
-                .score();
-            let gap = (hdr - sdr).abs();
-            max_gap = max_gap.max(gap);
-            assert!(
-                gap <= 1e-3,
-                "{id} parallel={parallel}: SDR={sdr:.17} HDR={hdr:.17} gap={gap:.17}"
-            );
+        for profile in [ZensimProfile::A, ZensimProfile::B] {
+            for parallel in [false, true] {
+                let z = Zensim::new(profile).with_parallel(parallel);
+                let sdr = z.compute(&src, &dst).unwrap().score();
+                let hdr = z
+                    .compute_hdr(&hs, &hd, HdrEncoding::Linear)
+                    .unwrap()
+                    .score();
+                let gap = (hdr - sdr).abs();
+                max_gap = max_gap.max(gap);
+                assert!(
+                    gap <= 1e-3,
+                    "{profile} {id} parallel={parallel}: SDR={sdr:.17} HDR={hdr:.17} gap={gap:.17}"
+                );
+            }
         }
     }
-    println!("203 cd/m² continuity: 28 comparisons, max absolute gap {max_gap:.17}");
+    println!("203 cd/m² continuity: 56 comparisons, max absolute gap {max_gap:.17}");
+}
+
+#[test]
+fn b_hdr_scores_agree_across_threads_and_tiers() {
+    let _token = lock_token_testing();
+    for c in hdr_cases()
+        .iter()
+        .filter(|c| c.width == 64 && c.height == 64 && !c.parallel)
+    {
+        let format = if c.srgb16 {
+            PixelFormat::Srgb16Rgba
+        } else {
+            PixelFormat::LinearF32Rgba
+        };
+        let primaries = if c.bt2020 {
+            ColorPrimaries::Bt2020
+        } else {
+            ColorPrimaries::Srgb
+        };
+        let (src, src_stride) = gen_hdr_image(c, false);
+        let (dst, dst_stride) = gen_hdr_image(c, true);
+        let src = StridedBytes::try_with_alpha_mode(
+            &src,
+            c.width,
+            c.height,
+            src_stride,
+            format,
+            AlphaMode::Opaque,
+        )
+        .unwrap()
+        .with_color_primaries(primaries);
+        let dst = StridedBytes::try_with_alpha_mode(
+            &dst,
+            c.width,
+            c.height,
+            dst_stride,
+            format,
+            AlphaMode::Opaque,
+        )
+        .unwrap()
+        .with_color_primaries(primaries);
+        let enc = encoding(c);
+        let s1 = Zensim::new(ZensimProfile::B)
+            .with_parallel(false)
+            .compute_hdr(&src, &dst, enc)
+            .unwrap()
+            .score();
+        let sm = Zensim::new(ZensimProfile::B)
+            .with_parallel(true)
+            .compute_hdr(&src, &dst, enc)
+            .unwrap()
+            .score();
+        assert_eq!(s1.to_bits(), sm.to_bits(), "B HDR thread mismatch on {c:?}");
+        let mut ran = 0usize;
+        let report = for_each_token_permutation(CompileTimePolicy::Warn, |perm| {
+            ran += 1;
+            let st = Zensim::new(ZensimProfile::B)
+                .with_parallel(false)
+                .compute_hdr(&src, &dst, enc)
+                .unwrap()
+                .score();
+            assert!(
+                (st - s1).abs() <= 1e-4 * s1.abs().max(1.0),
+                "{} {perm:?}: B HDR score {st} vs {s1}",
+                c.enc_name
+            );
+        });
+        assert!(ran > 0, "no tier ran: {report:?}");
+    }
 }

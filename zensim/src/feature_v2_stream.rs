@@ -1111,7 +1111,7 @@ impl<'a, S: ImageSource, D: ImageSource> StripPlaneProducer<'a, S, D> {
 /// `Linear`, code values for `Pq`/`Hlg`; alpha ignored, Opaque required)
 /// and `Srgb16Rgba` (u16 code values normalized by 65535 — `Pq`/`Hlg`
 /// code-value containers like cICP-spliced 16-bit PNG).
-fn hdr_source_row_to_nits(
+pub(crate) fn hdr_source_row_to_nits(
     src: &impl ImageSource,
     y: usize,
     encoding: HdrEncoding,

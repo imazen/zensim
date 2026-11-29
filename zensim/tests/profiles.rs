@@ -36,6 +36,7 @@ fn score(profile: ZensimProfile, p: &SplitPair) -> f64 {
 fn by_name(name: &str) -> ZensimProfile {
     match name {
         "A" => ZensimProfile::A,
+        "B" => ZensimProfile::B,
         #[cfg(feature = "legacy-models")]
         "PreviewV0_1" => ZensimProfile::PreviewV0_1,
         #[cfg(feature = "legacy-models")]
@@ -60,6 +61,20 @@ const GOLDEN: &[(&str, &str, u64)] = &[
     ("A", "31x17-text-shift", 0x40562d2f88e71244),
     ("A", "512x384-photo-blocks", 0x404dcd8ed6bee9bc),
     ("A", "1024x768-photo-noise", 0x404a54e9256bcb0f),
+    ("B", "64x64-photo-noise", 0x40520ca0160a382b),
+    ("B", "64x64-edges-blur", 0x40155ad8fcf25914),
+    ("B", "65x63-text-blocks", 0xc030dc109dccf911),
+    ("B", "128x96-photo-posterize", 0x4051ab0887af148a),
+    ("B", "200x150-edges-shift", 0x4056f265a41df11b),
+    ("B", "200x150-photo-blur", 0x4051746e868ccac4),
+    ("B", "256x256-text-noise", 0x4054b18c0b9e661e),
+    ("B", "256x256-photo-pixels", 0x4058f85b1c4ea0f8),
+    ("B", "333x251-edges-blocks", 0xc04d4a10622fd04c),
+    ("B", "333x251-photo-identity", 0x4059000000000000),
+    ("B", "16x16-photo-noise", 0x4053aa554046a852),
+    ("B", "31x17-text-shift", 0x40559ffe6912644c),
+    ("B", "512x384-photo-blocks", 0x4050538c2bbf62b9),
+    ("B", "1024x768-photo-noise", 0x404ee88f9c8e42a8),
     #[cfg(feature = "legacy-models")]
     ("PreviewV0_2", "64x64-photo-noise", 0x4053c2809278bdab),
     #[cfg(feature = "legacy-models")]
@@ -100,11 +115,22 @@ fn golden_scores_match_the_research_reference() {
     for &(name, id, bits) in GOLDEN {
         let want = f64::from_bits(bits);
         let got = score(by_name(name), &pair(id));
-        let exact = cfg!(target_arch = "x86_64") && name == "A";
+        let has_avx512_b = {
+            #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+            {
+                <archmage::X64V4Token as archmage::SimdToken>::summon().is_some()
+            }
+            #[cfg(not(all(target_arch = "x86_64", feature = "avx512")))]
+            {
+                false
+            }
+        };
+        let exact = (cfg!(target_arch = "x86_64") && name == "A") || (has_avx512_b && name == "B");
+        let tol = if name == "B" { 1e-4 } else { 1e-6 };
         let ok = if exact {
             got.to_bits() == bits
         } else {
-            (got - want).abs() <= 1e-6 * want.abs().max(1.0)
+            (got - want).abs() <= tol * want.abs().max(1.0)
         };
         if !ok {
             failures.push(format!("{name} {id}: got {got:.17} want {want:.17}"));
@@ -123,6 +149,7 @@ fn identical_images_score_100() {
     let _token = archmage::testing::lock_token_testing();
     let cases = [
         "A",
+        "B",
         #[cfg(feature = "legacy-models")]
         "PreviewV0_1",
         #[cfg(feature = "legacy-models")]
@@ -140,7 +167,7 @@ fn identical_images_score_100() {
     }
 }
 
-/// Stronger damage of the same kind never scores higher (the revision-7 models are
+/// Stronger damage of the same kind never scores higher (the monotone models are
 /// monotone in every damage input by construction).
 #[test]
 fn more_noise_never_scores_higher() {
@@ -155,8 +182,7 @@ fn more_noise_never_scores_higher() {
             (state % 3) as i32 - 1
         })
         .collect();
-    {
-        let profile = ZensimProfile::A;
+    for profile in [ZensimProfile::A, ZensimProfile::B] {
         let mut last = f64::INFINITY;
         let cases = [0, 1, 2, 4, 8, 16, 32];
         for amp in cases {
@@ -203,6 +229,21 @@ fn rev7_scores_are_identical_across_simd_tiers() {
             );
         }
     }
+    {
+        let profile = ZensimProfile::B;
+        let mut scores = Vec::new();
+        let report = for_each_token_permutation(CompileTimePolicy::Warn, |perm| {
+            scores.push((perm.label.clone(), score(profile, &p)));
+        });
+        assert!(!scores.is_empty(), "no tier ran: {report:?}");
+        let first = scores[0].1;
+        for (label, s) in &scores {
+            assert!(
+                (*s - first).abs() <= 1e-4 * first.abs().max(1.0),
+                "{profile}: tier {label} scored {s}, first tier {first}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -211,8 +252,7 @@ fn rev7_scores_are_identical_across_thread_settings() {
     let p = pair("1024x768-edges-noise");
     let src = RgbSlice::new(bytemuck::cast_slice(&p.src), p.width, p.height);
     let dst = RgbSlice::new(bytemuck::cast_slice(&p.dst), p.width, p.height);
-    {
-        let profile = ZensimProfile::A;
+    for profile in [ZensimProfile::A, ZensimProfile::B] {
         let parallel = Zensim::new(profile)
             .with_parallel(true)
             .compute(&src, &dst)
@@ -245,7 +285,11 @@ fn all_features_agree_with_compute_on_every_slot_compute_fills() {
         let src = RgbSlice::new(bytemuck::cast_slice(&p.src), p.width, p.height);
         let dst = RgbSlice::new(bytemuck::cast_slice(&p.dst), p.width, p.height);
         #[cfg(feature = "legacy-models")]
-        let cases = [ZensimProfile::A, ZensimProfile::PreviewV0_2];
+        let cases = [
+            ZensimProfile::A,
+            ZensimProfile::B,
+            ZensimProfile::PreviewV0_2,
+        ];
         for profile in cases {
             let z = Zensim::new(profile);
             let served = z.compute(&src, &dst).unwrap();
@@ -268,19 +312,21 @@ fn all_features_agree_with_compute_on_every_slot_compute_fills() {
 }
 
 #[test]
-fn latest_and_codec_target_select_the_rev7_profiles() {
+fn latest_and_codec_target_select_the_shipped_profiles() {
     assert_eq!(ZensimProfile::latest(), ZensimProfile::A);
-    assert_eq!(ZensimProfile::codec_target(), ZensimProfile::A);
+    assert_eq!(ZensimProfile::codec_target(), ZensimProfile::B);
     assert_eq!(ZensimProfile::A.name(), "zensim-a");
+    assert_eq!(ZensimProfile::B.name(), "zensim-b");
 }
 
-/// Canonical names select A and, when enabled, the optional previews.
+/// Canonical names select A, B, and, when enabled, the optional previews.
 /// Withdrawn development and research names fail parsing.
 #[test]
 fn canonical_names_select_the_shipped_models() {
     let _token = archmage::testing::lock_token_testing();
     let cases = [
         ZensimProfile::A,
+        ZensimProfile::B,
         #[cfg(feature = "legacy-models")]
         ZensimProfile::PreviewV0_1,
         #[cfg(feature = "legacy-models")]
@@ -290,7 +336,9 @@ fn canonical_names_select_the_shipped_models() {
         assert_eq!(profile.to_string().parse(), Ok(profile));
     }
     assert_eq!("zensim-a".parse(), Ok(ZensimProfile::A));
+    assert_eq!("zensim-b".parse(), Ok(ZensimProfile::B));
     assert!("zensim-legacy-a".parse::<ZensimProfile>().is_err());
+    assert!("zensim-b-hdr".parse::<ZensimProfile>().is_err());
     assert!("zensim-f".parse::<ZensimProfile>().is_err());
     assert!("zensim-e".parse::<ZensimProfile>().is_err());
     assert!("zensim-e-codec".parse::<ZensimProfile>().is_err());

@@ -8,7 +8,8 @@ the record for the revision-7 models is
 
 | Public profile | Research / development name | Status |
 |---|---|---|
-| `A` (`zensim-a`) | research `F`, `mixF3` (zensimx adoption record, 2026-11-04) | Adopted general model; `latest()` and `codec_target()` |
+| `A` (`zensim-a`) | research `F`, `mixF3` (zensimx adoption record, 2026-11-04) | Adopted general model; `latest()` |
+| `B` (`zensim-b`) | `RefMoments2` / `ultrafast-D1` (2026-11-28) | Adopted fast codec-target model; `codec_target()` |
 
 The published 0.2.7 API had only `PreviewV0_1` and `PreviewV0_2`; neither is renamed.
 Research names stay unchanged.
@@ -16,6 +17,7 @@ Research names stay unchanged.
 | Profile | Bake | SHA-256 | Features |
 |---|---|---|---|
 | `A` | `weights/rev7_mix_h128_2026-11-03.bin` | `d5e2a56db35c32620d9f9d9c19ba3bc78bd8fea2b8cd933cde8447428d85e62a` | 492 revision-7 damage features (with full-resolution chroma) + 492 fragility products |
+| `B` | `weights/zensim_b_d1_2026-11-28.bin` | `f3af0b7bc11a8e10773a32ff8de553ea8495398f94ef4c50ca4b2acde8369af6` | 144 `RefMoments2` damage features + 144 scale-fragility products (`288` `fx2` inputs) |
 
 The revision-7 research models `E` and `ECodec` stay in [imazen/zensimx](https://github.com/imazen/zensimx) and are not published.
 
@@ -66,6 +68,36 @@ against its 0.70 bar; the JPEG XL loop shows no byte cost from it.
 **Bake preparation.** The shipped file is the evaluated seed-0 artifact (packed bake SHA-256
 `185f43f7…`) with the training-provenance and sampler-statistics entries removed; SHA-256 `d5e2a56d…`. The stripped
 copy scored identically on all 1,386 surface and pair rows of the split parity run of 2026-11-04.
+
+## The fast codec-target model (`B`)
+
+**What it is.** `B` (`zensim-b`, returned by `ZensimProfile::codec_target()`) pairs the 4-scale
+streaming `RefMoments2` (`UltraFastRefUnifiedS4`) extractor with an `8.1 KB` (`8,293 B`)
+certified-monotone ZNPR v3 MLP and a 21-knot PCHIP output calibration spline anchored to exact
+`100.0` identity (`fx2` layout: `144` base damage features + `144` scale-fragility products =
+`288` inputs). On scales `0..1`, `B` runs a luma-only (`Y`) 2-moment `[ac, bc]` `11×11`
+reflect-101 box ring (`0` second-moment `x²` blurs, `0` `sqrt`) plus a zero-ring cross-channel
+luma-masked (`k_y = 2.0`) `2×2` Walsh-Hadamard / Haar `(HV, D)` chroma extractor on `X, B` fused
+into the `2×2` downsample; on coarse scales `2..3`, it runs a 3-channel `X, Y, B` 2-moment box
+ring. It was trained on the `mixF3` multi-corpus recipe (SafeSyn + CID22 teacher + BAPPS +
+TID2013/MDID human legs + codec rehearsal) without reading any held-out benchmark split.
+
+**Cached-reference encoder loops.** `Zensim::precompute_reference` (and
+`precompute_reference_linear_planar`) builds a dedicated `WarmRefMoments2` cache storing
+reference `[ac]` means, `sa_proxy`, and scales `0..1` Haar `(ha, va, da, ymask)` planes without
+allocating `A`'s pyramid planes. Subsequent `compute_with_ref` / `compute_with_ref_into` calls run
+only `1.484` `bc` blurs per pixel (`0`-ULP bit-identical to cold `compute` and across thread
+counts), reusing `ZensimScratch` across candidate iterations with zero steady-state heap
+allocations. Multi-scale steering maps (`compute_with_diffmap`, `compute_with_ref_and_diffmap`,
+`compute_with_ref_and_diffmap_linear_planar`) and anchored `203 cd/m²` cube-root `compute_hdr`
+are supported across all hardware SIMD tiers (`v4x`/`v4` AVX-512, `v3` AVX2, `neon` ARM64,
+`wasm128`, and `scalar`).
+
+**Codec-dial verification.** Across multi-codec quality ladders (`JPEG`, `WebP`, `JPEG XL`,
+`AVIF`), `B` achieves `2.45%` rate-ladder inversions (vs `2.56%` for `A`), `144 / 144` (`100%`)
+monotone near-identity step probes (`q90→q95→q98→q100`), and `0.43` / `0.30` `SSIMULACRA2` error
+in 3-step secant quality-targeting loops on `JPEG XL` / `AVIF` (vs `0.46` / `0.32` for `A`), at a
+fraction of `A`'s latency and working-set memory (`benchmarks/zensim_b_speed_2026-11-28.md`).
 
 ## SDR color scope
 

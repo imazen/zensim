@@ -23,12 +23,19 @@ candidates against one reference with `precompute_reference` and `compute_with_r
 
 | Profile | Name | Use |
 |---|---|---|
-| `A` (`latest()`, `codec_target()`) | `zensim-a` | General purpose, the default: compression, noise, blur, colour and contrast changes |
+| `A` (`latest()`) | `zensim-a` | General purpose, the default: compression, noise, blur, colour and contrast changes |
+| `B` (`codec_target()`) | `zensim-b` | Fast codec-tuning dial: 2-moment luma + `2×2` Haar chroma with cached-reference candidate scoring |
 
 `A` uses a network constrained to be monotone in its multi-scale SSIM, edge,
-detail-loss and high-frequency damage features in XYB. This does not guarantee
-correct ordering of every distorted-image pair. Severe damage can score below 0. Scores are bit-identical across x86 SIMD tiers and thread counts.
-Training data and evaluation details: [docs/PROFILES.md](docs/PROFILES.md). How it works and how it was
+detail-loss and high-frequency damage features in XYB. `B` uses an ultra-fast
+288-input monotone network (`RefMoments2`: 2-moment luma on scales `0..1`,
+full-resolution luma-masked `2×2` Haar chroma on `X, B`, and 3-channel 2-moment
+summaries on scales `2..3`) whose `PrecomputedReference` caches reference
+moments and Haar coefficients so candidate scoring runs `1.484` box blurs per
+pixel (`0`-ULP bit-identical to cold `compute` and across thread counts).
+Neither guarantees correct ordering of every distorted-image pair; severe damage
+can score below 0.
+Training data and evaluation details: [docs/PROFILES.md](docs/PROFILES.md). How `A` works and how it was
 built: [docs/MODEL_A_REPORT.md](docs/MODEL_A_REPORT.md).
 Explore its features, score response and weights in the browser: [imazen.github.io/zensim](https://imazen.github.io/zensim/).
 Evaluations, scatter diagnostics and runtime benchmarks: [imazen.github.io/zensim/evaluations.html](https://imazen.github.io/zensim/evaluations.html).
