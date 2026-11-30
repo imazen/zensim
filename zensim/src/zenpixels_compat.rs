@@ -213,13 +213,13 @@ fn map_format(
     fmt: &ZpPixelFormat,
     allow_premultiplied: bool,
 ) -> Result<(PixelFormat, AlphaMode, ColorPrimaries, bool), IngressFailure> {
-    if fmt.layout.packing != BitPacking::Full {
+    if fmt.layout().packing() != BitPacking::Full {
         return Err(IngressFailure::Unsupported(
             "bit-packed pixel layouts are not supported",
         ));
     }
 
-    let (primaries, transfer, range, alpha, white) = match fmt.color {
+    let (primaries, transfer, range, alpha, white) = match *fmt.color() {
         ColorSpace::Rgb {
             primaries,
             transfer,
@@ -282,7 +282,7 @@ fn map_format(
     }
 
     let (pixel_format, alpha_mode, is_premul) =
-        match (fmt.layout.sample, fmt.layout.order, transfer) {
+        match (fmt.layout().sample(), fmt.layout().order(), transfer) {
             (SampleType::U8, ChannelOrder::Rgb, Transfer::Srgb) => match alpha {
                 ZpAlpha::None => (PixelFormat::Srgb8Rgb, AlphaMode::Opaque, false),
                 _ => {
@@ -535,7 +535,8 @@ mod tests {
                 alpha: ZpAlpha::Opaque,
                 white: None,
             },
-        );
+        )
+        .unwrap();
         assert!(map_format(&fmt, true).is_err());
     }
 
@@ -550,7 +551,8 @@ mod tests {
                 alpha: ZpAlpha::None,
                 white: None,
             },
-        );
+        )
+        .unwrap();
         assert!(map_format(&fmt, true).is_err());
     }
 
@@ -565,7 +567,8 @@ mod tests {
                 alpha: ZpAlpha::None,
                 white: None,
             },
-        );
+        )
+        .unwrap();
         assert!(map_format(&fmt, true).is_err());
     }
 
@@ -580,7 +583,8 @@ mod tests {
                 alpha: ZpAlpha::Opaque,
                 white: Some(DiffuseWhite::BT2408),
             },
-        );
+        )
+        .unwrap();
         assert!(map_format(&fmt, true).is_err());
     }
 
@@ -600,7 +604,8 @@ mod tests {
                 alpha: ZpAlpha::Straight,
                 white: None,
             },
-        );
+        )
+        .unwrap();
         let (_, _, primaries, _) = map_format(&fmt, true).unwrap();
         assert_eq!(primaries, ColorPrimaries::DisplayP3);
     }
@@ -615,10 +620,10 @@ mod tests {
 
         let hdr_view = PixelView::new(&data, 4, 4, 12, &formats::RGB8_SRGB)
             .unwrap()
-            .with_hdr(HdrMetadata {
-                content_light_level: Some(ContentLightLevel::new(1000, 400)),
-                mastering: None,
-            });
+            .with_hdr(HdrMetadata::new(
+                Some(ContentLightLevel::new(1000, 400)),
+                None,
+            ));
         assert!(ZenpixelsSource::try_from_view(&hdr_view).is_err());
     }
 

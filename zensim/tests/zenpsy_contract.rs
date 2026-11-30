@@ -286,7 +286,8 @@ fn identity_handles_x_padding_zero_alpha_and_opaque_vs_straight() {
             alpha: ZpAlpha::Opaque,
             white: None,
         },
-    );
+    )
+    .unwrap();
     let v_opaque = PixelView::new(&semi, w, h, w as usize * 4, &opaque_fmt).unwrap();
     let v_straight = PixelView::new(&semi, w, h, w as usize * 4, &formats::RGBA8_SRGB).unwrap();
     let cold_mixed = score(&mut z, &v_opaque, &v_straight, EvalOpts::new()).unwrap();
@@ -640,7 +641,8 @@ fn strict_sdr_ingress_rejects_unsupported_inputs() {
             alpha: ZpAlpha::Premultiplied,
             white: None,
         },
-    );
+    )
+    .unwrap();
     let premul = PixelView::new(&rgba, 16, 16, 16 * 4, &premul_fmt).unwrap();
     let err = score(&mut z, &premul, &premul, EvalOpts::new()).unwrap_err();
     assert_eq!(err.error().kind(), ErrorKind::UnsupportedInput);
@@ -651,10 +653,10 @@ fn strict_sdr_ingress_rejects_unsupported_inputs() {
     assert_eq!(err.error().kind(), ErrorKind::UnsupportedInput);
 
     // 3. HDR metadata rejected.
-    let with_hdr = valid.clone().with_hdr(HdrMetadata {
-        content_light_level: Some(ContentLightLevel::new(1000, 400)),
-        mastering: None,
-    });
+    let with_hdr = valid.clone().with_hdr(HdrMetadata::new(
+        Some(ContentLightLevel::new(1000, 400)),
+        None,
+    ));
     let err = score(&mut z, &with_hdr, &with_hdr, EvalOpts::new()).unwrap_err();
     assert_eq!(err.error().kind(), ErrorKind::UnsupportedInput);
 
@@ -669,7 +671,8 @@ fn strict_sdr_ingress_rejects_unsupported_inputs() {
             alpha: ZpAlpha::Opaque,
             white: Some(DiffuseWhite::BT2408),
         },
-    );
+    )
+    .unwrap();
     let white_view = PixelView::from_typed(&f32_px, 16, 16, &white_fmt).unwrap();
     let err = score(&mut z, &white_view, &white_view, EvalOpts::new()).unwrap_err();
     assert_eq!(err.error().kind(), ErrorKind::UnsupportedInput);

@@ -284,7 +284,8 @@ fn premultiplied_matches_straight() {
             alpha: ZpAlpha::Premultiplied,
             white: None,
         },
-    );
+    )
+    .unwrap();
     let p_view = PixelView::new(&premul, 16, 16, 16 * 4, &premul_fmt).unwrap();
     let zp_src = ZenpixelsSource::try_from_view(&p_view).unwrap();
 
@@ -341,7 +342,8 @@ fn hdr_transfer_rejected() {
             alpha: ZpAlpha::Opaque,
             white: None,
         },
-    );
+    )
+    .unwrap();
     let data = vec![0u8; 16 * 16 * 8];
     let view = PixelView::new(&data, 16, 16, 16 * 8, &fmt).unwrap();
     assert!(ZenpixelsSource::try_from_view(&view).is_err());
@@ -375,7 +377,8 @@ fn f32_nan_and_out_of_range_rejected() {
             alpha: ZpAlpha::Opaque,
             white: None,
         },
-    );
+    )
+    .unwrap();
     let mut px_opaque = vec![[0.5f32, 0.25, 0.75, f32::NAN]; 16 * 16];
     let view3 = PixelView::from_typed(&px_opaque, 16, 16, &opaque_fmt).unwrap();
     assert!(ZenpixelsSource::try_from_view(&view3).is_ok());
