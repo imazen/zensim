@@ -28,10 +28,10 @@ linear-srgb = { version = "0.6.7", default-features = false, features = ["std"] 
 enough = { version = "0.4.2", default-features = false, features = ["std"] }
 zenpredict = "0.2.0"
 zenpixels = { version = ">=0.5.0, <0.6.0", default-features = false }
-zenpsy-api = { git = "https://github.com/imazen/zenpixels", rev = "07a9efb91a3e2d1a693db1b0d057377efcd35966", default-features = false }
+zenpsy-api = { git = "https://github.com/imazen/zenpixels", rev = "4cf7e03c8dcf32181dad5bd7212fdd2d3063f2b3", default-features = false }
 codec-corpus = "1.0.3"
 zenbench = { version = "0.1.11", default-features = false }
 zenresize = { version = "0.2.1", default-features = false, features = ["std"] }
 
 [patch.crates-io]
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "07a9efb91a3e2d1a693db1b0d057377efcd35966" }
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "4cf7e03c8dcf32181dad5bd7212fdd2d3063f2b3" }
