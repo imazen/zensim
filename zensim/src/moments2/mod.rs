@@ -1932,7 +1932,12 @@ fn run_warm_walk<K: Moments2Kernels, D: ImageSource + Sync>(
 ) -> Result<(Vec<f64>, [f64; 3]), ZensimError> {
     let g = warm.geometry;
     let ranges = strip_ranges(g[0].width, g[0].height);
-    scratch.ensure_strips(&g, ranges.len());
+    let strip_slots = if cfg!(feature = "threads") && parallel {
+        ranges.len()
+    } else {
+        1
+    };
+    scratch.ensure_strips(&g, strip_slots);
     let dummy_cfg = WarmDiffmapWeights::default();
 
     #[cfg(feature = "threads")]

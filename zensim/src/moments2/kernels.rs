@@ -13,11 +13,18 @@ use archmage::{ScalarToken, arcane};
 #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
 use archmage::{X64V4Token, X64V4xToken};
 use magetypes::simd::{
-    backends::{
-        F32x4Backend, F32x4Convert, F32x8Backend, F32x8Convert, F32x16Backend, F32x16Convert,
-        I32x4Backend, I32x8Backend, I32x16Backend,
-    },
-    generic::{f32x4, f32x8, f32x16},
+    backends::{F32x4Backend, F32x4Convert, I32x4Backend},
+    generic::f32x4,
+};
+#[cfg(target_arch = "x86_64")]
+use magetypes::simd::{
+    backends::{F32x8Backend, F32x8Convert, I32x8Backend},
+    generic::f32x8,
+};
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+use magetypes::simd::{
+    backends::{F32x16Backend, F32x16Convert, I32x16Backend},
+    generic::f32x16,
 };
 
 use super::{
@@ -1584,7 +1591,9 @@ macro_rules! define_row_math {
 }
 
 define_row_math!(RowMath4, 4, f32x4, F32x4Backend, F32x4Convert, I32x4Backend);
+#[cfg(target_arch = "x86_64")]
 define_row_math!(RowMath8, 8, f32x8, F32x8Backend, F32x8Convert, I32x8Backend);
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
 define_row_math!(
     RowMath16,
     16,
