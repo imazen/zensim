@@ -18,6 +18,12 @@
   and inputs smaller than 64 px are reflect-padded, which changes their scores.
 - zensim 0.3.0: minimum Rust version 1.93.
 
+### Serving improvements
+
+- Accept strided planar input through the last visible pixel and reuse one warm B scratch strip for serial scoring.
+- Reduce Rev7 source dispatch and use the canonical scalar kernel for incomplete SIMD edge groups.
+- Add opt-in `GamutMapping::Preserve` for Display P3 and BT.2020 SDR input. Clipping remains the default.
+
 ## Workspace
 
 - Keep feature-plan fixtures identical on 32-bit and 64-bit targets by computing

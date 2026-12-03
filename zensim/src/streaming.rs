@@ -8,7 +8,7 @@ use crate::blur::{
     box_blur_1pass_into, downscale_2x_inplace, fused_blur_h_mu, pyramid_plane_stride,
 };
 use crate::color::{
-    apply_gamut_matrix, composite_linear_f32_rgba, composite_srgb8_bgra_to_linear,
+    apply_sdr_gamut_mapping, composite_linear_f32_rgba, composite_srgb8_bgra_to_linear,
     composite_srgb8_rgba_to_linear, composite_srgb16_rgba_to_linear,
     linear_to_positive_xyb_planar_into,
 };
@@ -890,7 +890,7 @@ pub(crate) fn native_sdr_linear_row(
     }
     if source.color_primaries() != ColorPrimaries::Srgb {
         for pixel in out {
-            apply_gamut_matrix(pixel, source.color_primaries());
+            apply_sdr_gamut_mapping(pixel, source.color_primaries(), source.gamut_mapping());
         }
     }
 }
@@ -1045,6 +1045,8 @@ pub(crate) fn convert_source_to_xyb_into_slices_chunked(
     let opaque = matches!(source.alpha_mode(), AlphaMode::Opaque);
     let primaries = source.color_primaries();
     let need_gamut = primaries != ColorPrimaries::Srgb;
+    let gamut_mapping = source.gamut_mapping();
+    let preserve = need_gamut && gamut_mapping == crate::GamutMapping::Preserve;
 
     #[allow(clippy::type_complexity)]
     let process_chunk =
@@ -1053,26 +1055,16 @@ pub(crate) fn convert_source_to_xyb_into_slices_chunked(
             let row_end = (row_start + chunk_rows).min(height);
             let rows = row_end - row_start;
 
-            // Helper: apply gamut matrix to every pixel in a linear row buffer.
-            #[inline]
-            fn gamut_convert_row(row: &mut [[f32; 3]], primaries: ColorPrimaries) {
-                for px in row.iter_mut() {
-                    apply_gamut_matrix(px, primaries);
+            let gamut_convert_row = |row: &mut [[f32; 3]]| {
+                for pixel in row {
+                    apply_sdr_gamut_mapping(pixel, primaries, gamut_mapping);
                 }
-            }
-
-            // Linear-row → XYB converter for the gamut path. The gamut matrix
-            // clamps to [0, 1], so the SIMD kernel's own input clamp is a no-op.
-            #[inline]
-            fn xyb_row_convert(
-                pixels: &[[f32; 3]],
-                x_out: &mut [f32],
-                y_out: &mut [f32],
-                b_out: &mut [f32],
-                revision: crate::feature_defs::FormulaRevision,
-            ) {
-                linear_to_positive_xyb_planar_into(pixels, x_out, y_out, b_out, revision);
-            }
+            };
+            let xyb_row_convert = if preserve {
+                crate::color::linear_to_positive_xyb_planar_into_unclamped
+            } else {
+                linear_to_positive_xyb_planar_into
+            };
 
             match pixel_format {
                 PixelFormat::Srgb8Rgb => {
@@ -1091,7 +1083,7 @@ pub(crate) fn convert_source_to_xyb_into_slices_chunked(
                                     crate::color::srgb_u8_to_linear(b),
                                 ];
                             }
-                            gamut_convert_row(&mut linear_row[..width], primaries);
+                            gamut_convert_row(&mut linear_row[..width]);
                             let row_offset = (y - row_start) * width;
                             xyb_row_convert(
                                 &linear_row[..width],
@@ -1164,7 +1156,7 @@ pub(crate) fn convert_source_to_xyb_into_slices_chunked(
                                 );
                             }
                             if need_gamut {
-                                gamut_convert_row(&mut linear_row[..width], primaries);
+                                gamut_convert_row(&mut linear_row[..width]);
                             }
                             let row_offset = (y - row_start) * width;
                             xyb_row_convert(
@@ -1220,7 +1212,7 @@ pub(crate) fn convert_source_to_xyb_into_slices_chunked(
                                 );
                             }
                             if need_gamut {
-                                gamut_convert_row(&mut linear_row[..width], primaries);
+                                gamut_convert_row(&mut linear_row[..width]);
                             }
                             let row_offset = (y - row_start) * width;
                             xyb_row_convert(

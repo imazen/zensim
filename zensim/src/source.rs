@@ -104,6 +104,20 @@ impl AlphaMode {
     }
 }
 
+/// Treatment of wide-gamut SDR colors after conversion to linear sRGB.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GamutMapping {
+    /// Clip each converted component to [0, 1] for an sRGB display.
+    #[default]
+    Clip,
+    /// Preserve out-of-range components through the XYB transform.
+    ///
+    /// This can detect codec gamut clipping. The published bakes were
+    /// calibrated using clipped SDR input.
+    Preserve,
+}
+
 /// Zero-copy access to image pixel data, row by row.
 ///
 /// Implementors provide row-level access with arbitrary stride.
@@ -123,6 +137,12 @@ pub trait ImageSource: Sync {
     fn color_primaries(&self) -> ColorPrimaries {
         ColorPrimaries::Srgb
     }
+    /// How this source handles wide-gamut SDR colors. Defaults to clipping.
+    /// Sources with sRGB primaries keep their ordinary conversion.
+    fn gamut_mapping(&self) -> GamutMapping {
+        GamutMapping::Clip
+    }
+
     /// Raw bytes for row `y`. Length must be at least `width() * pixel_format().bytes_per_pixel()`.
     fn row_bytes(&self, y: usize) -> &[u8];
 }
@@ -325,6 +345,7 @@ pub struct StridedBytes<'a> {
     pixel_format: PixelFormat,
     alpha_mode: AlphaMode,
     color_primaries: ColorPrimaries,
+    gamut_mapping: GamutMapping,
 }
 
 impl<'a> StridedBytes<'a> {
@@ -416,6 +437,7 @@ impl<'a> StridedBytes<'a> {
             pixel_format,
             alpha_mode,
             color_primaries: ColorPrimaries::Srgb,
+            gamut_mapping: GamutMapping::Clip,
         })
     }
 
@@ -444,6 +466,11 @@ impl<'a> StridedBytes<'a> {
         self.color_primaries = primaries;
         self
     }
+    /// Set the wide-gamut SDR mapping. The default is [`GamutMapping::Clip`].
+    pub fn with_gamut_mapping(mut self, mapping: GamutMapping) -> Self {
+        self.gamut_mapping = mapping;
+        self
+    }
 }
 
 impl ImageSource for StridedBytes<'_> {
@@ -467,6 +494,10 @@ impl ImageSource for StridedBytes<'_> {
     #[inline]
     fn color_primaries(&self) -> ColorPrimaries {
         self.color_primaries
+    }
+    #[inline]
+    fn gamut_mapping(&self) -> GamutMapping {
+        self.gamut_mapping
     }
     #[inline]
     fn row_bytes(&self, y: usize) -> &[u8] {
@@ -535,6 +566,10 @@ impl<S: ImageSource + ?Sized> ImageSource for SubsetView<'_, S> {
     #[inline]
     fn color_primaries(&self) -> ColorPrimaries {
         self.parent.color_primaries()
+    }
+    #[inline]
+    fn gamut_mapping(&self) -> GamutMapping {
+        self.parent.gamut_mapping()
     }
     #[inline]
     fn row_bytes(&self, y: usize) -> &[u8] {

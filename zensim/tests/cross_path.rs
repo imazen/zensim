@@ -221,3 +221,59 @@ fn planar_diffmap_accepts_last_row_without_padding() {
         ));
     }
 }
+
+#[test]
+fn wide_gamut_preserve_retains_colors_discarded_by_the_srgb_clamp() {
+    use zensim::{ColorPrimaries, GamutMapping};
+    let _token = archmage::testing::lock_token_testing();
+    let (w, h) = (33, 65);
+    for primaries in [ColorPrimaries::DisplayP3, ColorPrimaries::Bt2020] {
+        let src = vec![[255_u8, 0, 0]; w * h];
+        let dst: Vec<_> = (0..w * h)
+            .map(|i| {
+                [
+                    if (i / w + i % w) % 3 == 0 {
+                        237_u8
+                    } else {
+                        255_u8
+                    },
+                    0,
+                    0,
+                ]
+            })
+            .collect();
+        let image = |pixels, mapping| {
+            StridedBytes::with_alpha_mode(
+                pixels,
+                w,
+                h,
+                w * 3,
+                PixelFormat::Srgb8Rgb,
+                AlphaMode::Opaque,
+            )
+            .with_color_primaries(primaries)
+            .with_gamut_mapping(mapping)
+        };
+        let clipped_source = image(bytemuck::cast_slice(&src), GamutMapping::Clip);
+        let clipped_candidate = image(bytemuck::cast_slice(&dst), GamutMapping::Clip);
+        let source = image(bytemuck::cast_slice(&src), GamutMapping::Preserve);
+        let candidate = image(bytemuck::cast_slice(&dst), GamutMapping::Preserve);
+        for profile in [ZensimProfile::A, ZensimProfile::B] {
+            let scorer = Zensim::new(profile).with_parallel(false);
+            assert_eq!(
+                scorer
+                    .compute(&clipped_source, &clipped_candidate)
+                    .unwrap()
+                    .score(),
+                100.0,
+                "{profile:?} {primaries:?}"
+            );
+            let direct = scorer.compute(&source, &candidate).unwrap();
+            assert!(direct.score() < 100.0, "{profile:?} {primaries:?}");
+            let cache = scorer.precompute_reference(&source).unwrap();
+            let warm = scorer.compute_with_ref(&cache, &candidate).unwrap();
+            assert_eq!(direct.score().to_bits(), warm.score().to_bits());
+            assert!(scorer.compute(&clipped_source, &source).unwrap().score() < 100.0);
+        }
+    }
+}

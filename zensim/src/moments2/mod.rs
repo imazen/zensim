@@ -19,7 +19,7 @@ use core::ops::Range;
 use rayon::prelude::*;
 
 use crate::color::{
-    apply_gamut_matrix, composite_srgb8_bgra_to_linear, composite_srgb8_rgba_to_linear,
+    apply_sdr_gamut_mapping, composite_srgb8_bgra_to_linear, composite_srgb8_rgba_to_linear,
     srgb_u8_to_linear,
 };
 use crate::diffmap::{DiffmapOptions, DiffmapResult, DiffmapWeighting};
@@ -303,7 +303,7 @@ fn load_feed_row<K: Moments2Kernels, S: ImageSource>(
                                 srgb_u8_to_linear(g),
                                 srgb_u8_to_linear(b),
                             ];
-                            apply_gamut_matrix(&mut px, primaries);
+                            apply_sdr_gamut_mapping(&mut px, primaries, src.gamut_mapping());
                             *dst = px;
                         }
                         math.color_linear_f32_row(&scratch.lin[..width], out);
@@ -344,7 +344,7 @@ fn load_feed_row<K: Moments2Kernels, S: ImageSource>(
                         }
                         if need_gamut {
                             for px in &mut scratch.lin[..width] {
-                                apply_gamut_matrix(px, primaries);
+                                apply_sdr_gamut_mapping(px, primaries, src.gamut_mapping());
                             }
                         }
                         math.color_linear_f32_row(&scratch.lin[..width], out);
@@ -385,7 +385,7 @@ fn load_feed_row<K: Moments2Kernels, S: ImageSource>(
                         }
                         if need_gamut {
                             for px in &mut scratch.lin[..width] {
-                                apply_gamut_matrix(px, primaries);
+                                apply_sdr_gamut_mapping(px, primaries, src.gamut_mapping());
                             }
                         }
                         math.color_linear_f32_row(&scratch.lin[..width], out);

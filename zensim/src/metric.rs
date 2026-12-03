@@ -1982,7 +1982,10 @@ pub(crate) fn images_byte_identical(
         return false;
     }
     // Different primaries mean different perceptual colors even with identical bytes.
-    if source.color_primaries() != distorted.color_primaries() {
+    if source.color_primaries() != distorted.color_primaries()
+        || (source.color_primaries() != crate::ColorPrimaries::Srgb
+            && source.gamut_mapping() != distorted.gamut_mapping())
+    {
         return false;
     }
     let fmt = source.pixel_format();
@@ -2104,6 +2107,7 @@ pub(crate) struct OwnedImage {
     format: crate::source::PixelFormat,
     alpha: crate::source::AlphaMode,
     primaries: crate::source::ColorPrimaries,
+    gamut_mapping: crate::GamutMapping,
 }
 
 impl ImageSource for OwnedImage {
@@ -2121,6 +2125,9 @@ impl ImageSource for OwnedImage {
     }
     fn color_primaries(&self) -> crate::source::ColorPrimaries {
         self.primaries
+    }
+    fn gamut_mapping(&self) -> crate::GamutMapping {
+        self.gamut_mapping
     }
     fn row_bytes(&self, y: usize) -> &[u8] {
         let stride = self.width * self.format.bytes_per_pixel();
@@ -2172,6 +2179,7 @@ pub(crate) fn reflect_pad_to_size(src: &impl ImageSource, min_dim: usize) -> Own
         format: src.pixel_format(),
         alpha: src.alpha_mode(),
         primaries: src.color_primaries(),
+        gamut_mapping: src.gamut_mapping(),
     }
 }
 
