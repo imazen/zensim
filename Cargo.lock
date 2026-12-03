@@ -1973,15 +1973,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "zenlayout"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad06dbff2936f03a0c9838bb7c1d96962b252598e9a70befd4c6f9b4bd1aa848"
-dependencies = [
- "whereat",
-]
-
-[[package]]
 name = "zenpixels"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2028,9 +2019,9 @@ dependencies = [
 
 [[package]]
 name = "zenresize"
-version = "0.2.1"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5cbc4aa60800aea314f721ed7434926cee4b50311558d8a0e7ceb943add0a438"
+checksum = "0703679da7af627f10429532d0633b3d32fa0fd10d2b48ca94b5fcd0dbfd6e5a"
 dependencies = [
  "archmage",
  "imgref",
@@ -2041,7 +2032,6 @@ dependencies = [
  "safe_unaligned_simd",
  "whereat",
  "zenblend",
- "zenlayout",
  "zenpixels",
 ]
 
