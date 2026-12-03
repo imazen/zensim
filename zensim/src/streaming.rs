@@ -8,7 +8,7 @@ use crate::blur::{
     box_blur_1pass_into, downscale_2x_inplace, fused_blur_h_mu, pyramid_plane_stride,
 };
 use crate::color::{
-    apply_gamut_matrix, composite_linear_f32_rgba, composite_srgb8_bgra_to_linear,
+    apply_sdr_gamut_mapping, composite_linear_f32_rgba, composite_srgb8_bgra_to_linear,
     composite_srgb8_rgba_to_linear, composite_srgb16_rgba_to_linear,
     linear_to_positive_xyb_planar_into,
 };
@@ -76,16 +76,17 @@ pub(crate) fn downscale_3_planes(
     w: usize,
     h: usize,
     parallel: bool,
+    revision: crate::feature_defs::FormulaRevision,
 ) -> (usize, usize) {
     let [ref mut p0, ref mut p1, ref mut p2] = *planes;
     let (nw_nh, _) = maybe_join(
         parallel,
-        || downscale_2x_inplace(p0, w, h),
+        || downscale_2x_inplace(p0, w, h, revision),
         || {
             maybe_join(
                 parallel,
-                || downscale_2x_inplace(p1, w, h),
-                || downscale_2x_inplace(p2, w, h),
+                || downscale_2x_inplace(p1, w, h, revision),
+                || downscale_2x_inplace(p2, w, h, revision),
             )
         },
     );
@@ -99,11 +100,12 @@ fn downscale_6_planes(
     w: usize,
     h: usize,
     parallel: bool,
+    revision: crate::feature_defs::FormulaRevision,
 ) -> (usize, usize) {
     let (nw_nh, _) = maybe_join(
         parallel,
-        || downscale_3_planes(src, w, h, parallel),
-        || downscale_3_planes(dst, w, h, parallel),
+        || downscale_3_planes(src, w, h, parallel, revision),
+        || downscale_3_planes(dst, w, h, parallel, revision),
     );
     nw_nh
 }
@@ -822,7 +824,14 @@ pub(crate) fn compute_multiscale_stats_streaming(
         stats.push(scale_stat);
 
         if scale < num_scales - 1 {
-            let (nw, nh) = downscale_6_planes(&mut src_planes, &mut dst_planes, w, h, parallel);
+            let (nw, nh) = downscale_6_planes(
+                &mut src_planes,
+                &mut dst_planes,
+                w,
+                h,
+                parallel,
+                config.revision(),
+            );
             w = nw;
             h = nh;
         }
@@ -881,7 +890,7 @@ pub(crate) fn native_sdr_linear_row(
     }
     if source.color_primaries() != ColorPrimaries::Srgb {
         for pixel in out {
-            apply_gamut_matrix(pixel, source.color_primaries());
+            apply_sdr_gamut_mapping(pixel, source.color_primaries(), source.gamut_mapping());
         }
     }
 }
@@ -1036,6 +1045,8 @@ pub(crate) fn convert_source_to_xyb_into_slices_chunked(
     let opaque = matches!(source.alpha_mode(), AlphaMode::Opaque);
     let primaries = source.color_primaries();
     let need_gamut = primaries != ColorPrimaries::Srgb;
+    let gamut_mapping = source.gamut_mapping();
+    let preserve = need_gamut && gamut_mapping == crate::GamutMapping::Preserve;
 
     #[allow(clippy::type_complexity)]
     let process_chunk =
@@ -1044,26 +1055,16 @@ pub(crate) fn convert_source_to_xyb_into_slices_chunked(
             let row_end = (row_start + chunk_rows).min(height);
             let rows = row_end - row_start;
 
-            // Helper: apply gamut matrix to every pixel in a linear row buffer.
-            #[inline]
-            fn gamut_convert_row(row: &mut [[f32; 3]], primaries: ColorPrimaries) {
-                for px in row.iter_mut() {
-                    apply_gamut_matrix(px, primaries);
+            let gamut_convert_row = |row: &mut [[f32; 3]]| {
+                for pixel in row {
+                    apply_sdr_gamut_mapping(pixel, primaries, gamut_mapping);
                 }
-            }
-
-            // Linear-row → XYB converter for the gamut path. The gamut matrix
-            // clamps to [0, 1], so the SIMD kernel's own input clamp is a no-op.
-            #[inline]
-            fn xyb_row_convert(
-                pixels: &[[f32; 3]],
-                x_out: &mut [f32],
-                y_out: &mut [f32],
-                b_out: &mut [f32],
-                revision: crate::feature_defs::FormulaRevision,
-            ) {
-                linear_to_positive_xyb_planar_into(pixels, x_out, y_out, b_out, revision);
-            }
+            };
+            let xyb_row_convert = if preserve {
+                crate::color::linear_to_positive_xyb_planar_into_unclamped
+            } else {
+                linear_to_positive_xyb_planar_into
+            };
 
             match pixel_format {
                 PixelFormat::Srgb8Rgb => {
@@ -1082,7 +1083,7 @@ pub(crate) fn convert_source_to_xyb_into_slices_chunked(
                                     crate::color::srgb_u8_to_linear(b),
                                 ];
                             }
-                            gamut_convert_row(&mut linear_row[..width], primaries);
+                            gamut_convert_row(&mut linear_row[..width]);
                             let row_offset = (y - row_start) * width;
                             xyb_row_convert(
                                 &linear_row[..width],
@@ -1155,7 +1156,7 @@ pub(crate) fn convert_source_to_xyb_into_slices_chunked(
                                 );
                             }
                             if need_gamut {
-                                gamut_convert_row(&mut linear_row[..width], primaries);
+                                gamut_convert_row(&mut linear_row[..width]);
                             }
                             let row_offset = (y - row_start) * width;
                             xyb_row_convert(
@@ -1211,7 +1212,7 @@ pub(crate) fn convert_source_to_xyb_into_slices_chunked(
                                 );
                             }
                             if need_gamut {
-                                gamut_convert_row(&mut linear_row[..width], primaries);
+                                gamut_convert_row(&mut linear_row[..width]);
                             }
                             let row_offset = (y - row_start) * width;
                             xyb_row_convert(
@@ -2093,8 +2094,8 @@ impl PrecomputedReference {
                 break;
             }
             dims.push((w, h));
-            w /= 2;
-            h /= 2;
+            w = revision.pyramid_half(w);
+            h = revision.pyramid_half(h);
         }
 
         // Allocate ALL scale buffers up front. vec![0.0; n] hits the calloc
@@ -2182,7 +2183,7 @@ impl PrecomputedReference {
 
     /// Build a precomputed reference from planar linear RGB f32 data.
     ///
-    /// `planes` are `[R, G, B]`, each with `stride * height` elements (or more).
+    /// `planes` are `[R, G, B]`, with `width` visible samples per row.
     /// `stride` is the number of f32 elements per row (may be larger than `width`
     /// for padded buffers). Converts to positive XYB internally.
     #[allow(clippy::too_many_arguments)]
@@ -2590,12 +2591,14 @@ pub(crate) fn compute_multiscale_accums_streaming_with_ref_borrowed<R: MultiScal
         accums.push(accum);
 
         if scale < num_scales - 1 {
-            let (nw, nh) = downscale_3_planes(dst_planes, w, h, parallel);
+            let (nw, nh) = downscale_3_planes(dst_planes, w, h, parallel, config.revision());
             w = nw;
             h = nh;
             // Halve the filter and outer-layout for the next scale.
-            scale_filter = scale_filter.map(|(y0, y1)| (y0 / 2, y1 / 2));
-            scale_outer = scale_outer.map(|(outer_h, offset)| (outer_h / 2, offset / 2));
+            scale_filter =
+                scale_filter.map(|(y0, y1)| (y0 / 2, config.revision().pyramid_half(y1)));
+            scale_outer = scale_outer
+                .map(|(outer_h, offset)| (config.revision().pyramid_half(outer_h), offset / 2));
         }
     }
 
@@ -2786,7 +2789,7 @@ fn compute_diffmap_from_xyb(
         }
 
         if scale < num_scales - 1 {
-            let (nw, nh) = downscale_3_planes(&mut dst_planes, w, h, parallel);
+            let (nw, nh) = downscale_3_planes(&mut dst_planes, w, h, parallel, config.revision());
             w = nw;
             h = nh;
         }

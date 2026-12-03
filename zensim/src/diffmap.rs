@@ -844,7 +844,7 @@ impl crate::metric::Zensim {
     /// Compare planar linear RGB f32 against a precomputed reference, producing
     /// both a score and a per-pixel error map.
     ///
-    /// `planes` are `[R, G, B]`, each with at least `stride * height` elements.
+    /// `planes` are `[R, G, B]`, each containing all `width` samples of every row.
     /// `stride` is the number of f32 elements per row (≥ `width`).
     ///
     /// This avoids the interleave-to-RGBA overhead when the caller already has
@@ -879,19 +879,7 @@ impl crate::metric::Zensim {
             return Err(ZensimError::DimensionMismatch);
         }
         crate::metric::check_within_max_pixels(width, height, self.max_pixels())?;
-        if stride < width {
-            return Err(ZensimError::InvalidStride);
-        }
-        // `stride * height` must fit in usize; reject overflow up front so
-        // downstream `y * stride + x` arithmetic cannot wrap on 32-bit.
-        let row_capacity = stride
-            .checked_mul(height)
-            .ok_or(ZensimError::ImageTooLarge)?;
-        for plane in &planes {
-            if plane.len() < row_capacity {
-                return Err(ZensimError::InvalidDataLength);
-            }
-        }
+        crate::metric::check_linear_planar_rows(planes, width, height, stride)?;
         if self.profile() == crate::ZensimProfile::B {
             let warm = precomputed
                 .b_ref

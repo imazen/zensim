@@ -193,21 +193,24 @@ bash scripts/check_b_map_sync.sh ../zensimx --print > docs/b-map-sync.tsv
 
 The initial review compares the public B branch with research
 [`c5c8f1f76`](https://github.com/imazen/zensimx/commit/c5c8f1f7607189e773b99ebf91f3b1cba724ff0b).
-Both use the same B bake. The source ledger admits these differences:
+Both use the same B bake, stock blend, strided planar input contract, serial
+scratch policy and kernel feature gates. The signed linear and score-sensitivity
+maps remain available through the research features.
 
-| Area | Reviewed difference |
-| --- | --- |
-| Research attribution | Signed linear and score-sensitivity maps are research features. |
-| Planar input | Research accepts an unpadded final row. The serving branch requires full stride capacity for every row. |
-| Score-only scratch | Research allocates a single strip's scratch for serial warm comparisons. The serving branch still allocates one slot per planned strip. |
-| Kernel configuration | Research explicitly gates the architecture-specific B kernel imports and V4x dispatch. |
-| Color ingress | Research forwards its configurable gamut-mapping mode for non-sRGB `ImageSource` input. Serving uses its fixed gamut conversion. |
+## Pyramid edges and SDR gamut
 
-The public Rev7 strip-memory and NEON/WASM changes also have a research backport.
-A separate research change removes the buffered `edge8!` dispatch and erases
-fold-streaming source types. Public Rev7 still has both older implementations.
-That change needs its own serving benchmark and parity review because its
-research measurements found a buffered-path cost alongside the size reduction.
+Profiles A and B downscale each axis to its ceiling half, pairing a final odd
+sample with a replica of that sample. For example, 257×193 becomes 129×97, then 65×49,
+then 33×25. Profile A's score and map can change when an intermediate scale is
+odd. Its small-image reflection step retains the existing input-size policy.
+The research A comparison predates this geometry change, so the serving goldens
+record the affected SDR cases and the HDR edge overrides separately.
+
+Wide-gamut SDR conversion defaults to `GamutMapping::Clip`. Use
+`StridedBytes::with_gamut_mapping(GamutMapping::Preserve)` to retain out-of-range
+linear RGB after converting Display P3 or BT.2020 primaries. Scores for this
+opt-in path can expose clipping introduced by a codec. The numerical calibration
+of the shipped models used clipped SDR input.
 
 ### Historical public-name rename parity (2026-11-04)
 

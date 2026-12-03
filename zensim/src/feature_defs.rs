@@ -110,6 +110,14 @@ pub enum FormulaRevision {
 }
 
 impl FormulaRevision {
+    /// Rev7 keeps an odd edge as one replicated 2×2 footprint.
+    pub(crate) const fn pyramid_half(self, len: usize) -> usize {
+        match self {
+            Self::Rev7 => len.div_ceil(2),
+            _ => len / 2,
+        }
+    }
+
     /// Whether the pools add columns in f32 row lanes and the central
     /// moments are two-pass per row ([`Self::Rev7`]'s `rowlanes` era).
     pub(crate) const fn row_lanes(self) -> bool {

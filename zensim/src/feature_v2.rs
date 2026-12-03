@@ -1269,9 +1269,9 @@ impl Rev5StripJob {
         }
     }
 
-    fn gather<S: ImageSource, D: ImageSource>(
+    fn gather(
         &mut self,
-        producer: &crate::feature_v2_stream::StripPlaneProducer<'_, S, D>,
+        producer: &crate::feature_v2_stream::StripPlaneProducer<'_>,
         info: crate::feature_v2_stream::StripInfo,
         ch: usize,
         borrow_source: bool,
@@ -1716,9 +1716,9 @@ enum BlockWalkMsg {
 
 #[cfg(feature = "threads")]
 #[allow(clippy::too_many_arguments)]
-fn rev5_block_walk<S: ImageSource, D: ImageSource, const ALL_CHANNELS: bool>(
-    source: &S,
-    distorted: &D,
+fn rev5_block_walk<const ALL_CHANNELS: bool>(
+    source: &dyn ImageSource,
+    distorted: &dyn ImageSource,
     dims: &[(usize, usize)],
     compute: &ComputeSet,
     toggles: V2NewFeatureToggles,
@@ -2130,8 +2130,8 @@ fn band_slots_for(band_parallel: bool) -> usize {
 /// consumer (phase B): zero-copy producer slices for interior strips, or
 /// the scratch buffers phase A filled for edge strips. Identical bytes
 /// either way (C1's producer gate).
-fn stream_windows_shared<'w, S: ImageSource, D: ImageSource>(
-    producer: &'w crate::feature_v2_stream::StripPlaneProducer<'_, S, D>,
+fn stream_windows_shared<'w>(
+    producer: &'w crate::feature_v2_stream::StripPlaneProducer<'_>,
     info: &crate::feature_v2_stream::StripInfo,
     ch: usize,
     scr: &'w ScratchV2Strip,
@@ -2148,8 +2148,8 @@ fn stream_windows_shared<'w, S: ImageSource, D: ImageSource>(
 }
 
 #[cfg_attr(not(feature = "threads"), allow(dead_code))]
-fn stream_gather_windows<S: ImageSource, D: ImageSource>(
-    producer: &crate::feature_v2_stream::StripPlaneProducer<'_, S, D>,
+fn stream_gather_windows(
+    producer: &crate::feature_v2_stream::StripPlaneProducer<'_>,
     info: &crate::feature_v2_stream::StripInfo,
     ch: usize,
     scr: &mut ScratchV2Strip,
@@ -2164,8 +2164,8 @@ fn stream_gather_windows<S: ImageSource, D: ImageSource>(
     }
 }
 
-fn stream_phase_a<S: ImageSource, D: ImageSource>(
-    producer: &crate::feature_v2_stream::StripPlaneProducer<'_, S, D>,
+fn stream_phase_a(
+    producer: &crate::feature_v2_stream::StripPlaneProducer<'_>,
     info: &crate::feature_v2_stream::StripInfo,
     ch: usize,
     want_bs2: bool,
@@ -2671,7 +2671,7 @@ pub(crate) fn validate_hdr_pair(
 /// admission test, and **the single owner of that predicate**.
 ///
 /// Requires the cache to hold exactly [`crate::NUM_SCALES`] levels whose
-/// dimensions match the fold's own floor-halving recurrence and whose planes
+/// dimensions match the fold's own dyadic recurrence and whose planes
 /// are tightly packed at each level's width. `PrecomputedReference` stops its
 /// pyramid at `w < 8 || h < 8`, so a cache with fewer levels (or built at
 /// different dims) is refused and the caller re-derives from the image
@@ -2680,6 +2680,7 @@ pub(crate) fn cached_ref_feed_usable(
     scales: &[crate::streaming::XybPyramidLevel],
     w: usize,
     h: usize,
+    revision: FormulaRevision,
 ) -> bool {
     if scales.len() != crate::NUM_SCALES {
         return false;
@@ -2692,8 +2693,8 @@ pub(crate) fn cached_ref_feed_usable(
         if planes.iter().any(|p| p.len() != sw * sh) {
             return false;
         }
-        sw /= 2;
-        sh /= 2;
+        sw = revision.pyramid_half(sw);
+        sh = revision.pyramid_half(sh);
     }
     true
 }
@@ -2757,7 +2758,7 @@ pub(crate) fn ref_feed_admits(
     };
     distorted.width() == cw
         && distorted.height() == ch
-        && cached_ref_feed_usable(&precomputed.scales, cw, ch)
+        && cached_ref_feed_usable(&precomputed.scales, cw, ch, precomputed.formula_revision)
 }
 
 #[cfg(feature = "threads")]
@@ -2901,9 +2902,9 @@ pub(crate) struct FoldWalkExtras<'a> {
     pub(crate) ref_planes: Option<&'a [crate::streaming::XybPyramidLevel]>,
 }
 
-fn foldapp_streaming_walk<S: ImageSource, D: ImageSource>(
-    source: &S,
-    distorted: &D,
+fn foldapp_streaming_walk(
+    source: &dyn ImageSource,
+    distorted: &dyn ImageSource,
     parallel: bool,
     toggles: V2NewFeatureToggles,
     front_end: crate::feature_v2_stream::FrontEnd,
@@ -2914,12 +2915,12 @@ fn foldapp_streaming_walk<S: ImageSource, D: ImageSource>(
         .compute
         .unwrap_or_else(|| ComputeSet::from_toggles(toggles));
     if compute.full_res_xb && compute.coarse_y_only_scales == 0 {
-        foldapp_streaming_walk_impl::<S, D, true>(
+        foldapp_streaming_walk_impl::<true>(
             source, distorted, parallel, toggles, front_end, scratch, extras,
         )
     } else {
         assert!(compute.allows_full_res_y_subset());
-        foldapp_streaming_walk_impl::<S, D, false>(
+        foldapp_streaming_walk_impl::<false>(
             source, distorted, parallel, toggles, front_end, scratch, extras,
         )
     }
@@ -2930,9 +2931,9 @@ fn foldapp_streaming_walk<S: ImageSource, D: ImageSource>(
 // the higher crossover. Paired instrument: imazen/zensimx f3e19a47.
 const PARALLEL_MIN_PIXELS: usize = 36_864;
 
-fn foldapp_streaming_walk_impl<S: ImageSource, D: ImageSource, const ALL_CHANNELS: bool>(
-    source: &S,
-    distorted: &D,
+fn foldapp_streaming_walk_impl<const ALL_CHANNELS: bool>(
+    source: &dyn ImageSource,
+    distorted: &dyn ImageSource,
     parallel: bool,
     toggles: V2NewFeatureToggles,
     front_end: crate::feature_v2_stream::FrontEnd,
@@ -2972,15 +2973,16 @@ fn foldapp_streaming_walk_impl<S: ImageSource, D: ImageSource, const ALL_CHANNEL
     // which constant set is selected, the `BV_DELTA_*` pattern).
     let n_scales = crate::NUM_SCALES;
 
-    // Scale dims: floor-halving, matching both the producer and the
+    // Scale dims use the revision's dyadic geometry, matching both the producer and the
     // materialized walk's `downscale_2x_inplace` returns.
+    let revision = compute.formula_revision;
     let mut dims = Vec::with_capacity(n_scales);
     {
         let (mut w, mut h) = (w0, h0);
         for _ in 0..n_scales {
             dims.push((w, h));
-            w /= 2;
-            h /= 2;
+            w = revision.pyramid_half(w);
+            h = revision.pyramid_half(h);
         }
     }
 
@@ -3099,7 +3101,7 @@ fn foldapp_streaming_walk_impl<S: ImageSource, D: ImageSource, const ALL_CHANNEL
 
     #[cfg(feature = "threads")]
     if block_walk {
-        rev5_block_walk::<S, D, ALL_CHANNELS>(
+        rev5_block_walk::<ALL_CHANNELS>(
             source,
             distorted,
             &dims,

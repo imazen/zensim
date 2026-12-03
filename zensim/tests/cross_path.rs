@@ -184,3 +184,96 @@ fn rev7_planar_and_interleaved_steering_maps_match_with_stride_and_postprocessin
     });
     assert!(report.permutations_run > 0);
 }
+
+#[test]
+fn planar_diffmap_accepts_last_row_without_padding() {
+    let (w, h, stride) = (27, 19, 32);
+    let mut full = vec![0.25; stride * h];
+    full[2 * stride + 4] = 0.5;
+    let short = &full[..(h - 1) * stride + w];
+    let reference = vec![0.3; short.len()];
+    for profile in [ZensimProfile::A, ZensimProfile::B] {
+        let z = Zensim::new(profile);
+        let pre = z
+            .precompute_reference_linear_planar([&reference; 3], w, h, stride)
+            .unwrap();
+        let score = |p| {
+            z.compute_with_ref_and_diffmap_linear_planar(
+                &pre,
+                [p; 3],
+                w,
+                h,
+                stride,
+                zensim::DiffmapWeighting::Trained,
+            )
+        };
+        let a = score(&full).unwrap();
+        let b = score(short).unwrap();
+        assert_eq!(a.score().to_bits(), b.score().to_bits());
+        assert_eq!(a.diffmap(), b.diffmap());
+        assert!(matches!(
+            score(&short[..short.len() - 1]),
+            Err(zensim::ZensimError::InvalidDataLength)
+        ));
+        assert!(matches!(
+            z.precompute_reference_linear_planar([&reference; 3], w, h, w - 1),
+            Err(zensim::ZensimError::InvalidStride)
+        ));
+    }
+}
+
+#[test]
+fn wide_gamut_preserve_retains_colors_discarded_by_the_srgb_clamp() {
+    use zensim::{ColorPrimaries, GamutMapping};
+    let _token = archmage::testing::lock_token_testing();
+    let (w, h) = (33, 65);
+    for primaries in [ColorPrimaries::DisplayP3, ColorPrimaries::Bt2020] {
+        let src = vec![[255_u8, 0, 0]; w * h];
+        let dst: Vec<_> = (0..w * h)
+            .map(|i| {
+                [
+                    if (i / w + i % w) % 3 == 0 {
+                        237_u8
+                    } else {
+                        255_u8
+                    },
+                    0,
+                    0,
+                ]
+            })
+            .collect();
+        let image = |pixels, mapping| {
+            StridedBytes::with_alpha_mode(
+                pixels,
+                w,
+                h,
+                w * 3,
+                PixelFormat::Srgb8Rgb,
+                AlphaMode::Opaque,
+            )
+            .with_color_primaries(primaries)
+            .with_gamut_mapping(mapping)
+        };
+        let clipped_source = image(bytemuck::cast_slice(&src), GamutMapping::Clip);
+        let clipped_candidate = image(bytemuck::cast_slice(&dst), GamutMapping::Clip);
+        let source = image(bytemuck::cast_slice(&src), GamutMapping::Preserve);
+        let candidate = image(bytemuck::cast_slice(&dst), GamutMapping::Preserve);
+        for profile in [ZensimProfile::A, ZensimProfile::B] {
+            let scorer = Zensim::new(profile).with_parallel(false);
+            assert_eq!(
+                scorer
+                    .compute(&clipped_source, &clipped_candidate)
+                    .unwrap()
+                    .score(),
+                100.0,
+                "{profile:?} {primaries:?}"
+            );
+            let direct = scorer.compute(&source, &candidate).unwrap();
+            assert!(direct.score() < 100.0, "{profile:?} {primaries:?}");
+            let cache = scorer.precompute_reference(&source).unwrap();
+            let warm = scorer.compute_with_ref(&cache, &candidate).unwrap();
+            assert_eq!(direct.score().to_bits(), warm.score().to_bits());
+            assert!(scorer.compute(&clipped_source, &source).unwrap().score() < 100.0);
+        }
+    }
+}

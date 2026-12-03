@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### QUEUED BREAKING CHANGES
+- Profile A replicates the final pixel of odd rows and the final row of odd-height planes before each 2× downscale. Scores and maps can change when any pyramid level has an odd dimension. Profile B already uses this edge policy.
 - zensim 0.3.0: the preview profiles require `legacy-models`, off by default; their scores are unchanged (`aab05bd1`).
 - zensim 0.3.0: remove the development-only `LegacyA` profile and its revision-1 372-feature MLP serving path (`7c2bf29c`, `788918cd`).
 - zensim 0.3.0: `compute_hdr` feeds the cube-root front end at 203 cd/m²; HDR scores change (`0b596aa0`).
@@ -16,6 +17,12 @@
 - zensim 0.3.0: the 0.2.x linear profiles' scores shift by up to about 1.5e-2 (kernel fusion and summation order),
   and inputs smaller than 64 px are reflect-padded, which changes their scores.
 - zensim 0.3.0: minimum Rust version 1.93.
+
+### Serving improvements
+
+- Accept strided planar input through the last visible pixel and reuse one warm B scratch strip for serial scoring.
+- Reduce Rev7 source dispatch and use the canonical scalar kernel for incomplete SIMD edge groups.
+- Add opt-in `GamutMapping::Preserve` for Display P3 and BT.2020 SDR input. Clipping remains the default.
 
 ## Workspace
 

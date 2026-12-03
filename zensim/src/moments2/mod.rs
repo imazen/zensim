@@ -19,7 +19,7 @@ use core::ops::Range;
 use rayon::prelude::*;
 
 use crate::color::{
-    apply_gamut_matrix, composite_srgb8_bgra_to_linear, composite_srgb8_rgba_to_linear,
+    apply_sdr_gamut_mapping, composite_srgb8_bgra_to_linear, composite_srgb8_rgba_to_linear,
     srgb_u8_to_linear,
 };
 use crate::diffmap::{DiffmapOptions, DiffmapResult, DiffmapWeighting};
@@ -303,7 +303,7 @@ fn load_feed_row<K: Moments2Kernels, S: ImageSource>(
                                 srgb_u8_to_linear(g),
                                 srgb_u8_to_linear(b),
                             ];
-                            apply_gamut_matrix(&mut px, primaries);
+                            apply_sdr_gamut_mapping(&mut px, primaries, src.gamut_mapping());
                             *dst = px;
                         }
                         math.color_linear_f32_row(&scratch.lin[..width], out);
@@ -344,7 +344,7 @@ fn load_feed_row<K: Moments2Kernels, S: ImageSource>(
                         }
                         if need_gamut {
                             for px in &mut scratch.lin[..width] {
-                                apply_gamut_matrix(px, primaries);
+                                apply_sdr_gamut_mapping(px, primaries, src.gamut_mapping());
                             }
                         }
                         math.color_linear_f32_row(&scratch.lin[..width], out);
@@ -385,7 +385,7 @@ fn load_feed_row<K: Moments2Kernels, S: ImageSource>(
                         }
                         if need_gamut {
                             for px in &mut scratch.lin[..width] {
-                                apply_gamut_matrix(px, primaries);
+                                apply_sdr_gamut_mapping(px, primaries, src.gamut_mapping());
                             }
                         }
                         math.color_linear_f32_row(&scratch.lin[..width], out);
@@ -1932,7 +1932,12 @@ fn run_warm_walk<K: Moments2Kernels, D: ImageSource + Sync>(
 ) -> Result<(Vec<f64>, [f64; 3]), ZensimError> {
     let g = warm.geometry;
     let ranges = strip_ranges(g[0].width, g[0].height);
-    scratch.ensure_strips(&g, ranges.len());
+    let strip_slots = if cfg!(feature = "threads") && parallel {
+        ranges.len()
+    } else {
+        1
+    };
+    scratch.ensure_strips(&g, strip_slots);
     let dummy_cfg = WarmDiffmapWeights::default();
 
     #[cfg(feature = "threads")]
@@ -2055,6 +2060,46 @@ fn blend_warm_diffmap_scale<const FACTOR: usize>(
                 }
             }
         }
+    }
+}
+
+#[test]
+fn b_cached_coarse_planes_match_explicit_edge_replication() {
+    let (w, h) = (33_usize, 65_usize);
+    let (pw, ph) = (w.next_multiple_of(2), h.next_multiple_of(2));
+    let inputs: [Vec<f32>; 3] = core::array::from_fn(|c| {
+        (0..w * h)
+            .map(|i| ((i * 173 + c * 19) % 257) as f32 / 256.0)
+            .collect()
+    });
+    let expanded = inputs.each_ref().map(|plane| {
+        (0..ph)
+            .flat_map(|y| (0..pw).map(move |x| plane[y.min(h - 1) * w + x.min(w - 1)]))
+            .collect::<Vec<_>>()
+    });
+    let odd = precompute_b_reference_linear_planar(inputs.each_ref().map(Vec::as_slice), w, h, w);
+    let even =
+        precompute_b_reference_linear_planar(expanded.each_ref().map(Vec::as_slice), pw, ph, pw);
+    assert_eq!(odd.geometry[1..], even.geometry[1..]);
+    let same_bits = |a: &[f32], b: &[f32]| {
+        assert_eq!(a.len(), b.len());
+        for (i, (&left, &right)) in a.iter().zip(b).enumerate() {
+            assert_eq!(left.to_bits(), right.to_bits(), "index {i}");
+        }
+    };
+    same_bits(&odd.y_scales[1].pixels, &even.y_scales[1].pixels);
+    for (a, b) in odd.subs.iter().zip(&even.subs) {
+        for (pa, pb) in a.pixels.iter().zip(&b.pixels) {
+            same_bits(pa, pb);
+        }
+    }
+    for (a, b) in odd.haar.iter().zip(&even.haar) {
+        for c in 0..2 {
+            same_bits(&a.ha[c], &b.ha[c]);
+            same_bits(&a.va[c], &b.va[c]);
+            same_bits(&a.da[c], &b.da[c]);
+        }
+        same_bits(&a.ymask, &b.ymask);
     }
 }
 

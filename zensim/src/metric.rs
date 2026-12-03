@@ -1400,7 +1400,7 @@ impl Zensim {
 
     /// Precompute reference from planar linear RGB f32 data.
     ///
-    /// `planes` are `[R, G, B]`, each with at least `stride * height` elements.
+    /// `planes` are `[R, G, B]`, each containing all `width` samples of every row.
     /// `stride` is the number of f32 elements per row (≥ `width`; may be larger
     /// for padded buffers like the encoder's `padded_width`).
     ///
@@ -1409,7 +1409,7 @@ impl Zensim {
     ///
     /// # Errors
     ///
-    /// Returns [`ZensimError::ImageTooSmall`] if either dimension is zero.
+    /// Both dimensions must be at least eight pixels.
     pub fn precompute_reference_linear_planar(
         &self,
         planes: [&[f32]; 3],
@@ -1422,16 +1422,7 @@ impl Zensim {
             return Err(ZensimError::ImageTooSmall);
         }
         check_within_max_pixels(width, height, self.max_pixels)?;
-        // `stride * height` must fit in usize on 32-bit; reject overflow up
-        // front so downstream `y * stride + x` arithmetic cannot wrap.
-        let row_capacity = stride
-            .checked_mul(height)
-            .ok_or(ZensimError::ImageTooLarge)?;
-        for plane in &planes {
-            if plane.len() < row_capacity {
-                return Err(ZensimError::InvalidDataLength);
-            }
-        }
+        check_linear_planar_rows(planes, width, height, stride)?;
         if self.profile == ZensimProfile::B {
             let warm = crate::moments2::precompute_b_reference_linear_planar(
                 planes, width, height, stride,
@@ -1868,6 +1859,28 @@ pub(crate) fn validate_pair(
     Ok(())
 }
 
+/// Validate a strided plane through its final visible sample. Padding after
+/// the last row is optional for borrowed encoder planes.
+pub(crate) fn check_linear_planar_rows(
+    planes: [&[f32]; 3],
+    width: usize,
+    height: usize,
+    stride: usize,
+) -> Result<(), ZensimError> {
+    if stride < width {
+        return Err(ZensimError::InvalidStride);
+    }
+    let last_row = height.checked_sub(1).ok_or(ZensimError::ImageTooSmall)?;
+    let required = last_row
+        .checked_mul(stride)
+        .and_then(|offset| offset.checked_add(width))
+        .ok_or(ZensimError::ImageTooLarge)?;
+    if planes.iter().any(|plane| plane.len() < required) {
+        return Err(ZensimError::InvalidDataLength);
+    }
+    Ok(())
+}
+
 /// Validate matching, nonzero image dimensions.
 pub(crate) fn validate_pair_dims(
     source: &impl ImageSource,
@@ -1969,7 +1982,10 @@ pub(crate) fn images_byte_identical(
         return false;
     }
     // Different primaries mean different perceptual colors even with identical bytes.
-    if source.color_primaries() != distorted.color_primaries() {
+    if source.color_primaries() != distorted.color_primaries()
+        || (source.color_primaries() != crate::ColorPrimaries::Srgb
+            && source.gamut_mapping() != distorted.gamut_mapping())
+    {
         return false;
     }
     let fmt = source.pixel_format();
@@ -2091,6 +2107,7 @@ pub(crate) struct OwnedImage {
     format: crate::source::PixelFormat,
     alpha: crate::source::AlphaMode,
     primaries: crate::source::ColorPrimaries,
+    gamut_mapping: crate::GamutMapping,
 }
 
 impl ImageSource for OwnedImage {
@@ -2108,6 +2125,9 @@ impl ImageSource for OwnedImage {
     }
     fn color_primaries(&self) -> crate::source::ColorPrimaries {
         self.primaries
+    }
+    fn gamut_mapping(&self) -> crate::GamutMapping {
+        self.gamut_mapping
     }
     fn row_bytes(&self, y: usize) -> &[u8] {
         let stride = self.width * self.format.bytes_per_pixel();
@@ -2159,6 +2179,7 @@ pub(crate) fn reflect_pad_to_size(src: &impl ImageSource, min_dim: usize) -> Own
         format: src.pixel_format(),
         alpha: src.alpha_mode(),
         primaries: src.color_primaries(),
+        gamut_mapping: src.gamut_mapping(),
     }
 }
 

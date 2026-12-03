@@ -45,17 +45,17 @@ fn by_name(name: &str) -> ZensimProfile {
     }
 }
 
-/// (profile, pair, score bits) from the research reference run.
+/// (profile, pair, score bits). A includes Rev7 replicated-edge results.
 const GOLDEN: &[(&str, &str, u64)] = &[
     ("A", "64x64-photo-noise", 0x405267c1ff28136f),
     ("A", "64x64-edges-blur", 0x40335ff4af4a7e65),
-    ("A", "65x63-text-blocks", 0xc0346f35499e665f),
+    ("A", "65x63-text-blocks", 0xc0378c38c3c391e4),
     ("A", "128x96-photo-posterize", 0x40526de1012462ad),
-    ("A", "200x150-edges-shift", 0x4056b61031aec2ec),
-    ("A", "200x150-photo-blur", 0x404c3f1d5a752927),
+    ("A", "200x150-edges-shift", 0x4056b7f5eb875a0a),
+    ("A", "200x150-photo-blur", 0x404c32286ea654bf),
     ("A", "256x256-text-noise", 0x40538a69e41bd571),
     ("A", "256x256-photo-pixels", 0x4058d5c1fb0d1fb8),
-    ("A", "333x251-edges-blocks", 0xc04822574b9489e7),
+    ("A", "333x251-edges-blocks", 0xc04828356c33fdf7),
     ("A", "333x251-photo-identity", 0x4059000000000000),
     ("A", "16x16-photo-noise", 0x405472ba34b9164c),
     ("A", "31x17-text-shift", 0x40562d2f88e71244),
@@ -109,7 +109,7 @@ const GOLDEN: &[(&str, &str, u64)] = &[
 /// scores must match the reference bit for bit. The revision-1 profiles and other
 /// architectures may differ by FMA contraction, bounded here.
 #[test]
-fn golden_scores_match_the_research_reference() {
+fn golden_scores_match_the_serving_profiles() {
     let _token = archmage::testing::lock_token_testing();
     let mut failures = Vec::new();
     for &(name, id, bits) in GOLDEN {
