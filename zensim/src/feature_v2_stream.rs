@@ -258,9 +258,9 @@ struct ScaleState {
 
 /// The streaming producer: rolling XYB pyramids for both sides of a pair
 /// plus the per-scale kernel-strip emission cursors.
-pub(crate) struct StripPlaneProducer<'a, S: ImageSource, D: ImageSource> {
-    source: &'a S,
-    distorted: &'a D,
+pub(crate) struct StripPlaneProducer<'a> {
+    source: &'a dyn ImageSource,
+    distorted: &'a dyn ImageSource,
     sampled: Option<[Vec<crate::streaming::XybPyramidLevel>; 2]>,
     omit_scale0_xb: bool,
     /// `[side][channel][scale]` rolling planes; side 0 = source.
@@ -309,7 +309,7 @@ pub(crate) struct StripPlaneProducer<'a, S: ImageSource, D: ImageSource> {
 /// which thread runs it changes.
 #[cfg(feature = "threads")]
 fn convert_side_scale0(
-    src: &impl ImageSource,
+    src: &dyn ImageSource,
     planes: &mut [Vec<RollingPlane>; 3],
     hi0: usize,
     n_new: usize,
@@ -340,7 +340,7 @@ fn convert_side_scale0(
 /// Rev5 unread X/B scale zero: retain two rows only, immediately downscale.
 /// Canonical color conversion is pointwise, including its partial vector tail.
 fn convert_side_y_and_downscale(
-    source: &impl ImageSource,
+    source: &dyn ImageSource,
     planes: &mut [Vec<RollingPlane>; 3],
     hi0: usize,
     n_new: usize,
@@ -392,7 +392,7 @@ fn convert_side_y_and_downscale(
 /// disjoint Y/coarse-X/coarse-B output rows and two-row chroma scratch.
 #[cfg(feature = "threads")]
 fn convert_side_y_and_downscale_parallel(
-    source: &impl ImageSource,
+    source: &dyn ImageSource,
     planes: &mut [Vec<RollingPlane>; 3],
     hi0: usize,
     n_new: usize,
@@ -512,14 +512,14 @@ fn scale_capacity_rows(scale: usize, plane_h: usize, advance_rows: usize) -> usi
     (STRIP_ROWS + 2 * HALO_P + step + 32).min(plane_h.max(1) + 2 * HALO_P)
 }
 
-impl<'a, S: ImageSource, D: ImageSource> StripPlaneProducer<'a, S, D> {
+impl<'a> StripPlaneProducer<'a> {
     /// [`Self::new_with_front_end`] with an optional pre-built source-side XYB
     /// pyramid (see the `ref_planes` field). `None` is byte-for-byte the
     /// non-cached constructor. `revision` is the walk's formula revision.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_ref_feed(
-        source: &'a S,
-        distorted: &'a D,
+        source: &'a dyn ImageSource,
+        distorted: &'a dyn ImageSource,
         parallel: bool,
         pool: &mut Vec<Vec<f32>>,
         front_end: FrontEnd,
@@ -545,8 +545,8 @@ impl<'a, S: ImageSource, D: ImageSource> StripPlaneProducer<'a, S, D> {
     /// on [`advance_rows_for`] being a schedule knob and not semantics.
     #[cfg(test)]
     pub(crate) fn new_with_advance(
-        source: &'a S,
-        distorted: &'a D,
+        source: &'a dyn ImageSource,
+        distorted: &'a dyn ImageSource,
         parallel: bool,
         pool: &mut Vec<Vec<f32>>,
         advance_rows: usize,
@@ -566,8 +566,8 @@ impl<'a, S: ImageSource, D: ImageSource> StripPlaneProducer<'a, S, D> {
 
     #[allow(clippy::too_many_arguments)]
     fn new_inner(
-        source: &'a S,
-        distorted: &'a D,
+        source: &'a dyn ImageSource,
+        distorted: &'a dyn ImageSource,
         parallel: bool,
         pool: &mut Vec<Vec<f32>>,
         front_end: FrontEnd,
@@ -1117,7 +1117,7 @@ impl<'a, S: ImageSource, D: ImageSource> StripPlaneProducer<'a, S, D> {
 /// and `Srgb16Rgba` (u16 code values normalized by 65535 — `Pq`/`Hlg`
 /// code-value containers like cICP-spliced 16-bit PNG).
 pub(crate) fn hdr_source_row_to_nits(
-    src: &impl ImageSource,
+    src: &dyn ImageSource,
     y: usize,
     encoding: HdrEncoding,
     out: &mut [[f32; 3]],

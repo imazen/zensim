@@ -1269,9 +1269,9 @@ impl Rev5StripJob {
         }
     }
 
-    fn gather<S: ImageSource, D: ImageSource>(
+    fn gather(
         &mut self,
-        producer: &crate::feature_v2_stream::StripPlaneProducer<'_, S, D>,
+        producer: &crate::feature_v2_stream::StripPlaneProducer<'_>,
         info: crate::feature_v2_stream::StripInfo,
         ch: usize,
         borrow_source: bool,
@@ -1716,9 +1716,9 @@ enum BlockWalkMsg {
 
 #[cfg(feature = "threads")]
 #[allow(clippy::too_many_arguments)]
-fn rev5_block_walk<S: ImageSource, D: ImageSource, const ALL_CHANNELS: bool>(
-    source: &S,
-    distorted: &D,
+fn rev5_block_walk<const ALL_CHANNELS: bool>(
+    source: &dyn ImageSource,
+    distorted: &dyn ImageSource,
     dims: &[(usize, usize)],
     compute: &ComputeSet,
     toggles: V2NewFeatureToggles,
@@ -2130,8 +2130,8 @@ fn band_slots_for(band_parallel: bool) -> usize {
 /// consumer (phase B): zero-copy producer slices for interior strips, or
 /// the scratch buffers phase A filled for edge strips. Identical bytes
 /// either way (C1's producer gate).
-fn stream_windows_shared<'w, S: ImageSource, D: ImageSource>(
-    producer: &'w crate::feature_v2_stream::StripPlaneProducer<'_, S, D>,
+fn stream_windows_shared<'w>(
+    producer: &'w crate::feature_v2_stream::StripPlaneProducer<'_>,
     info: &crate::feature_v2_stream::StripInfo,
     ch: usize,
     scr: &'w ScratchV2Strip,
@@ -2148,8 +2148,8 @@ fn stream_windows_shared<'w, S: ImageSource, D: ImageSource>(
 }
 
 #[cfg_attr(not(feature = "threads"), allow(dead_code))]
-fn stream_gather_windows<S: ImageSource, D: ImageSource>(
-    producer: &crate::feature_v2_stream::StripPlaneProducer<'_, S, D>,
+fn stream_gather_windows(
+    producer: &crate::feature_v2_stream::StripPlaneProducer<'_>,
     info: &crate::feature_v2_stream::StripInfo,
     ch: usize,
     scr: &mut ScratchV2Strip,
@@ -2164,8 +2164,8 @@ fn stream_gather_windows<S: ImageSource, D: ImageSource>(
     }
 }
 
-fn stream_phase_a<S: ImageSource, D: ImageSource>(
-    producer: &crate::feature_v2_stream::StripPlaneProducer<'_, S, D>,
+fn stream_phase_a(
+    producer: &crate::feature_v2_stream::StripPlaneProducer<'_>,
     info: &crate::feature_v2_stream::StripInfo,
     ch: usize,
     want_bs2: bool,
@@ -2902,9 +2902,9 @@ pub(crate) struct FoldWalkExtras<'a> {
     pub(crate) ref_planes: Option<&'a [crate::streaming::XybPyramidLevel]>,
 }
 
-fn foldapp_streaming_walk<S: ImageSource, D: ImageSource>(
-    source: &S,
-    distorted: &D,
+fn foldapp_streaming_walk(
+    source: &dyn ImageSource,
+    distorted: &dyn ImageSource,
     parallel: bool,
     toggles: V2NewFeatureToggles,
     front_end: crate::feature_v2_stream::FrontEnd,
@@ -2915,12 +2915,12 @@ fn foldapp_streaming_walk<S: ImageSource, D: ImageSource>(
         .compute
         .unwrap_or_else(|| ComputeSet::from_toggles(toggles));
     if compute.full_res_xb && compute.coarse_y_only_scales == 0 {
-        foldapp_streaming_walk_impl::<S, D, true>(
+        foldapp_streaming_walk_impl::<true>(
             source, distorted, parallel, toggles, front_end, scratch, extras,
         )
     } else {
         assert!(compute.allows_full_res_y_subset());
-        foldapp_streaming_walk_impl::<S, D, false>(
+        foldapp_streaming_walk_impl::<false>(
             source, distorted, parallel, toggles, front_end, scratch, extras,
         )
     }
@@ -2931,9 +2931,9 @@ fn foldapp_streaming_walk<S: ImageSource, D: ImageSource>(
 // the higher crossover. Paired instrument: imazen/zensimx f3e19a47.
 const PARALLEL_MIN_PIXELS: usize = 36_864;
 
-fn foldapp_streaming_walk_impl<S: ImageSource, D: ImageSource, const ALL_CHANNELS: bool>(
-    source: &S,
-    distorted: &D,
+fn foldapp_streaming_walk_impl<const ALL_CHANNELS: bool>(
+    source: &dyn ImageSource,
+    distorted: &dyn ImageSource,
     parallel: bool,
     toggles: V2NewFeatureToggles,
     front_end: crate::feature_v2_stream::FrontEnd,
@@ -3101,7 +3101,7 @@ fn foldapp_streaming_walk_impl<S: ImageSource, D: ImageSource, const ALL_CHANNEL
 
     #[cfg(feature = "threads")]
     if block_walk {
-        rev5_block_walk::<S, D, ALL_CHANNELS>(
+        rev5_block_walk::<ALL_CHANNELS>(
             source,
             distorted,
             &dims,
