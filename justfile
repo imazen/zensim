@@ -42,6 +42,10 @@ profile-score-test:
 profile-split-parity:
     cargo run --release -p zensim --features training,classification --example split_parity_check
 
+# Compare two reviewed checkouts. Use current public branch tips before release.
+profile-b-map-sync research="../zensimx":
+    bash scripts/check_b_map_sync.sh {{quote(research)}}
+
 # Populate the existing ignored classification PNG fixtures in a fresh checkout.
 profile-fixtures:
     cargo test -p zensim --test generate_fixtures -- --ignored

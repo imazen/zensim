@@ -167,6 +167,48 @@ scores whose research reference used a process-wide revision pin; their feature
 hashes match. The exception list and golden data were unchanged by this audit.
 `tests/profiles.rs` retains profile score goldens.
 
+### Zensim B map sync
+
+The stock B map path shares its bake, blend, and covered numerical contract with
+the research crate. Use paired PRs for changes to shared map behavior and link
+the corresponding commits. Keep research variants under their research features.
+
+Run `just profile-b-map-sync ../zensimx` against current branch checkouts before
+merging a shared map change. The manually dispatched CI runs the same check
+against research `main` before release. It compares the stock blend and dispatch
+exactly and checks the reviewed blob pairs in [the source ledger](b-map-sync.tsv).
+Changes to any of the five files require a review even when their shared
+blend is identical. The ledger check uses content IDs so rebases and squashes
+preserve the review when the file contents agree.
+
+For a ledger update, review the two source diffs and run bit-for-bit comparisons
+on the same host with the same feature and thread settings. Include an odd,
+strided image with clipped coarse cells and compare the score and every map
+pixel. Record the two revisions, witness dimensions, and exact results in the
+serving PR. Then regenerate the reviewed ledger.
+
+```sh
+bash scripts/check_b_map_sync.sh ../zensimx --print > docs/b-map-sync.tsv
+```
+
+The initial review compares the public B branch with research
+[`c5c8f1f76`](https://github.com/imazen/zensimx/commit/c5c8f1f7607189e773b99ebf91f3b1cba724ff0b).
+Both use the same B bake. The source ledger admits these differences:
+
+| Area | Reviewed difference |
+| --- | --- |
+| Research attribution | Signed linear and score-sensitivity maps are research features. |
+| Planar input | Research accepts an unpadded final row. The serving branch requires full stride capacity for every row. |
+| Score-only scratch | Research allocates a single strip's scratch for serial warm comparisons. The serving branch still allocates one slot per planned strip. |
+| Kernel configuration | Research explicitly gates the architecture-specific B kernel imports and V4x dispatch. |
+| Color ingress | Research forwards its configurable gamut-mapping mode for non-sRGB `ImageSource` input. Serving uses its fixed gamut conversion. |
+
+The public Rev7 strip-memory and NEON/WASM changes also have a research backport.
+A separate research change removes the buffered `edge8!` dispatch and erases
+fold-streaming source types. Public Rev7 still has both older implementations.
+That change needs its own serving benchmark and parity review because its
+research measurements found a buffered-path cost alongside the size reduction.
+
 ### Historical public-name rename parity (2026-11-04)
 
 Before the research-only profiles were withdrawn, on the Ryzen 9 9950X3D all 70 profile/pair score values were bit-identical before
