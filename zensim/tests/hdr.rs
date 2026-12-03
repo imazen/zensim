@@ -75,13 +75,23 @@ fn features(c: &HdrCase) -> Vec<f64> {
     compute(c).features().to_vec()
 }
 
+fn odd_linear_witness(c: &HdrCase) -> bool {
+    c.width == 257
+        && c.height == 193
+        && c.enc == 0
+        && !c.srgb16
+        && !c.parallel
+        && c.kind == 0
+        && c.pad == 0
+}
+
 #[test]
 fn hdr_features_identical_across_simd_tiers() {
     let _token = lock_token_testing();
-    // Every 64×64 fixture covers the encoding/container/primaries/stride states.
+    // Cover the encoding and layout states plus an odd HDR pyramid.
     for c in hdr_cases()
         .iter()
-        .filter(|c| c.width == 64 && c.height == 64)
+        .filter(|c| (c.width == 64 && c.height == 64) || odd_linear_witness(c))
     {
         let base = features(c);
         let mut ran = 0usize;
@@ -256,7 +266,7 @@ fn b_hdr_scores_agree_across_threads_and_tiers() {
     let _token = lock_token_testing();
     for c in hdr_cases()
         .iter()
-        .filter(|c| c.width == 64 && c.height == 64 && !c.parallel)
+        .filter(|c| (c.width == 64 && c.height == 64 && !c.parallel) || odd_linear_witness(c))
     {
         let format = if c.srgb16 {
             PixelFormat::Srgb16Rgba

@@ -200,7 +200,7 @@ maps remain available through the research features.
 ## Pyramid edges and SDR gamut
 
 Profiles A and B downscale each axis to its ceiling half, pairing a final odd
-sample with a copy of itself. For example, 257×193 becomes 129×97, then 65×49,
+sample with a replica of that sample. For example, 257×193 becomes 129×97, then 65×49,
 then 33×25. Profile A's score and map can change when an intermediate scale is
 odd. Its small-image reflection step retains the existing input-size policy.
 The research A comparison predates this geometry change, so the serving goldens
