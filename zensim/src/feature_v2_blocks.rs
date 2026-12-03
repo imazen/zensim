@@ -129,8 +129,8 @@ pub(crate) fn produce_chunk<S: ImageSource>(
     let mut y = RowBlock::new(pool, 0, r0, n0, w0);
     if omit_scale0_xb {
         let w1 = dims[1].0;
-        let mut x1 = RowBlock::new(pool, 1, r0 / 2, n0 / 2, w1);
-        let mut b1 = RowBlock::new(pool, 1, r0 / 2, n0 / 2, w1);
+        let mut x1 = RowBlock::new(pool, 1, r0 / 2, revision.pyramid_half(n0), w1);
+        let mut b1 = RowBlock::new(pool, 1, r0 / 2, revision.pyramid_half(n0), w1);
         let mut xs = vec![0.0f32; 2 * w0];
         let mut bs = vec![0.0f32; 2 * w0];
         let (ys, x1s, b1s) = (y.rows_mut(), x1.rows_mut(), b1.rows_mut());
@@ -147,13 +147,13 @@ pub(crate) fn produce_chunk<S: ImageSource>(
                 r0 + dy,
                 revision,
             );
-            if count == 2 {
+            if revision.pyramid_half(count) != 0 {
                 let out = (dy / 2) * w1;
                 crate::blur::downscale_2x_into(&xs[..n], w0, &mut x1s[out..out + w1], w1, 1);
                 crate::blur::downscale_2x_into(&bs[..n], w0, &mut b1s[out..out + w1], w1, 1);
             }
         }
-        if n0 >= 2 {
+        if revision.pyramid_half(n0) != 0 {
             planes[0][1] = Some(x1);
             planes[2][1] = Some(b1);
         }
@@ -185,14 +185,14 @@ pub(crate) fn produce_chunk<S: ImageSource>(
                 continue;
             };
             let c0 = parent.r0() / 2;
-            let c1 = (parent.end() / 2).min(hs);
+            let c1 = revision.pyramid_half(parent.end()).min(hs);
             if c1 <= c0 {
                 continue;
             }
             let n = c1 - c0;
             let mut child = RowBlock::new(pool, s, c0, n, ws);
             crate::blur::downscale_2x_into(
-                parent.rows(parent.r0(), parent.r0() + 2 * n),
+                parent.rows(parent.r0(), (2 * c1).min(parent.end())),
                 pw,
                 child.rows_mut(),
                 ws,

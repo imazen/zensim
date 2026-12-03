@@ -76,16 +76,17 @@ pub(crate) fn downscale_3_planes(
     w: usize,
     h: usize,
     parallel: bool,
+    revision: crate::feature_defs::FormulaRevision,
 ) -> (usize, usize) {
     let [ref mut p0, ref mut p1, ref mut p2] = *planes;
     let (nw_nh, _) = maybe_join(
         parallel,
-        || downscale_2x_inplace(p0, w, h),
+        || downscale_2x_inplace(p0, w, h, revision),
         || {
             maybe_join(
                 parallel,
-                || downscale_2x_inplace(p1, w, h),
-                || downscale_2x_inplace(p2, w, h),
+                || downscale_2x_inplace(p1, w, h, revision),
+                || downscale_2x_inplace(p2, w, h, revision),
             )
         },
     );
@@ -99,11 +100,12 @@ fn downscale_6_planes(
     w: usize,
     h: usize,
     parallel: bool,
+    revision: crate::feature_defs::FormulaRevision,
 ) -> (usize, usize) {
     let (nw_nh, _) = maybe_join(
         parallel,
-        || downscale_3_planes(src, w, h, parallel),
-        || downscale_3_planes(dst, w, h, parallel),
+        || downscale_3_planes(src, w, h, parallel, revision),
+        || downscale_3_planes(dst, w, h, parallel, revision),
     );
     nw_nh
 }
@@ -822,7 +824,14 @@ pub(crate) fn compute_multiscale_stats_streaming(
         stats.push(scale_stat);
 
         if scale < num_scales - 1 {
-            let (nw, nh) = downscale_6_planes(&mut src_planes, &mut dst_planes, w, h, parallel);
+            let (nw, nh) = downscale_6_planes(
+                &mut src_planes,
+                &mut dst_planes,
+                w,
+                h,
+                parallel,
+                config.revision(),
+            );
             w = nw;
             h = nh;
         }
@@ -2093,8 +2102,8 @@ impl PrecomputedReference {
                 break;
             }
             dims.push((w, h));
-            w /= 2;
-            h /= 2;
+            w = revision.pyramid_half(w);
+            h = revision.pyramid_half(h);
         }
 
         // Allocate ALL scale buffers up front. vec![0.0; n] hits the calloc
@@ -2590,12 +2599,14 @@ pub(crate) fn compute_multiscale_accums_streaming_with_ref_borrowed<R: MultiScal
         accums.push(accum);
 
         if scale < num_scales - 1 {
-            let (nw, nh) = downscale_3_planes(dst_planes, w, h, parallel);
+            let (nw, nh) = downscale_3_planes(dst_planes, w, h, parallel, config.revision());
             w = nw;
             h = nh;
             // Halve the filter and outer-layout for the next scale.
-            scale_filter = scale_filter.map(|(y0, y1)| (y0 / 2, y1 / 2));
-            scale_outer = scale_outer.map(|(outer_h, offset)| (outer_h / 2, offset / 2));
+            scale_filter =
+                scale_filter.map(|(y0, y1)| (y0 / 2, config.revision().pyramid_half(y1)));
+            scale_outer = scale_outer
+                .map(|(outer_h, offset)| (config.revision().pyramid_half(outer_h), offset / 2));
         }
     }
 
@@ -2786,7 +2797,7 @@ fn compute_diffmap_from_xyb(
         }
 
         if scale < num_scales - 1 {
-            let (nw, nh) = downscale_3_planes(&mut dst_planes, w, h, parallel);
+            let (nw, nh) = downscale_3_planes(&mut dst_planes, w, h, parallel, config.revision());
             w = nw;
             h = nh;
         }

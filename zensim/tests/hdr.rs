@@ -116,9 +116,9 @@ fn sdr_pixel_formats_are_refused() {
     }
 }
 
-/// Scores were captured through the research BakeScorer, never through this port.
+/// Keep the research cube-root goldens and overlay the intentional Rev7 edge changes.
 #[test]
-fn a_hdr_scores_match_the_research_cube_root_reference_bit_for_bit() {
+fn a_hdr_scores_match_the_cube_root_goldens_bit_for_bit() {
     let _token = lock_token_testing();
     let cases = hdr_cases();
     let rows: Vec<_> = include_str!("fixtures/hdr_a_cube_root_203.tsv")
@@ -127,13 +127,27 @@ fn a_hdr_scores_match_the_research_cube_root_reference_bit_for_bit() {
         .collect();
     assert_eq!(rows.len(), cases.len());
     assert_eq!(rows.len(), 166);
+    let mut edge_rows = include_str!("fixtures/hdr_a_replicated_edges.tsv")
+        .lines()
+        .skip(2)
+        .map(|row| row.split('\t').collect::<Vec<_>>())
+        .peekable();
     for (i, (c, row)) in cases.iter().zip(rows).enumerate() {
         let columns: Vec<_> = row.split('\t').collect();
         assert_eq!(columns.len(), 5);
         assert_eq!(columns[0].parse::<usize>().unwrap(), i);
         assert_eq!(columns[1], c.enc_name);
         assert_eq!(columns[2], fixtures::hdr_case_id(c));
-        let expected = u64::from_str_radix(columns[3], 16).unwrap();
+        let expected = if edge_rows.peek().is_some_and(|row| row[0] == columns[0]) {
+            let row = edge_rows.next().unwrap();
+            assert_eq!(row.len(), 5);
+            assert_eq!(row[..3], columns[..3]);
+            assert_ne!(row[3], columns[3]);
+            row[3]
+        } else {
+            columns[3]
+        };
+        let expected = u64::from_str_radix(expected, 16).unwrap();
         let got = compute(c).score();
         assert_eq!(
             got.to_bits(),
@@ -141,6 +155,7 @@ fn a_hdr_scores_match_the_research_cube_root_reference_bit_for_bit() {
             "HDR case {i}: {c:?}, got {got:.17}"
         );
     }
+    assert!(edge_rows.next().is_none());
 }
 
 mod sdr_fixtures {

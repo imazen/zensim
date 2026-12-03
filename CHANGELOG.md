@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### QUEUED BREAKING CHANGES
+- Profile A replicates the final pixel of odd rows and the final row of odd-height planes before each 2× downscale. Scores and maps can change when any pyramid level has an odd dimension. Profile B already uses this edge policy.
 - zensim 0.3.0: the preview profiles require `legacy-models`, off by default; their scores are unchanged (`aab05bd1`).
 - zensim 0.3.0: remove the development-only `LegacyA` profile and its revision-1 372-feature MLP serving path (`7c2bf29c`, `788918cd`).
 - zensim 0.3.0: `compute_hdr` feeds the cube-root front end at 203 cd/m²; HDR scores change (`0b596aa0`).

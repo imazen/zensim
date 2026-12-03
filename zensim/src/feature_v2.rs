@@ -2671,7 +2671,7 @@ pub(crate) fn validate_hdr_pair(
 /// admission test, and **the single owner of that predicate**.
 ///
 /// Requires the cache to hold exactly [`crate::NUM_SCALES`] levels whose
-/// dimensions match the fold's own floor-halving recurrence and whose planes
+/// dimensions match the fold's own dyadic recurrence and whose planes
 /// are tightly packed at each level's width. `PrecomputedReference` stops its
 /// pyramid at `w < 8 || h < 8`, so a cache with fewer levels (or built at
 /// different dims) is refused and the caller re-derives from the image
@@ -2680,6 +2680,7 @@ pub(crate) fn cached_ref_feed_usable(
     scales: &[crate::streaming::XybPyramidLevel],
     w: usize,
     h: usize,
+    revision: FormulaRevision,
 ) -> bool {
     if scales.len() != crate::NUM_SCALES {
         return false;
@@ -2692,8 +2693,8 @@ pub(crate) fn cached_ref_feed_usable(
         if planes.iter().any(|p| p.len() != sw * sh) {
             return false;
         }
-        sw /= 2;
-        sh /= 2;
+        sw = revision.pyramid_half(sw);
+        sh = revision.pyramid_half(sh);
     }
     true
 }
@@ -2757,7 +2758,7 @@ pub(crate) fn ref_feed_admits(
     };
     distorted.width() == cw
         && distorted.height() == ch
-        && cached_ref_feed_usable(&precomputed.scales, cw, ch)
+        && cached_ref_feed_usable(&precomputed.scales, cw, ch, precomputed.formula_revision)
 }
 
 #[cfg(feature = "threads")]
@@ -2972,15 +2973,16 @@ fn foldapp_streaming_walk_impl<S: ImageSource, D: ImageSource, const ALL_CHANNEL
     // which constant set is selected, the `BV_DELTA_*` pattern).
     let n_scales = crate::NUM_SCALES;
 
-    // Scale dims: floor-halving, matching both the producer and the
+    // Scale dims use the revision's dyadic geometry, matching both the producer and the
     // materialized walk's `downscale_2x_inplace` returns.
+    let revision = compute.formula_revision;
     let mut dims = Vec::with_capacity(n_scales);
     {
         let (mut w, mut h) = (w0, h0);
         for _ in 0..n_scales {
             dims.push((w, h));
-            w /= 2;
-            h /= 2;
+            w = revision.pyramid_half(w);
+            h = revision.pyramid_half(h);
         }
     }
 

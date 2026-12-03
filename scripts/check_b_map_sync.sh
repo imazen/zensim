@@ -26,10 +26,10 @@ paths=(
 shared_blend() {
     awk '
         /^fn blend_warm_diffmap_scale</ { helpers++; active=1 }
-        /^type DiffmapWalkOut / { active=0 }
-        /^    let \[blend0, blend1, blend2, blend3\] = dm_cfg.scale_blend;$/ { calls++; active=1 }
+        /^    let \[blend0, blend1, blend2, blend3\] = dm_cfg.scale_blend;$/ { calls++; active=2 }
         /^    if options.masking_strength.is_none\(\) \{/ { active=0 }
         active { print }
+        active == 1 && /^}$/ { active=0 }
         END { if (helpers != 1 || calls != 1) exit 1 }
     ' "$1"
 }

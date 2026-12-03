@@ -2064,6 +2064,46 @@ fn blend_warm_diffmap_scale<const FACTOR: usize>(
 }
 
 #[test]
+fn b_cached_coarse_planes_match_explicit_edge_replication() {
+    let (w, h) = (33_usize, 65_usize);
+    let (pw, ph) = (w.next_multiple_of(2), h.next_multiple_of(2));
+    let inputs: [Vec<f32>; 3] = core::array::from_fn(|c| {
+        (0..w * h)
+            .map(|i| ((i * 173 + c * 19) % 257) as f32 / 256.0)
+            .collect()
+    });
+    let expanded = inputs.each_ref().map(|plane| {
+        (0..ph)
+            .flat_map(|y| (0..pw).map(move |x| plane[y.min(h - 1) * w + x.min(w - 1)]))
+            .collect::<Vec<_>>()
+    });
+    let odd = precompute_b_reference_linear_planar(inputs.each_ref().map(Vec::as_slice), w, h, w);
+    let even =
+        precompute_b_reference_linear_planar(expanded.each_ref().map(Vec::as_slice), pw, ph, pw);
+    assert_eq!(odd.geometry[1..], even.geometry[1..]);
+    let same_bits = |a: &[f32], b: &[f32]| {
+        assert_eq!(a.len(), b.len());
+        for (i, (&left, &right)) in a.iter().zip(b).enumerate() {
+            assert_eq!(left.to_bits(), right.to_bits(), "index {i}");
+        }
+    };
+    same_bits(&odd.y_scales[1].pixels, &even.y_scales[1].pixels);
+    for (a, b) in odd.subs.iter().zip(&even.subs) {
+        for (pa, pb) in a.pixels.iter().zip(&b.pixels) {
+            same_bits(pa, pb);
+        }
+    }
+    for (a, b) in odd.haar.iter().zip(&even.haar) {
+        for c in 0..2 {
+            same_bits(&a.ha[c], &b.ha[c]);
+            same_bits(&a.va[c], &b.va[c]);
+            same_bits(&a.da[c], &b.da[c]);
+        }
+        same_bits(&a.ymask, &b.ymask);
+    }
+}
+
+#[test]
 fn warm_diffmap_scale_blend_preserves_clipped_footprints() {
     fn check<const FACTOR: usize>() {
         let (w, h) = (19_usize, 11_usize);

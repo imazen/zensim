@@ -5293,19 +5293,24 @@ fn box_blur_v_local11(
 }
 
 /// Downscale in-place: writes to beginning of buffer, truncates.
-/// Safe because output index < source index for all elements.
-///
-/// In-place proof: output index y*new_w+x < source index (2y)*width+(2x) for all y,x.
-/// Because 2y*width + 2x = 2*(y*width + x) >= 2*(y*new_w + x) > y*new_w + x.
-pub fn downscale_2x_inplace(plane: &mut Vec<f32>, width: usize, height: usize) -> (usize, usize) {
-    let new_w = width / 2;
-    let new_h = height / 2;
+/// Each output index is at or before the first input index of its footprint.
+pub fn downscale_2x_inplace(
+    plane: &mut Vec<f32>,
+    width: usize,
+    height: usize,
+    revision: crate::feature_defs::FormulaRevision,
+) -> (usize, usize) {
+    let new_w = revision.pyramid_half(width);
+    let new_h = revision.pyramid_half(height);
     downscale_2x(plane, width, new_w, new_h);
     plane.truncate(new_w * new_h);
     (new_w, new_h)
 }
 
 fn downscale_2x(plane: &mut [f32], width: usize, new_w: usize, new_h: usize) {
+    if new_w == 0 || new_h == 0 {
+        return;
+    }
     incant!(
         downscale_2x_inner(plane, width, new_w, new_h),
         [v4x, v4, v3, neon, wasm128, scalar]
@@ -5313,12 +5318,15 @@ fn downscale_2x(plane: &mut [f32], width: usize, new_w: usize, new_h: usize) {
 }
 
 /// Out-of-place 2× downscale: read from `src` (`src_w × src_h`), write to
-/// `dst` (`new_w × new_h` where `new_w = src_w / 2`, `new_h = src_h / 2`).
+/// `dst` (`new_w × new_h`). A rounded-up output dimension replicates its odd edge.
 ///
 /// Compared to [`downscale_2x_inplace`] this avoids reading and writing the
 /// same buffer — useful when callers want to keep the source data alive
 /// (e.g. multi-scale pyramid construction with all levels owned).
 pub fn downscale_2x_into(src: &[f32], src_w: usize, dst: &mut [f32], new_w: usize, new_h: usize) {
+    if new_w == 0 || new_h == 0 {
+        return;
+    }
     // aarch64: use the SCALAR variant. On AArch64, NEON is baseline, so LLVM
     // autovectorises the scalar body anyway — the hand-written NEON variant is
     // competing with the autovectoriser, not with scalar code, and it LOSES.
@@ -5360,12 +5368,14 @@ fn downscale_2x_inner_v4(
     let v3 = token.v3();
     let quarter8 = f32x8::splat_t(v3, 0.25);
 
+    let paired_width = new_w.min(width / 2);
+    let last_row = (plane.len() / width - 1) * width;
     for y in 0..new_h {
         let row0 = y * 2 * width;
-        let row1 = row0 + width;
+        let row1 = (row0 + width).min(last_row);
         let out_row = y * new_w;
 
-        let chunks16 = new_w / 16;
+        let chunks16 = paired_width / 16;
         for chunk in 0..chunks16 {
             let ox = chunk * 16;
             let sx = ox * 2;
@@ -5380,7 +5390,7 @@ fn downscale_2x_inner_v4(
         }
 
         let base8 = chunks16 * 16;
-        let chunks8 = (new_w - base8) / 8;
+        let chunks8 = (paired_width - base8) / 8;
         for chunk in 0..chunks8 {
             let ox = base8 + chunk * 8;
             let sx = ox * 2;
@@ -5394,11 +5404,17 @@ fn downscale_2x_inner_v4(
             plane[out_row + ox..][..8].copy_from_slice(&result.to_array());
         }
 
-        for x in (base8 + chunks8 * 8)..new_w {
+        for x in (base8 + chunks8 * 8)..paired_width {
             let sx = x * 2;
             plane[out_row + x] =
                 (plane[row0 + sx] + plane[row0 + sx + 1] + plane[row1 + sx] + plane[row1 + sx + 1])
                     * 0.25;
+        }
+        if paired_width < new_w {
+            let sx = paired_width * 2;
+            let top = plane[row0 + sx];
+            let bottom = plane[row1 + sx];
+            plane[out_row + paired_width] = (top + top + bottom + bottom) * 0.25;
         }
     }
 }
@@ -5415,12 +5431,14 @@ fn downscale_2x_inner_v4x(
     let v3 = token.v3();
     let quarter8 = f32x8::splat_t(v3, 0.25);
 
+    let paired_width = new_w.min(width / 2);
+    let last_row = (plane.len() / width - 1) * width;
     for y in 0..new_h {
         let row0 = y * 2 * width;
-        let row1 = row0 + width;
+        let row1 = (row0 + width).min(last_row);
         let out_row = y * new_w;
 
-        let chunks16 = new_w / 16;
+        let chunks16 = paired_width / 16;
         for chunk in 0..chunks16 {
             let ox = chunk * 16;
             let sx = ox * 2;
@@ -5435,7 +5453,7 @@ fn downscale_2x_inner_v4x(
         }
 
         let base8 = chunks16 * 16;
-        let chunks8 = (new_w - base8) / 8;
+        let chunks8 = (paired_width - base8) / 8;
         for chunk in 0..chunks8 {
             let ox = base8 + chunk * 8;
             let sx = ox * 2;
@@ -5449,11 +5467,17 @@ fn downscale_2x_inner_v4x(
             plane[out_row + ox..][..8].copy_from_slice(&result.to_array());
         }
 
-        for x in (base8 + chunks8 * 8)..new_w {
+        for x in (base8 + chunks8 * 8)..paired_width {
             let sx = x * 2;
             plane[out_row + x] =
                 (plane[row0 + sx] + plane[row0 + sx + 1] + plane[row1 + sx] + plane[row1 + sx + 1])
                     * 0.25;
+        }
+        if paired_width < new_w {
+            let sx = paired_width * 2;
+            let top = plane[row0 + sx];
+            let bottom = plane[row1 + sx];
+            plane[out_row + paired_width] = (top + top + bottom + bottom) * 0.25;
         }
     }
 }
@@ -5470,12 +5494,14 @@ fn downscale_2x_inner_v3(
 ) {
     let quarter = f32x8::splat_t(token, 0.25);
 
+    let paired_width = new_w.min(width / 2);
+    let last_row = (plane.len() / width - 1) * width;
     for y in 0..new_h {
         let row0 = y * 2 * width;
-        let row1 = row0 + width;
+        let row1 = (row0 + width).min(last_row);
         let out_row = y * new_w;
 
-        let chunks8 = new_w / 8;
+        let chunks8 = paired_width / 8;
         for chunk in 0..chunks8 {
             let ox = chunk * 8;
             let sx = ox * 2;
@@ -5489,11 +5515,17 @@ fn downscale_2x_inner_v3(
             plane[out_row + ox..][..8].copy_from_slice(&result.to_array());
         }
 
-        for x in (chunks8 * 8)..new_w {
+        for x in (chunks8 * 8)..paired_width {
             let sx = x * 2;
             plane[out_row + x] =
                 (plane[row0 + sx] + plane[row0 + sx + 1] + plane[row1 + sx] + plane[row1 + sx + 1])
                     * 0.25;
+        }
+        if paired_width < new_w {
+            let sx = paired_width * 2;
+            let top = plane[row0 + sx];
+            let bottom = plane[row1 + sx];
+            plane[out_row + paired_width] = (top + top + bottom + bottom) * 0.25;
         }
     }
 }
@@ -5504,12 +5536,14 @@ fn downscale_2x_inner(token: Token, plane: &mut [f32], width: usize, new_w: usiz
     type f32x8 = GenericF32x8<Token>;
     let quarter = f32x8::splat_t(token, 0.25);
 
+    let paired_width = new_w.min(width / 2);
+    let last_row = (plane.len() / width - 1) * width;
     for y in 0..new_h {
         let row0 = y * 2 * width;
-        let row1 = row0 + width;
+        let row1 = (row0 + width).min(last_row);
         let out_row = y * new_w;
 
-        let chunks8 = new_w / 8;
+        let chunks8 = paired_width / 8;
         for chunk in 0..chunks8 {
             let ox = chunk * 8;
             let sx = ox * 2;
@@ -5523,11 +5557,17 @@ fn downscale_2x_inner(token: Token, plane: &mut [f32], width: usize, new_w: usiz
             plane[out_row + ox..][..8].copy_from_slice(&result.to_array());
         }
 
-        for x in (chunks8 * 8)..new_w {
+        for x in (chunks8 * 8)..paired_width {
             let sx = x * 2;
             plane[out_row + x] =
                 (plane[row0 + sx] + plane[row0 + sx + 1] + plane[row1 + sx] + plane[row1 + sx + 1])
                     * 0.25;
+        }
+        if paired_width < new_w {
+            let sx = paired_width * 2;
+            let top = plane[row0 + sx];
+            let bottom = plane[row1 + sx];
+            plane[out_row + paired_width] = (top + top + bottom + bottom) * 0.25;
         }
     }
 }
@@ -5560,12 +5600,14 @@ fn downscale_2x_into_inner(
 ) {
     let quarter = f32x16::splat_t(token, 0.25);
 
+    let paired_width = new_w.min(src_w / 2);
+    let last_row = (src.len() / src_w - 1) * src_w;
     for y in 0..new_h {
         let row0 = y * 2 * src_w;
-        let row1 = row0 + src_w;
+        let row1 = (row0 + src_w).min(last_row);
         let out_row = y * new_w;
 
-        let chunks16 = new_w / 16;
+        let chunks16 = paired_width / 16;
         for chunk in 0..chunks16 {
             let ox = chunk * 16;
             let sx = ox * 2;
@@ -5594,10 +5636,16 @@ fn downscale_2x_into_inner(
             dst[out_row + ox..][..16].copy_from_slice(&result.to_array());
         }
 
-        for x in (chunks16 * 16)..new_w {
+        for x in (chunks16 * 16)..paired_width {
             let sx = x * 2;
             dst[out_row + x] =
                 (src[row0 + sx] + src[row0 + sx + 1] + src[row1 + sx] + src[row1 + sx + 1]) * 0.25;
+        }
+        if paired_width < new_w {
+            let sx = paired_width * 2;
+            let top = src[row0 + sx];
+            let bottom = src[row1 + sx];
+            dst[out_row + paired_width] = (top + top + bottom + bottom) * 0.25;
         }
     }
 }
@@ -5613,12 +5661,14 @@ fn downscale_2x_into_inner(
 ) {
     let quarter = f32x8::splat_t(token, 0.25);
 
+    let paired_width = new_w.min(src_w / 2);
+    let last_row = (src.len() / src_w - 1) * src_w;
     for y in 0..new_h {
         let row0 = y * 2 * src_w;
-        let row1 = row0 + src_w;
+        let row1 = (row0 + src_w).min(last_row);
         let out_row = y * new_w;
 
-        let chunks8 = new_w / 8;
+        let chunks8 = paired_width / 8;
         for chunk in 0..chunks8 {
             let ox = chunk * 8;
             let sx = ox * 2;
@@ -5639,10 +5689,16 @@ fn downscale_2x_into_inner(
             dst[out_row + ox..][..8].copy_from_slice(&result.to_array());
         }
 
-        for x in (chunks8 * 8)..new_w {
+        for x in (chunks8 * 8)..paired_width {
             let sx = x * 2;
             dst[out_row + x] =
                 (src[row0 + sx] + src[row0 + sx + 1] + src[row1 + sx] + src[row1 + sx + 1]) * 0.25;
+        }
+        if paired_width < new_w {
+            let sx = paired_width * 2;
+            let top = src[row0 + sx];
+            let bottom = src[row1 + sx];
+            dst[out_row + paired_width] = (top + top + bottom + bottom) * 0.25;
         }
     }
 }
@@ -5686,6 +5742,55 @@ pub(crate) fn checked_padded_plane_len(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rev7_dyadic_edges_match_explicit_replication() {
+        use super::{downscale_2x_inplace, downscale_2x_into};
+        use crate::feature_defs::FormulaRevision::{Rev1, Rev7};
+
+        for (w, h) in [
+            (1_usize, 1_usize),
+            (2, 3),
+            (3, 2),
+            (17, 18),
+            (31, 19),
+            (33, 65),
+            (32, 64),
+        ] {
+            let input: Vec<_> = (0..w * h)
+                .map(|i| ((i * 173 % 257) as f32 - 64.0) / 19.0)
+                .collect();
+            let (out_w, out_h) = (w.div_ceil(2), h.div_ceil(2));
+            let (pw, ph) = (2 * out_w, 2 * out_h);
+            let mut explicit: Vec<_> = (0..ph)
+                .flat_map(|y| (0..pw).map(move |x| (x.min(w - 1), y.min(h - 1))))
+                .map(|(x, y)| input[y * w + x])
+                .collect();
+            downscale_2x_inplace(&mut explicit, pw, ph, Rev1);
+
+            let mut in_place = input.clone();
+            assert_eq!(
+                (out_w, out_h),
+                downscale_2x_inplace(&mut in_place, w, h, Rev7)
+            );
+            let mut out = vec![0.0; out_w * out_h];
+            downscale_2x_into(&input, w, &mut out, out_w, out_h);
+            for (i, (&expected, (&a, &b))) in
+                explicit.iter().zip(in_place.iter().zip(&out)).enumerate()
+            {
+                assert_eq!(
+                    a.to_bits(),
+                    expected.to_bits(),
+                    "{w}x{h}, index {i}, in-place"
+                );
+                assert_eq!(
+                    b.to_bits(),
+                    expected.to_bits(),
+                    "{w}x{h}, index {i}, separate"
+                );
+            }
+        }
+    }
+
     /// The fused moment pass ([`fused_blur_hv_ssim_at_revision`]) against the
     /// horizontal kernel followed by four vertical ones, bit for bit, at every
     /// SIMD tier permutation: widths with and without remainder columns, on and
@@ -6576,7 +6681,12 @@ mod tests {
             downscale_2x_into(&plane, w, &mut out_into, new_w, new_h);
 
             let mut inplace = plane.clone();
-            let (iw, ih) = downscale_2x_inplace(&mut inplace, w, h);
+            let (iw, ih) = downscale_2x_inplace(
+                &mut inplace,
+                w,
+                h,
+                crate::feature_defs::FormulaRevision::Rev1,
+            );
             assert_eq!((iw, ih), (new_w, new_h));
 
             for (i, (a, b)) in out_into.iter().zip(inplace.iter()).enumerate() {
