@@ -2861,8 +2861,8 @@ impl MeanOffsetRows {
             let mut diff = [0.0f64; 3];
             for (c, d) in diff.iter_mut().enumerate() {
                 let mut acc = 0.0f64;
-                for y in row_start..row_end {
-                    acc += self.rows[y][c];
+                for row in &self.rows[row_start..row_end] {
+                    acc += row[c];
                 }
                 *d = acc;
             }
