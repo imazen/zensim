@@ -1072,6 +1072,12 @@ impl Zensim {
         source: &impl ImageSource,
         distorted: &impl ImageSource,
     ) -> Result<ZensimResult, ZensimError> {
+        if source.hdr_encoding() != distorted.hdr_encoding() {
+            return Err(ZensimError::UnsupportedPixelFormat);
+        }
+        if let Some(encoding) = source.hdr_encoding() {
+            return self.compute_hdr(source, distorted, encoding);
+        }
         if self.profile == ZensimProfile::B {
             return crate::moments2::compute_b(self, source, distorted, self.parallel_now());
         }
@@ -1107,6 +1113,12 @@ impl Zensim {
         &self,
         source: &impl ImageSource,
     ) -> Result<crate::streaming::PrecomputedReference, ZensimError> {
+        validate_declared_hdr(source, self.max_pixels)?;
+        if self.profile != ZensimProfile::B && source.hdr_encoding().is_some() {
+            let mut reference = self.precompute_reference(&crate::source::HdrNormalized(source))?;
+            reference.hdr = source.hdr_encoding();
+            return Ok(reference);
+        }
         let params = self.profile.params();
         if source.width() == 0 || source.height() == 0 {
             return Err(ZensimError::ImageTooSmall);
@@ -1231,6 +1243,11 @@ impl Zensim {
         precomputed: &crate::streaming::PrecomputedReference,
         distorted: &impl ImageSource,
     ) -> Result<ZensimResult, ZensimError> {
+        validate_ref_match(precomputed, distorted)?;
+        validate_declared_hdr(distorted, self.max_pixels)?;
+        if self.profile != ZensimProfile::B && distorted.hdr_encoding().is_some() {
+            return self.compute_with_ref(precomputed, &crate::source::HdrNormalized(distorted));
+        }
         let params = self.profile.params();
         if distorted.width() == 0 || distorted.height() == 0 {
             return Err(ZensimError::ImageTooSmall);
@@ -1300,6 +1317,15 @@ impl Zensim {
         distorted: &impl ImageSource,
         scratch: &mut crate::streaming::ZensimScratch,
     ) -> Result<ZensimResult, ZensimError> {
+        validate_ref_match(precomputed, distorted)?;
+        validate_declared_hdr(distorted, self.max_pixels)?;
+        if self.profile != ZensimProfile::B && distorted.hdr_encoding().is_some() {
+            return self.compute_with_ref_into(
+                precomputed,
+                &crate::source::HdrNormalized(distorted),
+                scratch,
+            );
+        }
         let params = self.profile.params();
         if distorted.width() == 0
             || distorted.height() == 0
@@ -1396,6 +1422,36 @@ impl Zensim {
         let mut result = combine_scores(&stats, params.weights, &config, mean_offset);
         apply_mlp_scoring(&mut result, params, ow as u32, oh as u32)?;
         Ok(result.with_profile(self.profile))
+    }
+
+    /// Evaluate an aligned B region directly against the parent's cached planes.
+    /// Reference box moments and fragility retain parent context. The candidate
+    /// is region-local; this deliberately differs from fresh-crop preparation.
+    /// Origins must be multiples of eight, extents multiples of eight or reach
+    /// the parent edge, and both dimensions at least eight. No crop cache is built.
+    pub fn compute_region_with_ref_into(
+        &self,
+        parent: &crate::PrecomputedReference,
+        rect: (usize, usize, usize, usize),
+        candidate: &impl ImageSource,
+        scratch: &mut crate::ZensimScratch,
+    ) -> Result<ZensimResult, ZensimError> {
+        if self.profile != ZensimProfile::B {
+            return Err(ZensimError::UnsupportedPixelFormat);
+        }
+        check_within_max_pixels(rect.2, rect.3, self.max_pixels)?;
+        let warm = parent
+            .b_ref
+            .as_deref()
+            .ok_or(ZensimError::UnsupportedPixelFormat)?;
+        crate::moments2::compute_b_view_into(
+            self,
+            &warm.region(rect)?,
+            candidate,
+            &mut scratch.b_scratch,
+            false,
+            self.stop_ref(),
+        )
     }
 
     /// Precompute reference from planar linear RGB f32 data.
@@ -1603,7 +1659,7 @@ impl Zensim {
             score_v1_layout_features(&mut features, params.weights, &config, config.num_scales);
         let mut result =
             ZensimResult::new(score, raw_distance, features, self.profile, mo.finish());
-        if images_byte_identical(source, distorted) {
+        if images_byte_identical_hdr(source, distorted, encoding) {
             result.score = 100.0;
             result.raw_distance = 0.0;
             result = result.mark_identical();
@@ -1854,8 +1910,25 @@ pub(crate) fn validate_pair(
     distorted: &impl ImageSource,
 ) -> Result<(), ZensimError> {
     validate_pair_dims(source, distorted)?;
-    // Refuse HDR-flagged input on either side — a mixed SDR/HDR pair is
-    // just as unscorable by the SDR pipeline as an all-HDR one.
+    Ok(())
+}
+
+/// Validate an explicitly declared native HDR encoding before normalization.
+pub(crate) fn validate_declared_hdr(
+    source: &impl ImageSource,
+    max_pixels: Option<usize>,
+) -> Result<(), ZensimError> {
+    if let Some(encoding) = source.hdr_encoding() {
+        crate::feature_v2::validate_hdr_pair(
+            source,
+            source,
+            encoding,
+            crate::feature_v2::HdrFrontEnd::CubeRoot {
+                unit_nits: crate::feature_v2::HDR_SDR_WHITE_NITS,
+            },
+            max_pixels,
+        )?;
+    }
     Ok(())
 }
 
@@ -1930,6 +2003,11 @@ pub(crate) fn validate_ref_dimensions(
     precomputed: &crate::streaming::PrecomputedReference,
     distorted: &impl ImageSource,
 ) -> Result<(), ZensimError> {
+    if precomputed.hdr != distorted.hdr_encoding()
+        && !(precomputed.hdr.is_some() && distorted.hdr_normalized())
+    {
+        return Err(ZensimError::UnsupportedPixelFormat);
+    }
     if precomputed.width() != distorted.width() || precomputed.height() != distorted.height() {
         return Err(ZensimError::DimensionMismatch);
     }
@@ -1972,6 +2050,30 @@ pub(crate) fn images_byte_identical(
     source: &impl ImageSource,
     distorted: &impl ImageSource,
 ) -> bool {
+    if source.hdr_encoding() != distorted.hdr_encoding() {
+        return false;
+    }
+    images_pixels_identical(source, distorted)
+}
+
+/// Explicit HDR callers have one effective encoding; absent tags are allowed,
+/// but a present declaration must agree before the pixel identity shortcut.
+pub(crate) fn images_byte_identical_hdr(
+    source: &impl ImageSource,
+    distorted: &impl ImageSource,
+    encoding: HdrEncoding,
+) -> bool {
+    if [source.hdr_encoding(), distorted.hdr_encoding()]
+        .into_iter()
+        .flatten()
+        .any(|e| e != encoding)
+    {
+        return false;
+    }
+    images_pixels_identical(source, distorted)
+}
+
+fn images_pixels_identical(source: &impl ImageSource, distorted: &impl ImageSource) -> bool {
     use crate::source::{AlphaMode, PixelFormat};
 
     let (w, h) = (source.width(), source.height());
@@ -1987,6 +2089,32 @@ pub(crate) fn images_byte_identical(
             && source.gamut_mapping() != distorted.gamut_mapping())
     {
         return false;
+    }
+    if h > 0 && (source.row_bytes(0).is_empty() || distorted.row_bytes(0).is_empty()) {
+        if source.pixel_format() != PixelFormat::LinearF32Rgba
+            || source.alpha_mode() != AlphaMode::Opaque
+            || distorted.alpha_mode() != AlphaMode::Opaque
+        {
+            return false;
+        }
+        let mut a = vec![[0.0; 3]; w];
+        let mut b = vec![[0.0; 3]; w];
+        let read = |src: &dyn ImageSource, y: usize, out: &mut [[f32; 3]]| {
+            if !src.read_f32_rgb_row(y, out) {
+                let row = crate::source::packed_row::<[f32; 4]>(src.row_bytes(y), w);
+                for (o, p) in out.iter_mut().zip(row.iter()) {
+                    *o = [p[0], p[1], p[2]];
+                }
+            }
+        };
+        for y in 0..h {
+            read(source, y, &mut a);
+            read(distorted, y, &mut b);
+            if bytemuck::cast_slice::<_, u8>(&a) != bytemuck::cast_slice::<_, u8>(&b) {
+                return false;
+            }
+        }
+        return true;
     }
     let fmt = source.pixel_format();
     let bpp = fmt.bytes_per_pixel();
@@ -2108,9 +2236,13 @@ pub(crate) struct OwnedImage {
     alpha: crate::source::AlphaMode,
     primaries: crate::source::ColorPrimaries,
     gamut_mapping: crate::GamutMapping,
+    hdr_normalized: bool,
 }
 
 impl ImageSource for OwnedImage {
+    fn hdr_normalized(&self) -> bool {
+        self.hdr_normalized
+    }
     fn width(&self) -> usize {
         self.width
     }
@@ -2164,12 +2296,23 @@ pub(crate) fn reflect_pad_to_size(src: &impl ImageSource, min_dim: usize) -> Own
     let bpp = src.pixel_format().bytes_per_pixel();
     let (bw, bh) = (w.max(min_dim), h.max(min_dim));
     let mut data = vec![0u8; bw * bh * bpp];
+    let mut native = vec![[0.0; 3]; w];
     for y in 0..bh {
-        let srow = src.row_bytes(reflect_index(y, h));
-        for x in 0..bw {
-            let sx = reflect_index(x, w) * bpp;
-            let dx = (y * bw + x) * bpp;
-            data[dx..dx + bpp].copy_from_slice(&srow[sx..sx + bpp]);
+        let sy = reflect_index(y, h);
+        if src.read_f32_rgb_row(sy, &mut native) {
+            for x in 0..bw {
+                let [r, g, b] = native[reflect_index(x, w)];
+                let pixel = [r, g, b, 1.0_f32];
+                let dx = (y * bw + x) * bpp;
+                data[dx..dx + bpp].copy_from_slice(bytemuck::bytes_of(&pixel));
+            }
+        } else {
+            let srow = src.row_bytes(sy);
+            for x in 0..bw {
+                let sx = reflect_index(x, w) * bpp;
+                let dx = (y * bw + x) * bpp;
+                data[dx..dx + bpp].copy_from_slice(&srow[sx..sx + bpp]);
+            }
         }
     }
     OwnedImage {
@@ -2180,6 +2323,7 @@ pub(crate) fn reflect_pad_to_size(src: &impl ImageSource, min_dim: usize) -> Own
         alpha: src.alpha_mode(),
         primaries: src.color_primaries(),
         gamut_mapping: src.gamut_mapping(),
+        hdr_normalized: src.hdr_normalized(),
     }
 }
 
@@ -3408,5 +3552,55 @@ mod tests {
             "confidence must be finite even when an internal score is NaN, got {}",
             cls.confidence
         );
+    }
+}
+
+#[cfg(test)]
+mod hdr_declaration_identity_tests {
+    use super::*;
+    use crate::{ColorPrimaries, StridedPlanar};
+
+    #[test]
+    fn byte_identity_compares_declared_hdr_and_explicit_effective_encoding() {
+        let data = [0.5; 64];
+        let source = StridedPlanar::new([&data; 3], 8, 8, [8; 3], ColorPrimaries::Srgb).unwrap();
+        let encodings = [
+            None,
+            Some(HdrEncoding::Linear),
+            Some(HdrEncoding::Pq { peak_nits: 1000.0 }),
+            Some(HdrEncoding::Pq { peak_nits: 10000.0 }),
+            Some(HdrEncoding::Hlg {
+                peak_nits: 1000.0,
+                ambient_lux: 5.0,
+            }),
+            Some(HdrEncoding::Hlg {
+                peak_nits: 1000.0,
+                ambient_lux: 50.0,
+            }),
+        ];
+        for left in encodings {
+            for right in encodings {
+                let a = if let Some(e) = left {
+                    source.with_hdr(e).unwrap()
+                } else {
+                    source
+                };
+                let b = if let Some(e) = right {
+                    source.with_hdr(e).unwrap()
+                } else {
+                    source
+                };
+                assert_eq!(
+                    images_byte_identical(&a, &b),
+                    left == right,
+                    "{left:?} vs {right:?}"
+                );
+                for explicit in encodings.into_iter().flatten() {
+                    let agrees =
+                        left.is_none_or(|e| e == explicit) && right.is_none_or(|e| e == explicit);
+                    assert_eq!(images_byte_identical_hdr(&a, &b, explicit), agrees);
+                }
+            }
+        }
     }
 }

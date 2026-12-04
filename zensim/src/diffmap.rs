@@ -742,6 +742,15 @@ impl crate::metric::Zensim {
         distorted: &impl ImageSource,
         options: impl Into<DiffmapOptions>,
     ) -> Result<DiffmapResult, ZensimError> {
+        crate::metric::validate_ref_match(precomputed, distorted)?;
+        crate::metric::validate_declared_hdr(distorted, self.max_pixels())?;
+        if self.profile() != crate::ZensimProfile::B && distorted.hdr_encoding().is_some() {
+            return self.compute_with_ref_and_diffmap(
+                precomputed,
+                &crate::source::HdrNormalized(distorted),
+                options,
+            );
+        }
         let options = options.into();
         let params = self.profile().params();
         if distorted.width() == 0 || distorted.height() == 0 {

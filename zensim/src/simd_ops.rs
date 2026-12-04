@@ -122,7 +122,7 @@ fn sq_sum_into_inner_v4(token: archmage::X64V4Token, a: &[f32], b: &[f32], out: 
         let base = c * 16;
         let va = f32x16::from_array_t(token, a[base..][..16].try_into().unwrap());
         let vb = f32x16::from_array_t(token, b[base..][..16].try_into().unwrap());
-        out[base..base + 16].copy_from_slice(&va.mul_add(va, vb * vb).to_array());
+        out[base..base + 16].copy_from_slice(&va.mul_add_relaxed(va, vb * vb).to_array());
     }
     let v3 = token.v3();
     let chunks8 = (n - chunks * 16) / 8;
@@ -130,7 +130,7 @@ fn sq_sum_into_inner_v4(token: archmage::X64V4Token, a: &[f32], b: &[f32], out: 
         let base = chunks * 16 + c * 8;
         let va = f32x8::from_array_t(v3, a[base..][..8].try_into().unwrap());
         let vb = f32x8::from_array_t(v3, b[base..][..8].try_into().unwrap());
-        out[base..base + 8].copy_from_slice(&va.mul_add(va, vb * vb).to_array());
+        out[base..base + 8].copy_from_slice(&va.mul_add_relaxed(va, vb * vb).to_array());
     }
     for i in (chunks * 16 + chunks8 * 8)..n {
         out[i] = a[i].mul_add(a[i], b[i] * b[i]);
@@ -146,7 +146,7 @@ fn sq_sum_into_inner_v3(token: archmage::X64V3Token, a: &[f32], b: &[f32], out: 
         let base = c * 8;
         let va = f32x8::from_array_t(token, a[base..][..8].try_into().unwrap());
         let vb = f32x8::from_array_t(token, b[base..][..8].try_into().unwrap());
-        out[base..base + 8].copy_from_slice(&va.mul_add(va, vb * vb).to_array());
+        out[base..base + 8].copy_from_slice(&va.mul_add_relaxed(va, vb * vb).to_array());
     }
     for i in (chunks * 8)..n {
         out[i] = a[i].mul_add(a[i], b[i] * b[i]);
@@ -163,7 +163,7 @@ fn sq_sum_into_inner(token: Token, a: &[f32], b: &[f32], out: &mut [f32]) {
     for ((ac, bc), oc) in a_chunks.iter().zip(b_chunks).zip(out_chunks) {
         let va = f32x8::from_array_t(token, *ac);
         let vb = f32x8::from_array_t(token, *bc);
-        va.mul_add(va, vb * vb).store(oc);
+        va.mul_add_relaxed(va, vb * vb).store(oc);
     }
     for ((&a, &b), o) in a_tail
         .iter()

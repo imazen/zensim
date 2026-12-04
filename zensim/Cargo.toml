@@ -41,6 +41,8 @@ imgref = ["dep:imgref", "dep:rgb"]
 ## color primaries. Handles RGBX/BGRX (automatic opaque) and premultiplied
 ## alpha (un-premultiplied on the fly).
 zenpixels = ["dep:zenpixels"]
+## Opt-in zenpsy metric, warm-reference and borrowed-region adapter.
+zenpsy = ["dep:zenpsy-api"]
 
 [dependencies]
 archmage = { workspace = true }
@@ -57,6 +59,8 @@ zenpixels = { version = ">=0.2.11, <0.4.0", default-features = false, features =
 zenpredict = { workspace = true }
 # Cooperative cancellation: `Zensim::with_stop`, `ZensimError::Cancelled`.
 enough = { workspace = true }
+
+zenpsy-api = { git = "https://github.com/imazen/zenpixels", rev = "246b6db9a0221f6af575bf4f01b3b3403117bad7", default-features = false, features = ["implementer-helpers"], optional = true }
 
 [dev-dependencies]
 zenbench = { workspace = true }

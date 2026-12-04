@@ -858,35 +858,37 @@ pub(crate) fn native_sdr_linear_row(
     out: &mut [[f32; 3]],
 ) {
     let width = source.width();
-    let row = &source.row_bytes(y)[..width * source.pixel_format().bytes_per_pixel()];
-    let opaque = matches!(source.alpha_mode(), AlphaMode::Opaque);
-    match source.pixel_format() {
-        PixelFormat::Srgb16Rgba => {
-            if opaque {
-                for (x, pixel) in out.iter_mut().enumerate().take(width) {
-                    *pixel = core::array::from_fn(|c| {
-                        let off = x * 8 + c * 2;
-                        crate::color::srgb_u16_to_linear(u16::from_ne_bytes([
-                            row[off],
-                            row[off + 1],
-                        ]))
-                    });
+    if !source.read_f32_rgb_row(y, &mut out[..width]) {
+        let row = &source.row_bytes(y)[..width * source.pixel_format().bytes_per_pixel()];
+        let opaque = matches!(source.alpha_mode(), AlphaMode::Opaque);
+        match source.pixel_format() {
+            PixelFormat::Srgb16Rgba => {
+                if opaque {
+                    for (x, pixel) in out.iter_mut().enumerate().take(width) {
+                        *pixel = core::array::from_fn(|c| {
+                            let off = x * 8 + c * 2;
+                            crate::color::srgb_u16_to_linear(u16::from_ne_bytes([
+                                row[off],
+                                row[off + 1],
+                            ]))
+                        });
+                    }
+                } else {
+                    composite_srgb16_rgba_to_linear(row, width, absolute_y, out);
                 }
-            } else {
-                composite_srgb16_rgba_to_linear(row, width, absolute_y, out);
             }
-        }
-        PixelFormat::LinearF32Rgba => {
-            let pixels = crate::source::packed_row::<[f32; 4]>(row, width);
-            if opaque {
-                for (out, p) in out.iter_mut().zip(&pixels[..width]) {
-                    *out = [p[0], p[1], p[2]];
+            PixelFormat::LinearF32Rgba => {
+                let pixels = crate::source::packed_row::<[f32; 4]>(row, width);
+                if opaque {
+                    for (out, p) in out.iter_mut().zip(&pixels[..width]) {
+                        *out = [p[0], p[1], p[2]];
+                    }
+                } else {
+                    composite_linear_f32_rgba(&pixels[..width], absolute_y, out);
                 }
-            } else {
-                composite_linear_f32_rgba(&pixels[..width], absolute_y, out);
             }
+            _ => unreachable!("validated native SDR input"),
         }
-        _ => unreachable!("validated native SDR input"),
     }
     if source.color_primaries() != ColorPrimaries::Srgb {
         for pixel in out {
@@ -1046,7 +1048,8 @@ pub(crate) fn convert_source_to_xyb_into_slices_chunked(
     let primaries = source.color_primaries();
     let need_gamut = primaries != ColorPrimaries::Srgb;
     let gamut_mapping = source.gamut_mapping();
-    let preserve = need_gamut && gamut_mapping == crate::GamutMapping::Preserve;
+    let preserve =
+        source.hdr_normalized() || (need_gamut && gamut_mapping == crate::GamutMapping::Preserve);
 
     #[allow(clippy::type_complexity)]
     let process_chunk =
@@ -1244,13 +1247,10 @@ pub(crate) fn convert_source_to_xyb_into_slices_chunked(
                         // Opaque sRGB: extract RGB from f32 RGBA, skip alpha
                         let raw_elems = rows * width;
                         let mut rgb_buf: Vec<[f32; 3]> = Vec::with_capacity(raw_elems);
+                        let mut linear_row = vec![[0.0; 3]; width];
                         for y in row_start..row_end {
-                            let row_bytes =
-                                &source.row_bytes(y)[..width * pixel_format.bytes_per_pixel()];
-                            let rgba_row = crate::source::packed_row::<[f32; 4]>(row_bytes, width);
-                            for &[r, g, b, _a] in &rgba_row[..width] {
-                                rgb_buf.push([r, g, b]);
-                            }
+                            native_sdr_linear_row(source, y, abs_row_offset + y, &mut linear_row);
+                            rgb_buf.extend_from_slice(&linear_row);
                         }
                         xyb_row_convert(
                             &rgb_buf,
@@ -1996,6 +1996,7 @@ impl ZensimScratch {
 pub(crate) type XybPyramidLevel = ([Vec<f32>; 3], usize, usize);
 
 pub struct PrecomputedReference {
+    pub(crate) hdr: Option<crate::HdrEncoding>,
     pub(crate) formula_revision: crate::feature_defs::FormulaRevision,
     pub(crate) scales: Vec<([Vec<f32>; 3], usize, usize)>,
     pub(crate) b_ref: Option<Box<crate::moments2::WarmRefMoments2>>,
@@ -2148,6 +2149,7 @@ impl PrecomputedReference {
         }
 
         Self {
+            hdr: None,
             formula_revision: revision,
             scales,
             b_ref: None,
@@ -2163,6 +2165,7 @@ impl PrecomputedReference {
         revision: crate::feature_defs::FormulaRevision,
     ) -> Self {
         Self {
+            hdr: warm.encoding(),
             formula_revision: revision,
             scales: Vec::new(),
             b_ref: Some(Box::new(warm)),

@@ -2628,6 +2628,15 @@ pub(crate) fn validate_hdr_pair(
 ) -> Result<(), ZensimError> {
     crate::metric::validate_pair_dims(source, distorted)?;
     crate::metric::check_within_max_pixels(source.width(), source.height(), max_pixels)?;
+    // Untagged packed input uses the explicit encoding. A declared transfer
+    // or display model must never be silently overridden on either side.
+    if [source.hdr_encoding(), distorted.hdr_encoding()]
+        .into_iter()
+        .flatten()
+        .any(|declared| declared != encoding)
+    {
+        return Err(ZensimError::UnsupportedPixelFormat);
+    }
     let HdrFrontEnd::CubeRoot { unit_nits } = front_end;
     if !(unit_nits.is_finite() && unit_nits > 0.0) {
         return Err(ZensimError::UnsupportedPixelFormat);

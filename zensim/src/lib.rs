@@ -263,7 +263,7 @@ pub use metric::{
 pub use profile::ZensimProfile;
 pub use source::{
     AlphaMode, ColorPrimaries, GamutMapping, ImageSource, PixelFormat, RgbSlice, RgbaSlice,
-    StridedBytes,
+    StridedBytes, StridedPlanar,
 };
 
 pub use diffmap::{DiffmapOptions, DiffmapResult, DiffmapWeighting};
@@ -293,3 +293,7 @@ pub use zenpixels_compat::ZenpixelsSource;
 /// Number of downscale levels. Each level halves resolution.
 /// 4 scales covers 1x, 2x, 4x, 8x — sufficient for most perceptual effects.
 pub(crate) const NUM_SCALES: usize = 4;
+
+/// Opt-in typed metric and warm-cache adapter for zenpsy-api.
+#[cfg(feature = "zenpsy")]
+pub mod zenpsy;
