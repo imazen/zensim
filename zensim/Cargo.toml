@@ -41,6 +41,8 @@ imgref = ["dep:imgref", "dep:rgb"]
 ## color primaries. Handles RGBX/BGRX (automatic opaque) and premultiplied
 ## alpha (un-premultiplied on the fly).
 zenpixels = ["dep:zenpixels"]
+## Opt-in zenpsy metric, warm-reference and borrowed-region adapter.
+zenpsy = ["dep:zenpsy-api"]
 
 [dependencies]
 archmage = { workspace = true }
@@ -57,8 +59,12 @@ zenpixels = { version = ">=0.2.11, <0.4.0", default-features = false, features =
 zenpredict = { workspace = true }
 # Cooperative cancellation: `Zensim::with_stop`, `ZensimError::Cancelled`.
 enough = { workspace = true }
+how-far = { version = "0.1.0", default-features = false }
+
+zenpsy-api = { git = "https://github.com/imazen/zenpixels", rev = "800574945c589b68b8c27d8693391f9a80217046", default-features = false, features = ["implementer-helpers"], optional = true }
 
 [dev-dependencies]
+zenpsy-testkit = { git = "https://github.com/imazen/zenpixels", rev = "800574945c589b68b8c27d8693391f9a80217046", package = "zenpsy-testkit" }
 zenbench = { workspace = true }
 image = { workspace = true }
 # Builds synthetic bakes for the layout tests; stripped from the published manifest.

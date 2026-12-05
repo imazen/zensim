@@ -57,6 +57,29 @@ pushed tag and GitHub release.
 
 ## Known Bugs
 
+- Resolved prepared progress/cancellation gaps (2026-12-05): native prepared
+  work reports exact active row/strip/scale totals, excluding repeated halos.
+  Legacy A walks can return partial accumulators after a stop; pulse callers
+  latch the first stop reason and discard that output, preserving one-shot
+  timeout callbacks. Cold adapter preparation and scoring use distinct phases.
+  Non-reporting pulses bypass phase planning entirely while retaining their
+  cancellation checks. A conversion submits all row chunks together, and
+  reference downsampling preserves parallel channel joins.
+
+- Resolved prepared-region/HDR admission bugs (2026-12-04): right-edge cache
+  views can have shorter mean/susceptibility and pixel tails than a SIMD vector.
+  Warm partial vectors now bound all reference loads without copying planes;
+  minimum and odd right/bottom regions run score/maps through every available
+  tier. Automatic pairs and identity shortcuts must compare both HDR tags;
+  explicit HDR calls validate present tags while admitting untagged packed
+  inputs. Textured regional color totals have a direct native-XYB sum oracle.
+
+- Resolved during prepared-ingress implementation (2026-12-04): the SDR clamp
+  must stay disabled after HDR normalization, including reflected odd/small
+  input. Packed/planar HDR parity now covers that marker through row subsets
+  and padding. Mixed packed/planar identity must read both native F32 layouts
+  before the identity shortcut; `tests/planar_ingress.rs` covers both orders.
+
 - Resolved test-harness race (2026-11-04): SIMD token permutations are process-wide.
   Unguarded legacy golden checks could observe a tier switch during computation.
   Every scoring test in `tests/profiles.rs` now holds `lock_token_testing()`,
@@ -75,3 +98,14 @@ pushed tag and GitHub release.
 - Resolved i686 fixture overflow (2026-11-06): two feature-plan tests multiplied
   an index by 2654435761 in usize. The offsets now use u64, retaining all
   20,480 existing 64-bit fixture offsets and unchanged assertions (`b737a353`).
+
+## Prepared input and regions
+
+`StridedPlanar` uses native F32 RGB rows with independent sample strides. Keep
+`SubsetView` and reflected `OwnedImage` metadata forwarding in sync: dropping
+the normalized-HDR marker silently introduces the SDR display clamp (covered
+by odd-size packed/planar HDR tests). B region views directly borrow parent
+moments/Haar planes; preserve their phase/bounds checks and parent normalization.
+`zenpsy` diagnostics are explicit; its B lending path must expose retained
+`WarmBScratch` map storage. See `docs/PROFILES.md` for supported metadata and
+region semantics. SIMD `mul_add_relaxed` preserves the former `mul_add` behavior.

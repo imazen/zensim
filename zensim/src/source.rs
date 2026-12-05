@@ -143,7 +143,39 @@ pub trait ImageSource: Sync {
         GamutMapping::Clip
     }
 
+    /// Optional native F32 RGB planes for row `y`, in the declared primaries.
+    /// Each slice contains at least `width()` samples. No packed row is needed.
+    fn planar_f32_row(&self, _y: usize) -> Option<[&[f32]; 3]> {
+        None
+    }
+
+    /// Fill an RGB row from native F32 samples. Returns false for packed byte
+    /// sources handled by the ordinary format path. This also supports unaligned
+    /// planar byte views without unsafe casts or whole-image packing.
+    fn read_f32_rgb_row(&self, y: usize, out: &mut [[f32; 3]]) -> bool {
+        if let Some(planes) = self.planar_f32_row(y) {
+            for (x, p) in out[..self.width()].iter_mut().enumerate() {
+                *p = planes.map(|c| c[x]);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Declared HDR encoding for native warm ingress; `None` means SDR.
+    fn hdr_encoding(&self) -> Option<crate::HdrEncoding> {
+        None
+    }
+
+    /// Whether native linear samples have already been normalized from absolute
+    /// HDR light at the metric white. Such samples bypass the SDR display clamp.
+    fn hdr_normalized(&self) -> bool {
+        false
+    }
+
     /// Raw bytes for row `y`. Length must be at least `width() * pixel_format().bytes_per_pixel()`.
+    /// Native F32 sources providing `read_f32_rgb_row` may return an empty slice.
     fn row_bytes(&self, y: usize) -> &[u8];
 }
 
@@ -571,6 +603,18 @@ impl<S: ImageSource + ?Sized> ImageSource for SubsetView<'_, S> {
     fn gamut_mapping(&self) -> GamutMapping {
         self.parent.gamut_mapping()
     }
+    fn planar_f32_row(&self, y: usize) -> Option<[&[f32]; 3]> {
+        self.parent.planar_f32_row(self.y_start + y)
+    }
+    fn read_f32_rgb_row(&self, y: usize, out: &mut [[f32; 3]]) -> bool {
+        self.parent.read_f32_rgb_row(self.y_start + y, out)
+    }
+    fn hdr_normalized(&self) -> bool {
+        self.parent.hdr_normalized()
+    }
+    fn hdr_encoding(&self) -> Option<crate::HdrEncoding> {
+        self.parent.hdr_encoding()
+    }
     #[inline]
     fn row_bytes(&self, y: usize) -> &[u8] {
         debug_assert!(y < self.height);
@@ -635,5 +679,127 @@ mod imgref_impls {
             let w = imgref::Img::width(self);
             bytemuck::cast_slice(&buf[start..start + w])
         }
+    }
+}
+
+/// Borrowed F32 RGB planes with independently measured row strides (in samples).
+/// SDR samples are linear light; HDR samples use the explicitly declared encoding.
+#[derive(Clone, Copy, Debug)]
+pub struct StridedPlanar<'a> {
+    planes: [&'a [f32]; 3],
+    strides: [usize; 3],
+    width: usize,
+    height: usize,
+    primaries: ColorPrimaries,
+    hdr: Option<crate::HdrEncoding>,
+}
+impl<'a> StridedPlanar<'a> {
+    /// Validate active extents, accepting a short final row without trailing padding.
+    pub fn new(
+        planes: [&'a [f32]; 3],
+        width: usize,
+        height: usize,
+        strides: [usize; 3],
+        primaries: ColorPrimaries,
+    ) -> Result<Self, crate::ZensimError> {
+        if width == 0 || height == 0 {
+            return Err(crate::ZensimError::ImageTooSmall);
+        }
+        for c in 0..3 {
+            crate::metric::check_linear_planar_rows([planes[c]; 3], width, height, strides[c])?;
+        }
+        Ok(Self {
+            planes,
+            strides,
+            width,
+            height,
+            primaries,
+            hdr: None,
+        })
+    }
+    /// Declare absolute linear nits, PQ code values, or HLG code values.
+    pub fn with_hdr(mut self, encoding: crate::HdrEncoding) -> Result<Self, crate::ZensimError> {
+        self.hdr = Some(encoding);
+        crate::feature_v2::validate_hdr_pair(
+            &self,
+            &self,
+            encoding,
+            crate::feature_v2::HdrFrontEnd::CubeRoot {
+                unit_nits: crate::feature_v2::HDR_SDR_WHITE_NITS,
+            },
+            None,
+        )?;
+        Ok(self)
+    }
+}
+impl ImageSource for StridedPlanar<'_> {
+    fn width(&self) -> usize {
+        self.width
+    }
+    fn height(&self) -> usize {
+        self.height
+    }
+    fn pixel_format(&self) -> PixelFormat {
+        PixelFormat::LinearF32Rgba
+    }
+    fn alpha_mode(&self) -> AlphaMode {
+        AlphaMode::Opaque
+    }
+    fn color_primaries(&self) -> ColorPrimaries {
+        self.primaries
+    }
+    fn planar_f32_row(&self, y: usize) -> Option<[&[f32]; 3]> {
+        Some(core::array::from_fn(|c| {
+            let off = y * self.strides[c];
+            &self.planes[c][off..off + self.width]
+        }))
+    }
+    fn hdr_encoding(&self) -> Option<crate::HdrEncoding> {
+        self.hdr
+    }
+    fn row_bytes(&self, _: usize) -> &[u8] {
+        &[]
+    }
+}
+
+/// Row-local absolute-light conversion shared by warm A ingress and diagnostics.
+pub(crate) struct HdrNormalized<'a>(pub &'a dyn ImageSource);
+impl ImageSource for HdrNormalized<'_> {
+    fn width(&self) -> usize {
+        self.0.width()
+    }
+    fn height(&self) -> usize {
+        self.0.height()
+    }
+    fn pixel_format(&self) -> PixelFormat {
+        PixelFormat::LinearF32Rgba
+    }
+    fn alpha_mode(&self) -> AlphaMode {
+        AlphaMode::Opaque
+    }
+    fn hdr_normalized(&self) -> bool {
+        true
+    }
+    fn gamut_mapping(&self) -> GamutMapping {
+        GamutMapping::Preserve
+    }
+    fn read_f32_rgb_row(&self, y: usize, out: &mut [[f32; 3]]) -> bool {
+        crate::feature_v2_stream::hdr_source_row_to_nits(
+            self.0,
+            y,
+            self.0.hdr_encoding().expect("declared HDR source"),
+            out,
+            crate::feature_defs::FormulaRevision::Rev7,
+        );
+        let inv = 1.0 / crate::feature_v2::HDR_SDR_WHITE_NITS;
+        for p in &mut out[..self.width()] {
+            for c in p {
+                *c *= inv;
+            }
+        }
+        true
+    }
+    fn row_bytes(&self, _: usize) -> &[u8] {
+        &[]
     }
 }

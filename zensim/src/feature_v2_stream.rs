@@ -1124,38 +1124,40 @@ pub(crate) fn hdr_source_row_to_nits(
     revision: crate::feature_defs::FormulaRevision,
 ) {
     let width = src.width();
-    let row_bytes = &src.row_bytes(y)[..width * src.pixel_format().bytes_per_pixel()];
     let mut already_nits = false;
-    match src.pixel_format() {
-        PixelFormat::LinearF32Rgba => {
-            let px = crate::source::packed_row::<[f32; 4]>(row_bytes, width);
-            for (o, p) in out[..width].iter_mut().zip(&px[..width]) {
-                *o = [p[0], p[1], p[2]];
-            }
-        }
-        PixelFormat::Srgb16Rgba => {
-            if let HdrEncoding::Pq { peak_nits } = encoding {
-                crate::transfer::decode_pq_u16_rgba_row_at_revision(
-                    row_bytes,
-                    &mut out[..width],
-                    peak_nits,
-                    revision,
-                );
-                already_nits = true;
-            } else {
-                const INV: f32 = 1.0 / 65535.0;
-                for (x, o) in out[..width].iter_mut().enumerate() {
-                    let off = x * 8;
-                    let r = u16::from_ne_bytes([row_bytes[off], row_bytes[off + 1]]);
-                    let g = u16::from_ne_bytes([row_bytes[off + 2], row_bytes[off + 3]]);
-                    let b = u16::from_ne_bytes([row_bytes[off + 4], row_bytes[off + 5]]);
-                    *o = [r as f32 * INV, g as f32 * INV, b as f32 * INV];
+    if !src.read_f32_rgb_row(y, &mut out[..width]) {
+        let row_bytes = &src.row_bytes(y)[..width * src.pixel_format().bytes_per_pixel()];
+        match src.pixel_format() {
+            PixelFormat::LinearF32Rgba => {
+                let px = crate::source::packed_row::<[f32; 4]>(row_bytes, width);
+                for (o, p) in out[..width].iter_mut().zip(&px[..width]) {
+                    *o = [p[0], p[1], p[2]];
                 }
             }
+            PixelFormat::Srgb16Rgba => {
+                if let HdrEncoding::Pq { peak_nits } = encoding {
+                    crate::transfer::decode_pq_u16_rgba_row_at_revision(
+                        row_bytes,
+                        &mut out[..width],
+                        peak_nits,
+                        revision,
+                    );
+                    already_nits = true;
+                } else {
+                    const INV: f32 = 1.0 / 65535.0;
+                    for (x, o) in out[..width].iter_mut().enumerate() {
+                        let off = x * 8;
+                        let r = u16::from_ne_bytes([row_bytes[off], row_bytes[off + 1]]);
+                        let g = u16::from_ne_bytes([row_bytes[off + 2], row_bytes[off + 3]]);
+                        let b = u16::from_ne_bytes([row_bytes[off + 4], row_bytes[off + 5]]);
+                        *o = [r as f32 * INV, g as f32 * INV, b as f32 * INV];
+                    }
+                }
+            }
+            other => unreachable!(
+                "HDR route accepts LinearF32Rgba/Srgb16Rgba only (validated at the entry); got {other:?}"
+            ),
         }
-        other => unreachable!(
-            "HDR route accepts LinearF32Rgba/Srgb16Rgba only (validated at the entry); got {other:?}"
-        ),
     }
     if !already_nits {
         match encoding {

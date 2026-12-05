@@ -11,9 +11,11 @@
 //!   bit-exact vs cold `compute`), reusing `WarmBScratch` inside `ZensimScratch` with zero
 //!   steady-state heap allocations.
 
+use crate::progress::Stages;
 mod kernels;
 
 use core::ops::Range;
+use how_far::{Complete, Paced, PhaseSpec, Pulse, Total};
 
 #[cfg(feature = "threads")]
 use rayon::prelude::*;
@@ -25,7 +27,10 @@ use crate::color::{
 use crate::diffmap::{DiffmapOptions, DiffmapResult, DiffmapWeighting};
 use crate::error::ZensimError;
 use crate::feature_v2::{HDR_SDR_WHITE_NITS, HdrEncoding, HdrFrontEnd};
-use crate::metric::{Zensim, ZensimResult, apply_mlp_scoring_with_codec, images_byte_identical};
+use crate::metric::{
+    Zensim, ZensimResult, apply_mlp_scoring_with_codec, images_byte_identical,
+    images_byte_identical_hdr,
+};
 use crate::profile::ZensimProfile;
 use crate::source::{AlphaMode, ColorPrimaries, ImageSource, PixelFormat};
 
@@ -227,6 +232,17 @@ impl<'a, S: ImageSource> RowFeed<'a, S> {
     }
 }
 
+fn native_feed<S: ImageSource>(src: &S) -> RowFeed<'_, S> {
+    match src.hdr_encoding() {
+        Some(encoding) => RowFeed::Hdr {
+            src,
+            encoding,
+            inv_unit_nits: 1.0 / crate::feature_v2::HDR_SDR_WHITE_NITS,
+        },
+        None => RowFeed::Sdr(src),
+    }
+}
+
 #[derive(Default)]
 struct RowConvertScratch {
     rgb8: Vec<[u8; 3]>,
@@ -284,6 +300,22 @@ fn load_feed_row<K: Moments2Kernels, S: ImageSource>(
             let opaque = matches!(src.alpha_mode(), AlphaMode::Opaque);
             let primaries = src.color_primaries();
             let need_gamut = primaries != ColorPrimaries::Srgb;
+            if fmt == PixelFormat::LinearF32Rgba && src.planar_f32_row(y).is_none() {
+                scratch.lin.resize(width, [0.0; 3]);
+                crate::streaming::native_sdr_linear_row(src, y, y, &mut scratch.lin[..width]);
+                math.color_linear_f32_row(&scratch.lin[..width], out);
+                return;
+            }
+            if let Some([r, g, b]) = src.planar_f32_row(y) {
+                if !need_gamut {
+                    math.color_linear_planar_row(r, g, b, out);
+                    return;
+                }
+                scratch.lin.resize(width, [0.0; 3]);
+                crate::streaming::native_sdr_linear_row(src, y, y, &mut scratch.lin[..width]);
+                math.color_linear_f32_row(&scratch.lin[..width], out);
+                return;
+            }
             let row_bytes = &src.row_bytes(y)[..width * fmt.bytes_per_pixel()];
 
             match fmt {
@@ -806,7 +838,7 @@ impl ColdStripU3 {
         src: RowFeed<'_, S>,
         dst: RowFeed<'_, D>,
         rows: Range<usize>,
-        stop: Option<&dyn enough::Stop>,
+        pulse: &dyn Pulse,
     ) -> Result<StripAcc, ZensimError> {
         self.s3.reset((rows.start >> 3)..rows.end.div_ceil(8), None);
         self.s2.reset(
@@ -823,12 +855,9 @@ impl ColdStripU3 {
         let w0 = self.s0.geometry.width;
         let mut totals = StripAcc::default();
 
-        for (step_idx, y0) in self.s0.input.clone().enumerate() {
-            if step_idx % 16 == 0
-                && let Some(st) = stop
-            {
-                st.check().map_err(ZensimError::from)?;
-            }
+        let mut pace = Paced::new(pulse, 16);
+        pace.check()?;
+        for y0 in self.s0.input.clone() {
             {
                 let pair_row = &mut self.s0.pair_pixels[y0 & 1];
                 let (a_ch, b_ch) = pair_row.split_at_mut(3);
@@ -847,6 +876,7 @@ impl ColdStripU3 {
                     (&mut b_ch[..3]).try_into().unwrap(),
                 );
                 if self.s0.output.contains(&y0) {
+                    pace.step(1)?;
                     for c in 0..3 {
                         totals.src_xyb_sum[c] += math.sum_plane_row(&a_ch[c][RADIUS..RADIUS + w0]);
                         totals.dst_xyb_sum[c] += math.sum_plane_row(&b_ch[c][RADIUS..RADIUS + w0]);
@@ -904,6 +934,7 @@ impl ColdStripU3 {
         debug_assert_eq!(self.s1.next_output, self.s1.output.end);
         debug_assert_eq!(self.s2.next_output, self.s2.output.end);
         debug_assert_eq!(self.s3.next_output, self.s3.output.end);
+        pace.finish()?;
         Ok(totals)
     }
 }
@@ -913,7 +944,7 @@ fn run_cold_walk<K: Moments2Kernels, S: ImageSource + Sync, D: ImageSource + Syn
     src: RowFeed<'_, S>,
     dst: RowFeed<'_, D>,
     parallel: bool,
-    stop: Option<&dyn enough::Stop>,
+    pulse: &dyn Pulse,
 ) -> Result<(Vec<f64>, [f64; 3]), ZensimError> {
     let w = src.width();
     let h = src.height();
@@ -926,14 +957,14 @@ fn run_cold_walk<K: Moments2Kernels, S: ImageSource + Sync, D: ImageSource + Syn
             .into_par_iter()
             .map_init(
                 || ColdStripU3::new(&g),
-                |strip, r| strip.scan(math, src, dst, r, stop),
+                |strip, r| strip.scan(math, src, dst, r, pulse),
             )
             .collect()
     } else {
         let mut strip = ColdStripU3::new(&g);
         ranges
             .into_iter()
-            .map(|r| strip.scan(math, src, dst, r, stop))
+            .map(|r| strip.scan(math, src, dst, r, pulse))
             .collect()
     };
     #[cfg(not(feature = "threads"))]
@@ -942,7 +973,7 @@ fn run_cold_walk<K: Moments2Kernels, S: ImageSource + Sync, D: ImageSource + Syn
         let mut strip = ColdStripU3::new(&g);
         ranges
             .into_iter()
-            .map(|r| strip.scan(math, src, dst, r, stop))
+            .map(|r| strip.scan(math, src, dst, r, pulse))
             .collect()
     };
 
@@ -1075,6 +1106,10 @@ pub(crate) struct WarmRefMoments2 {
     subs: [CachedSubScale2M; 2],
     scale_fragility: [[f64; 3]; 4],
     ref_xyb_sums: [f64; 3],
+    encoding: Option<HdrEncoding>,
+    // Summed-area color totals on the aligned 8x8 region lattice. These keep
+    // regional mean offsets local without retaining full-resolution X/B pixels.
+    color_prefix: Vec<[f64; 3]>,
 }
 
 fn precompute_y_moments<K: Moments2Kernels>(
@@ -1082,7 +1117,8 @@ fn precompute_y_moments<K: Moments2Kernels>(
     y_scale: &mut CachedYScale,
     s0_ranges: &[Range<usize>],
     scale: usize,
-) -> f64 {
+    pulse: &dyn Pulse,
+) -> Result<f64, ZensimError> {
     let Geometry { width, height } = y_scale.geometry;
     let padded = y_scale.padded;
     let ring = height.min(RING);
@@ -1090,6 +1126,8 @@ fn precompute_y_moments<K: Moments2Kernels>(
     let mut next_out = 0usize;
     let mut row_grads = vec![0.0_f64; height];
 
+    let mut pace = Paced::new(pulse, 16);
+    pace.check()?;
     for y in 0..height {
         let slot = y % ring;
         let p_row = &y_scale.pixels[y * y_scale.pixel_stride..(y + 1) * y_scale.pixel_stride];
@@ -1118,7 +1156,9 @@ fn precompute_y_moments<K: Moments2Kernels>(
             );
             next_out += 1;
         }
+        pace.step(1)?;
     }
+    pace.finish()?;
     debug_assert_eq!(next_out, height);
     let mut grad_sum = 0.0_f64;
     for r in s0_ranges {
@@ -1130,7 +1170,7 @@ fn precompute_y_moments<K: Moments2Kernels>(
         grad_sum += strip_g;
     }
     let inv_n = 1.0 / (width * height) as f64;
-    C_FRAG / (grad_sum * inv_n + C_FRAG)
+    Ok(C_FRAG / (grad_sum * inv_n + C_FRAG))
 }
 
 fn precompute_sub_moments_2m<K: Moments2Kernels>(
@@ -1138,7 +1178,8 @@ fn precompute_sub_moments_2m<K: Moments2Kernels>(
     sub: &mut CachedSubScale2M,
     s0_ranges: &[Range<usize>],
     scale: usize,
-) -> [f64; 3] {
+    pulse: &dyn Pulse,
+) -> Result<[f64; 3], ZensimError> {
     let Geometry { width, height } = sub.geometry;
     let padded = sub.padded;
     let ring = height.min(RING);
@@ -1152,6 +1193,8 @@ fn precompute_sub_moments_2m<K: Moments2Kernels>(
         vec![0.0_f64; height],
     ];
 
+    let mut pace = Paced::new(pulse, 16);
+    pace.check()?;
     for y in 0..height {
         let slot = y % ring;
         let s = sub.pixel_stride;
@@ -1183,7 +1226,9 @@ fn precompute_sub_moments_2m<K: Moments2Kernels>(
             }
             next_out += 1;
         }
+        pace.step(1)?;
     }
+    pace.finish()?;
     debug_assert_eq!(next_out, height);
     let mut grad_sums = [0.0_f64; 3];
     for r in s0_ranges {
@@ -1197,189 +1242,445 @@ fn precompute_sub_moments_2m<K: Moments2Kernels>(
         }
     }
     let inv_n = 1.0 / (width * height) as f64;
-    grad_sums.map(|g| C_FRAG / (g * inv_n + C_FRAG))
+    Ok(grad_sums.map(|g| C_FRAG / (g * inv_n + C_FRAG)))
 }
+
+#[cfg(test)]
+std::thread_local! { static PREPARES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) }; }
 
 fn prepare_warm_impl<K: Moments2Kernels, S: ImageSource>(
     math: K,
     src: RowFeed<'_, S>,
-) -> WarmRefMoments2 {
+    pulse: &dyn Pulse,
+) -> Result<WarmRefMoments2, ZensimError> {
+    #[cfg(test)]
+    PREPARES.with(|n| n.set(n.get() + 1));
     let geometry = geometry_4(src.width(), src.height());
     let [g0, g1, g2, g3] = geometry;
     let s0_ranges = strip_ranges(g0.width, g0.height);
     let k_y = DEFAULT_HAAR_LUMA_MASK_K;
 
-    let mut y0 = CachedYScale::alloc(g0);
-    let mut y1 = CachedYScale::alloc(g1);
-    let mut haar0 = CachedHaarLevel::alloc(g1);
-    let mut haar1 = CachedHaarLevel::alloc(g2);
-    let mut sub2 = CachedSubScale2M::alloc(g2);
-    let mut sub3 = CachedSubScale2M::alloc(g3);
-    let mut scale_fragility = [[0.0; 3]; 4];
+    let mut stages = Stages::new(
+        pulse,
+        &[
+            PhaseSpec::new("reference RGB rows", 1, Total::Exact(g0.height as u64)),
+            PhaseSpec::new("reference luma scale 0", 1, Total::Exact(g0.height as u64)),
+            PhaseSpec::new("reference luma scale 1", 1, Total::Exact(g1.height as u64)),
+            PhaseSpec::new(
+                "reference moments scale 2",
+                1,
+                Total::Exact(g2.height as u64),
+            ),
+            PhaseSpec::new(
+                "reference moments scale 3",
+                1,
+                Total::Exact(g3.height as u64),
+            ),
+            PhaseSpec::new(
+                "reference color tiles",
+                1,
+                Total::Exact(g0.height.div_ceil(8) as u64),
+            ),
+        ],
+    );
+    let result = (|| {
+        let mut y0 = CachedYScale::alloc(g0);
+        let mut y1 = CachedYScale::alloc(g1);
+        let mut haar0 = CachedHaarLevel::alloc(g1);
+        let mut haar1 = CachedHaarLevel::alloc(g2);
+        let mut sub2 = CachedSubScale2M::alloc(g2);
+        let mut sub3 = CachedSubScale2M::alloc(g3);
+        let mut scale_fragility = [[0.0; 3]; 4];
 
-    let mut scratch = RowConvertScratch::default();
-    let mut pair_s0: [[Vec<f32>; 3]; 2] = [planes(y0.pixel_stride), planes(y0.pixel_stride)];
-    let mut pair_s1: [[Vec<f32>; 3]; 2] = [planes(y1.pixel_stride), planes(y1.pixel_stride)];
-    let mut haar0_row_grad = [vec![0.0_f64; g1.height], vec![0.0_f64; g1.height]];
-    let mut haar1_row_grad = [vec![0.0_f64; g2.height], vec![0.0_f64; g2.height]];
-    let mut row_xyb_sums = [
-        vec![0.0_f64; g0.height],
-        vec![0.0_f64; g0.height],
-        vec![0.0_f64; g0.height],
-    ];
+        let mut scratch = RowConvertScratch::default();
+        let mut pair_s0: [[Vec<f32>; 3]; 2] = [planes(y0.pixel_stride), planes(y0.pixel_stride)];
+        let mut pair_s1: [[Vec<f32>; 3]; 2] = [planes(y1.pixel_stride), planes(y1.pixel_stride)];
+        let mut haar0_row_grad = [vec![0.0_f64; g1.height], vec![0.0_f64; g1.height]];
+        let mut haar1_row_grad = [vec![0.0_f64; g2.height], vec![0.0_f64; g2.height]];
+        let mut row_xyb_sums = vec![[0.0_f64; 3]; g0.height];
 
-    for r0 in 0..g0.height {
-        let slot0 = r0 & 1;
-        load_feed_row(math, src, r0, &mut scratch, &mut pair_s0[slot0]);
-        for c in 0..3 {
-            row_xyb_sums[c][r0] = math.sum_plane_row(&pair_s0[slot0][c][RADIUS..RADIUS + g0.width]);
-        }
-        {
-            let dst_y0 = &mut y0.pixels[r0 * y0.pixel_stride..(r0 + 1) * y0.pixel_stride];
-            dst_y0[RADIUS..RADIUS + g0.width]
-                .copy_from_slice(&pair_s0[slot0][1][RADIUS..RADIUS + g0.width]);
-            mirror_plane(dst_y0, g0.width);
-        }
-
-        if r0 % 2 == 1 || r0 == g0.height - 1 {
-            let r1 = r0 / 2;
-            let top0 = (2 * r1) & 1;
-            let bot0 = (2 * r1 + 1).min(g0.height - 1) & 1;
-            let slot1 = r1 & 1;
-            let ref_y0_top = &pair_s0[top0][1][RADIUS..RADIUS + g0.width];
-            let ref_y0_bot = &pair_s0[bot0][1][RADIUS..RADIUS + g0.width];
-            math.downsample_row(
-                ref_y0_top,
-                ref_y0_bot,
-                &mut pair_s1[slot1][1][RADIUS..RADIUS + g1.width],
-            );
-            {
-                let dst_y1 = &mut y1.pixels[r1 * y1.pixel_stride..(r1 + 1) * y1.pixel_stride];
-                dst_y1[RADIUS..RADIUS + g1.width]
-                    .copy_from_slice(&pair_s1[slot1][1][RADIUS..RADIUS + g1.width]);
-                mirror_plane(dst_y1, g1.width);
-            }
-            let h0_off = r1 * haar0.stride;
-            for (ci, c) in [0usize, 2usize].into_iter().enumerate() {
-                haar0_row_grad[ci][r1] = math.downsample_haar_ref_precompute_row(
-                    &pair_s0[top0][c][RADIUS..RADIUS + g0.width],
-                    &pair_s0[bot0][c][RADIUS..RADIUS + g0.width],
-                    ref_y0_top,
-                    ref_y0_bot,
-                    k_y,
-                    &mut pair_s1[slot1][c][RADIUS..RADIUS + g1.width],
-                    &mut haar0.ha[ci][h0_off..h0_off + g1.width],
-                    &mut haar0.va[ci][h0_off..h0_off + g1.width],
-                    &mut haar0.da[ci][h0_off..h0_off + g1.width],
-                    &mut haar0.ymask[h0_off..h0_off + g1.width],
-                    ci == 0,
-                );
-            }
-
-            if r1 % 2 == 1 || r1 == g1.height - 1 {
-                let r2 = r1 / 2;
-                let top1 = (2 * r2) & 1;
-                let bot1 = (2 * r2 + 1).min(g1.height - 1) & 1;
-                let ref_y1_top = &pair_s1[top1][1][RADIUS..RADIUS + g1.width];
-                let ref_y1_bot = &pair_s1[bot1][1][RADIUS..RADIUS + g1.width];
-                let s2_off = r2 * sub2.pixel_stride;
-                math.downsample_row(
-                    ref_y1_top,
-                    ref_y1_bot,
-                    &mut sub2.pixels[1][s2_off + RADIUS..s2_off + RADIUS + g2.width],
-                );
-                mirror_plane(
-                    &mut sub2.pixels[1][s2_off..s2_off + sub2.pixel_stride],
-                    g2.width,
-                );
-                let h1_off = r2 * haar1.stride;
-                for (ci, c) in [0usize, 2usize].into_iter().enumerate() {
-                    haar1_row_grad[ci][r2] = math.downsample_haar_ref_precompute_row(
-                        &pair_s1[top1][c][RADIUS..RADIUS + g1.width],
-                        &pair_s1[bot1][c][RADIUS..RADIUS + g1.width],
-                        ref_y1_top,
-                        ref_y1_bot,
-                        k_y,
-                        &mut sub2.pixels[c][s2_off + RADIUS..s2_off + RADIUS + g2.width],
-                        &mut haar1.ha[ci][h1_off..h1_off + g2.width],
-                        &mut haar1.va[ci][h1_off..h1_off + g2.width],
-                        &mut haar1.da[ci][h1_off..h1_off + g2.width],
-                        &mut haar1.ymask[h1_off..h1_off + g2.width],
-                        ci == 0,
-                    );
-                    mirror_plane(
-                        &mut sub2.pixels[c][s2_off..s2_off + sub2.pixel_stride],
-                        g2.width,
-                    );
+        let color_stride = g0.width.div_ceil(8) + 1;
+        let mut color_prefix = vec![[0.0; 3]; color_stride * (g0.height.div_ceil(8) + 1)];
+        stages.run(|p| {
+            let mut pace = Paced::new(p, 16);
+            pace.check()?;
+            for (r0, row_sums) in row_xyb_sums.iter_mut().enumerate() {
+                let slot0 = r0 & 1;
+                load_feed_row(math, src, r0, &mut scratch, &mut pair_s0[slot0]);
+                for (c, sum) in row_sums.iter_mut().enumerate() {
+                    *sum = math.sum_plane_row(&pair_s0[slot0][c][RADIUS..RADIUS + g0.width]);
                 }
-
-                if r2 % 2 == 1 || r2 == g2.height - 1 {
-                    let r3 = r2 / 2;
-                    let top2 = 2 * r3;
-                    let bot2 = (2 * r3 + 1).min(g2.height - 1);
-                    let s3_off = r3 * sub3.pixel_stride;
+                for (bx, range) in (0..g0.width).step_by(8).enumerate() {
+                    let right = (range + 8).min(g0.width);
                     for c in 0..3 {
-                        math.downsample_row(
-                            &sub2.pixels[c][top2 * sub2.pixel_stride + RADIUS
-                                ..top2 * sub2.pixel_stride + RADIUS + g2.width],
-                            &sub2.pixels[c][bot2 * sub2.pixel_stride + RADIUS
-                                ..bot2 * sub2.pixel_stride + RADIUS + g2.width],
-                            &mut sub3.pixels[c][s3_off + RADIUS..s3_off + RADIUS + g3.width],
-                        );
-                        mirror_plane(
-                            &mut sub3.pixels[c][s3_off..s3_off + sub3.pixel_stride],
-                            g3.width,
-                        );
+                        color_prefix[(r0 / 8 + 1) * color_stride + bx + 1][c] += pair_s0[slot0][c]
+                            [RADIUS + range..RADIUS + right]
+                            .iter()
+                            .map(|&v| f64::from(v))
+                            .sum::<f64>();
                     }
                 }
+                {
+                    let dst_y0 = &mut y0.pixels[r0 * y0.pixel_stride..(r0 + 1) * y0.pixel_stride];
+                    dst_y0[RADIUS..RADIUS + g0.width]
+                        .copy_from_slice(&pair_s0[slot0][1][RADIUS..RADIUS + g0.width]);
+                    mirror_plane(dst_y0, g0.width);
+                }
+
+                if r0 % 2 == 1 || r0 == g0.height - 1 {
+                    let r1 = r0 / 2;
+                    let top0 = (2 * r1) & 1;
+                    let bot0 = (2 * r1 + 1).min(g0.height - 1) & 1;
+                    let slot1 = r1 & 1;
+                    let ref_y0_top = &pair_s0[top0][1][RADIUS..RADIUS + g0.width];
+                    let ref_y0_bot = &pair_s0[bot0][1][RADIUS..RADIUS + g0.width];
+                    math.downsample_row(
+                        ref_y0_top,
+                        ref_y0_bot,
+                        &mut pair_s1[slot1][1][RADIUS..RADIUS + g1.width],
+                    );
+                    {
+                        let dst_y1 =
+                            &mut y1.pixels[r1 * y1.pixel_stride..(r1 + 1) * y1.pixel_stride];
+                        dst_y1[RADIUS..RADIUS + g1.width]
+                            .copy_from_slice(&pair_s1[slot1][1][RADIUS..RADIUS + g1.width]);
+                        mirror_plane(dst_y1, g1.width);
+                    }
+                    let h0_off = r1 * haar0.stride;
+                    for (ci, c) in [0usize, 2usize].into_iter().enumerate() {
+                        haar0_row_grad[ci][r1] = math.downsample_haar_ref_precompute_row(
+                            &pair_s0[top0][c][RADIUS..RADIUS + g0.width],
+                            &pair_s0[bot0][c][RADIUS..RADIUS + g0.width],
+                            ref_y0_top,
+                            ref_y0_bot,
+                            k_y,
+                            &mut pair_s1[slot1][c][RADIUS..RADIUS + g1.width],
+                            &mut haar0.ha[ci][h0_off..h0_off + g1.width],
+                            &mut haar0.va[ci][h0_off..h0_off + g1.width],
+                            &mut haar0.da[ci][h0_off..h0_off + g1.width],
+                            &mut haar0.ymask[h0_off..h0_off + g1.width],
+                            ci == 0,
+                        );
+                    }
+
+                    if r1 % 2 == 1 || r1 == g1.height - 1 {
+                        let r2 = r1 / 2;
+                        let top1 = (2 * r2) & 1;
+                        let bot1 = (2 * r2 + 1).min(g1.height - 1) & 1;
+                        let ref_y1_top = &pair_s1[top1][1][RADIUS..RADIUS + g1.width];
+                        let ref_y1_bot = &pair_s1[bot1][1][RADIUS..RADIUS + g1.width];
+                        let s2_off = r2 * sub2.pixel_stride;
+                        math.downsample_row(
+                            ref_y1_top,
+                            ref_y1_bot,
+                            &mut sub2.pixels[1][s2_off + RADIUS..s2_off + RADIUS + g2.width],
+                        );
+                        mirror_plane(
+                            &mut sub2.pixels[1][s2_off..s2_off + sub2.pixel_stride],
+                            g2.width,
+                        );
+                        let h1_off = r2 * haar1.stride;
+                        for (ci, c) in [0usize, 2usize].into_iter().enumerate() {
+                            haar1_row_grad[ci][r2] = math.downsample_haar_ref_precompute_row(
+                                &pair_s1[top1][c][RADIUS..RADIUS + g1.width],
+                                &pair_s1[bot1][c][RADIUS..RADIUS + g1.width],
+                                ref_y1_top,
+                                ref_y1_bot,
+                                k_y,
+                                &mut sub2.pixels[c][s2_off + RADIUS..s2_off + RADIUS + g2.width],
+                                &mut haar1.ha[ci][h1_off..h1_off + g2.width],
+                                &mut haar1.va[ci][h1_off..h1_off + g2.width],
+                                &mut haar1.da[ci][h1_off..h1_off + g2.width],
+                                &mut haar1.ymask[h1_off..h1_off + g2.width],
+                                ci == 0,
+                            );
+                            mirror_plane(
+                                &mut sub2.pixels[c][s2_off..s2_off + sub2.pixel_stride],
+                                g2.width,
+                            );
+                        }
+
+                        if r2 % 2 == 1 || r2 == g2.height - 1 {
+                            let r3 = r2 / 2;
+                            let top2 = 2 * r3;
+                            let bot2 = (2 * r3 + 1).min(g2.height - 1);
+                            let s3_off = r3 * sub3.pixel_stride;
+                            for c in 0..3 {
+                                math.downsample_row(
+                                    &sub2.pixels[c][top2 * sub2.pixel_stride + RADIUS
+                                        ..top2 * sub2.pixel_stride + RADIUS + g2.width],
+                                    &sub2.pixels[c][bot2 * sub2.pixel_stride + RADIUS
+                                        ..bot2 * sub2.pixel_stride + RADIUS + g2.width],
+                                    &mut sub3.pixels[c]
+                                        [s3_off + RADIUS..s3_off + RADIUS + g3.width],
+                                );
+                                mirror_plane(
+                                    &mut sub3.pixels[c][s3_off..s3_off + sub3.pixel_stride],
+                                    g3.width,
+                                );
+                            }
+                        }
+                    }
+                }
+                pace.step(1)?;
             }
+            pace.finish()?;
+            Ok::<_, ZensimError>(())
+        })?;
+
+        scale_fragility[0][1] =
+            stages.run(|p| precompute_y_moments(math, &mut y0, &s0_ranges, 0, p))?;
+        scale_fragility[1][1] =
+            stages.run(|p| precompute_y_moments(math, &mut y1, &s0_ranges, 1, p))?;
+        scale_fragility[2] =
+            stages.run(|p| precompute_sub_moments_2m(math, &mut sub2, &s0_ranges, 2, p))?;
+        scale_fragility[3] =
+            stages.run(|p| precompute_sub_moments_2m(math, &mut sub3, &s0_ranges, 3, p))?;
+
+        let inv_c0 = 1.0 / (g1.width * g1.height) as f64;
+        let inv_c1 = 1.0 / (g2.width * g2.height) as f64;
+        for (ci, c) in [0usize, 2usize].into_iter().enumerate() {
+            let mut g0_sum = 0.0_f64;
+            let mut g1_sum = 0.0_f64;
+            for r in &s0_ranges {
+                let mut s0_g = 0.0_f64;
+                for &v in &haar0_row_grad[ci][(r.start >> 1)..r.end.div_ceil(2)] {
+                    s0_g += v;
+                }
+                g0_sum += s0_g;
+                let mut s1_g = 0.0_f64;
+                for &v in &haar1_row_grad[ci][(r.start >> 2)..r.end.div_ceil(4)] {
+                    s1_g += v;
+                }
+                g1_sum += s1_g;
+            }
+            scale_fragility[0][c] = C_FRAG / (g0_sum * inv_c0 + C_FRAG);
+            scale_fragility[1][c] = C_FRAG / (g1_sum * inv_c1 + C_FRAG);
         }
-    }
 
-    scale_fragility[0][1] = precompute_y_moments(math, &mut y0, &s0_ranges, 0);
-    scale_fragility[1][1] = precompute_y_moments(math, &mut y1, &s0_ranges, 1);
-    scale_fragility[2] = precompute_sub_moments_2m(math, &mut sub2, &s0_ranges, 2);
-    scale_fragility[3] = precompute_sub_moments_2m(math, &mut sub3, &s0_ranges, 3);
-
-    let inv_c0 = 1.0 / (g1.width * g1.height) as f64;
-    let inv_c1 = 1.0 / (g2.width * g2.height) as f64;
-    for (ci, c) in [0usize, 2usize].into_iter().enumerate() {
-        let mut g0_sum = 0.0_f64;
-        let mut g1_sum = 0.0_f64;
+        let mut ref_xyb_sums = [0.0_f64; 3];
         for r in &s0_ranges {
-            let mut s0_g = 0.0_f64;
-            for &v in &haar0_row_grad[ci][(r.start >> 1)..r.end.div_ceil(2)] {
-                s0_g += v;
+            for c in 0..3 {
+                let mut strip_s = 0.0_f64;
+                for row in &row_xyb_sums[r.clone()] {
+                    strip_s += row[c];
+                }
+                ref_xyb_sums[c] += strip_s;
             }
-            g0_sum += s0_g;
-            let mut s1_g = 0.0_f64;
-            for &v in &haar1_row_grad[ci][(r.start >> 2)..r.end.div_ceil(4)] {
-                s1_g += v;
-            }
-            g1_sum += s1_g;
         }
-        scale_fragility[0][c] = C_FRAG / (g0_sum * inv_c0 + C_FRAG);
-        scale_fragility[1][c] = C_FRAG / (g1_sum * inv_c1 + C_FRAG);
-    }
 
-    let mut ref_xyb_sums = [0.0_f64; 3];
-    for r in &s0_ranges {
-        for c in 0..3 {
-            let mut strip_s = 0.0_f64;
-            for &v in &row_xyb_sums[c][r.clone()] {
-                strip_s += v;
+        stages.run(|p| {
+            let mut pace = Paced::new(p, 16);
+            pace.check()?;
+            for by in 1..=g0.height.div_ceil(8) {
+                let mut row = [0.0; 3];
+                for bx in 1..color_stride {
+                    let idx = by * color_stride + bx;
+                    for (c, sum) in row.iter_mut().enumerate() {
+                        *sum += color_prefix[idx][c];
+                        color_prefix[idx][c] = *sum + color_prefix[idx - color_stride][c];
+                    }
+                }
+                pace.step(1)?;
             }
-            ref_xyb_sums[c] += strip_s;
+            pace.finish()?;
+            Ok::<_, ZensimError>(())
+        })?;
+        Ok(WarmRefMoments2 {
+            geometry,
+            y_scales: [y0, y1],
+            haar: [haar0, haar1],
+            subs: [sub2, sub3],
+            scale_fragility,
+            ref_xyb_sums,
+            color_prefix,
+            encoding: match src {
+                RowFeed::Hdr { encoding, .. } => Some(encoding),
+                _ => None,
+            },
+        })
+    })();
+    stages.complete(result)
+}
+
+/// Borrowed parent context: no cloned planes or reference recomputation.
+#[derive(Clone, Copy)]
+struct YView<'a> {
+    cache: &'a CachedYScale,
+    x: usize,
+    y: usize,
+    geometry: Geometry,
+}
+impl YView<'_> {
+    fn pixel_neighbor(&self, y: usize, delta: isize) -> &[f32] {
+        let parent_y = y_tap((self.y + y) as isize + delta, self.cache.geometry.height);
+        &self.cache.pixel_row(parent_y)[self.x..]
+    }
+    fn pixel_row(&self, y: usize) -> &[f32] {
+        &self.cache.pixel_row(y + self.y)[self.x..]
+    }
+    fn mean_row(&self, y: usize) -> &[f32] {
+        &self.cache.mean_row(y + self.y)[self.x..]
+    }
+    fn sa_row(&self, y: usize) -> &[f32] {
+        &self.cache.sa_row(y + self.y)[self.x..]
+    }
+}
+#[derive(Clone, Copy)]
+struct SubView<'a> {
+    cache: &'a CachedSubScale2M,
+    x: usize,
+    y: usize,
+}
+impl SubView<'_> {
+    fn pixel_neighbor(&self, c: usize, y: usize, delta: isize) -> &[f32] {
+        let parent_y = y_tap((self.y + y) as isize + delta, self.cache.geometry.height);
+        &self.cache.pixel_row(c, parent_y)[self.x..]
+    }
+    fn pixel_row(&self, c: usize, y: usize) -> &[f32] {
+        &self.cache.pixel_row(c, y + self.y)[self.x..]
+    }
+    fn mean_row(&self, c: usize, y: usize) -> &[f32] {
+        &self.cache.mean_row(c, y + self.y)[self.x..]
+    }
+    fn sa_row(&self, c: usize, y: usize) -> &[f32] {
+        &self.cache.sa_row(c, y + self.y)[self.x..]
+    }
+}
+struct HaarView<'a> {
+    stride: usize,
+    ha: [&'a [f32]; 2],
+    va: [&'a [f32]; 2],
+    da: [&'a [f32]; 2],
+    ymask: &'a [f32],
+}
+pub(crate) struct WarmRefView<'a> {
+    geometry: [Geometry; 4],
+    y_scales: [YView<'a>; 2],
+    subs: [SubView<'a>; 2],
+    haar: [HaarView<'a>; 2],
+    scale_fragility: [[f64; 3]; 4],
+    ref_xyb_sums: [f64; 3],
+    encoding: Option<HdrEncoding>,
+}
+impl WarmRefMoments2 {
+    pub(crate) fn encoding(&self) -> Option<HdrEncoding> {
+        self.encoding
+    }
+    fn view(&self) -> WarmRefView<'_> {
+        self.slice(0, 0, self.geometry[0].width, self.geometry[0].height)
+    }
+    /// Origins preserve all four dyadic phases. Extents must preserve the final
+    /// scale's footprint unless they reach the parent edge. Minimum: 8 x 8.
+    pub(crate) fn region(
+        &self,
+        rect: (usize, usize, usize, usize),
+    ) -> Result<WarmRefView<'_>, ZensimError> {
+        let (x, y, w, h) = rect;
+        if w < 8 || h < 8 {
+            return Err(ZensimError::ImageTooSmall);
+        }
+        let parent = self.geometry[0];
+        let right = x
+            .checked_add(w)
+            .filter(|&r| r <= parent.width)
+            .ok_or(ZensimError::DimensionMismatch)?;
+        let bottom = y
+            .checked_add(h)
+            .filter(|&r| r <= parent.height)
+            .ok_or(ZensimError::DimensionMismatch)?;
+        if x % 8 != 0
+            || y % 8 != 0
+            || (w % 8 != 0 && right != parent.width)
+            || (h % 8 != 0 && bottom != parent.height)
+        {
+            return Err(ZensimError::InvalidRegion);
+        }
+        Ok(self.slice(x, y, w, h))
+    }
+    fn slice(&self, x: usize, y: usize, w: usize, h: usize) -> WarmRefView<'_> {
+        let geometry = geometry_4(w, h);
+        let y_scales = core::array::from_fn(|i| YView {
+            cache: &self.y_scales[i],
+            x: x >> i,
+            y: y >> i,
+            geometry: geometry[i],
+        });
+        let subs = core::array::from_fn(|i| SubView {
+            cache: &self.subs[i],
+            x: x >> (i + 2),
+            y: y >> (i + 2),
+        });
+        let haar = core::array::from_fn(|i| {
+            let c = &self.haar[i];
+            let off = (y >> (i + 1)) * c.stride + (x >> (i + 1));
+            HaarView {
+                stride: c.stride,
+                ha: c.ha.each_ref().map(|p| &p[off..]),
+                va: c.va.each_ref().map(|p| &p[off..]),
+                da: c.da.each_ref().map(|p| &p[off..]),
+                ymask: &c.ymask[off..],
+            }
+        });
+        let color_stride = self.geometry[0].width.div_ceil(8) + 1;
+        let top = y / 8;
+        let left = x / 8;
+        let bottom = (y + h).div_ceil(8);
+        let right = (x + w).div_ceil(8);
+        let ref_xyb_sums = if x == 0 && y == 0 && geometry[0] == self.geometry[0] {
+            self.ref_xyb_sums
+        } else {
+            core::array::from_fn(|c| {
+                (self.color_prefix[bottom * color_stride + right][c]
+                    - self.color_prefix[top * color_stride + right][c])
+                    - (self.color_prefix[bottom * color_stride + left][c]
+                        - self.color_prefix[top * color_stride + left][c])
+            })
+        };
+        WarmRefView {
+            geometry,
+            y_scales,
+            subs,
+            haar,
+            scale_fragility: self.scale_fragility,
+            ref_xyb_sums,
+            encoding: self.encoding,
         }
     }
-
-    WarmRefMoments2 {
-        geometry,
-        y_scales: [y0, y1],
-        haar: [haar0, haar1],
-        subs: [sub2, sub3],
-        scale_fragility,
-        ref_xyb_sums,
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn memory_bytes(&self) -> usize {
+        let f = core::mem::size_of::<f32>();
+        core::mem::size_of::<Self>()
+            + self.color_prefix.capacity() * core::mem::size_of::<[f64; 3]>()
+            + f * (self
+                .y_scales
+                .iter()
+                .map(|c| c.pixels.capacity() + c.mean_a.capacity() + c.sa_proxy.capacity())
+                .sum::<usize>()
+                + self
+                    .subs
+                    .iter()
+                    .map(|c| {
+                        c.pixels
+                            .iter()
+                            .chain(&c.mean_a)
+                            .chain(&c.sa_proxy)
+                            .map(Vec::capacity)
+                            .sum::<usize>()
+                    })
+                    .sum::<usize>()
+                + self
+                    .haar
+                    .iter()
+                    .map(|c| {
+                        c.ha.iter()
+                            .chain(&c.va)
+                            .chain(&c.da)
+                            .map(Vec::capacity)
+                            .sum::<usize>()
+                            + c.ymask.capacity()
+                    })
+                    .sum::<usize>())
     }
 }
 
@@ -1430,7 +1731,7 @@ impl WarmDstYRing {
         math: K,
         y: usize,
         src_y_row: &[f32],
-        ref_y: &CachedYScale,
+        ref_y: &YView<'_>,
         y_total: &mut RowTotals,
         dm_plane: &mut [f32],
         dm_y0: usize,
@@ -1473,9 +1774,9 @@ impl WarmDstYRing {
                 ref_y.mean_row(out_y),
                 ref_y.sa_row(out_y),
                 PixelStencil {
-                    before: [ref_y.pixel_row(y_tap(center - 1, height)), d_before],
+                    before: [ref_y.pixel_neighbor(out_y, -1), d_before],
                     center: [ref_y.pixel_row(out_y), d_current],
-                    after: [ref_y.pixel_row(y_tap(center + 1, height)), d_after],
+                    after: [ref_y.pixel_neighbor(out_y, 1), d_after],
                     width,
                     height,
                     y: out_y,
@@ -1549,7 +1850,7 @@ impl WarmDstSubRing {
         &mut self,
         math: K,
         y: usize,
-        ref_sub: &CachedSubScale2M,
+        ref_sub: &SubView<'_>,
         totals: &mut [RowTotals; 3],
         dm_plane: &mut [f32],
         dm_y0: usize,
@@ -1594,12 +1895,9 @@ impl WarmDstSubRing {
                     ref_sub.mean_row(c, out_y),
                     ref_sub.sa_row(c, out_y),
                     PixelStencil {
-                        before: [
-                            ref_sub.pixel_row(c, y_tap(center - 1, height)),
-                            &d_before[c],
-                        ],
+                        before: [ref_sub.pixel_neighbor(c, out_y, -1), &d_before[c]],
                         center: [ref_sub.pixel_row(c, out_y), &d_current[c]],
-                        after: [ref_sub.pixel_row(c, y_tap(center + 1, height)), &d_after[c]],
+                        after: [ref_sub.pixel_neighbor(c, out_y, 1), &d_after[c]],
                         width,
                         height,
                         y: out_y,
@@ -1646,10 +1944,10 @@ impl WarmCompareStrip {
     fn scan<K: Moments2Kernels, D: ImageSource, const EMIT_DIFFMAP: bool>(
         &mut self,
         math: K,
-        warm: &WarmRefMoments2,
+        warm: &WarmRefView<'_>,
         dst: RowFeed<'_, D>,
         rows: Range<usize>,
-        stop: Option<&dyn enough::Stop>,
+        pulse: &dyn Pulse,
         dm_scales: &mut [&mut [f32]; 4],
         dm_cfg: &WarmDiffmapWeights,
     ) -> Result<StripAcc, ZensimError> {
@@ -1666,15 +1964,13 @@ impl WarmCompareStrip {
         let [g0, g1, g2, _g3] = warm.geometry;
         let mut totals = StripAcc::default();
 
-        for (step_idx, y0) in self.s0_y.input.clone().enumerate() {
-            if step_idx % 16 == 0
-                && let Some(st) = stop
-            {
-                st.check().map_err(ZensimError::from)?;
-            }
+        let mut pace = Paced::new(pulse, 16);
+        pace.check()?;
+        for y0 in self.s0_y.input.clone() {
             let slot0 = y0 & 1;
             load_feed_row(math, dst, y0, &mut self.scratch, &mut self.pair_s0[slot0]);
             if self.s0_y.output.contains(&y0) {
+                pace.step(1)?;
                 for c in 0..3 {
                     totals.dst_xyb_sum[c] +=
                         math.sum_plane_row(&self.pair_s0[slot0][c][RADIUS..RADIUS + g0.width]);
@@ -1822,6 +2118,7 @@ impl WarmCompareStrip {
         debug_assert_eq!(self.s1_y.next_output, self.s1_y.output.end);
         debug_assert_eq!(self.s2.next_output, self.s2.output.end);
         debug_assert_eq!(self.s3.next_output, self.s3.output.end);
+        pace.finish()?;
         Ok(totals)
     }
 }
@@ -1829,6 +2126,8 @@ impl WarmCompareStrip {
 #[derive(Default)]
 pub(crate) struct WarmBScratch {
     strips: Vec<WarmCompareStrip>,
+    pub(crate) diffmap: Vec<f32>,
+    local_dm: [Vec<f32>; 4],
 }
 
 impl WarmBScratch {
@@ -1924,11 +2223,11 @@ impl WarmDiffmapWeights {
 
 fn run_warm_walk<K: Moments2Kernels, D: ImageSource + Sync>(
     math: K,
-    warm: &WarmRefMoments2,
+    warm: &WarmRefView<'_>,
     dst: RowFeed<'_, D>,
     scratch: &mut WarmBScratch,
     parallel: bool,
-    stop: Option<&dyn enough::Stop>,
+    pulse: &dyn Pulse,
 ) -> Result<(Vec<f64>, [f64; 3]), ZensimError> {
     let g = warm.geometry;
     let ranges = strip_ranges(g[0].width, g[0].height);
@@ -1947,7 +2246,7 @@ fn run_warm_walk<K: Moments2Kernels, D: ImageSource + Sync>(
             .zip(ranges.into_par_iter())
             .map(|(strip, r)| {
                 let mut empty: [&mut [f32]; 4] = [&mut [], &mut [], &mut [], &mut []];
-                strip.scan::<K, D, false>(math, warm, dst, r, stop, &mut empty, &dummy_cfg)
+                strip.scan::<K, D, false>(math, warm, dst, r, pulse, &mut empty, &dummy_cfg)
             })
             .collect()
     } else {
@@ -1956,7 +2255,7 @@ fn run_warm_walk<K: Moments2Kernels, D: ImageSource + Sync>(
             .into_iter()
             .map(|r| {
                 let mut empty: [&mut [f32]; 4] = [&mut [], &mut [], &mut [], &mut []];
-                s0.scan::<K, D, false>(math, warm, dst, r, stop, &mut empty, &dummy_cfg)
+                s0.scan::<K, D, false>(math, warm, dst, r, pulse, &mut empty, &dummy_cfg)
             })
             .collect()
     };
@@ -1968,7 +2267,7 @@ fn run_warm_walk<K: Moments2Kernels, D: ImageSource + Sync>(
             .into_iter()
             .map(|r| {
                 let mut empty: [&mut [f32]; 4] = [&mut [], &mut [], &mut [], &mut []];
-                s0.scan::<K, D, false>(math, warm, dst, r, stop, &mut empty, &dummy_cfg)
+                s0.scan::<K, D, false>(math, warm, dst, r, pulse, &mut empty, &dummy_cfg)
             })
             .collect()
     };
@@ -1986,7 +2285,7 @@ fn run_warm_walk<K: Moments2Kernels, D: ImageSource + Sync>(
     ))
 }
 
-fn apply_b_contrast_masking(diffmap: &mut [f32], ref_y: &CachedYScale, strength: f32) {
+fn apply_b_contrast_masking(diffmap: &mut [f32], ref_y: &YView<'_>, strength: f32) {
     let width = ref_y.geometry.width;
     let height = ref_y.geometry.height;
     let r = RADIUS;
@@ -2130,7 +2429,7 @@ type DiffmapWalkOut = Result<(Vec<f64>, [f64; 3], Vec<f32>), ZensimError>;
 
 fn process_warm_diffmap_strip<K: Moments2Kernels, D: ImageSource + Sync>(
     math: K,
-    warm: &WarmRefMoments2,
+    warm: &WarmRefView<'_>,
     dst: RowFeed<'_, D>,
     r: Range<usize>,
     dm_cfg: &WarmDiffmapWeights,
@@ -2138,7 +2437,7 @@ fn process_warm_diffmap_strip<K: Moments2Kernels, D: ImageSource + Sync>(
     strip: &mut WarmCompareStrip,
     local_dm: &mut [Vec<f32>; 4],
     fused_strip: &mut [f32],
-    stop: Option<&dyn enough::Stop>,
+    pulse: &dyn Pulse,
 ) -> Result<StripAcc, ZensimError> {
     let g = warm.geometry;
     let w0 = g[0].width;
@@ -2166,7 +2465,7 @@ fn process_warm_diffmap_strip<K: Moments2Kernels, D: ImageSource + Sync>(
         &mut p2[..lens[2]],
         &mut p3[..lens[3]],
     ];
-    let acc = strip.scan::<K, D, true>(math, warm, dst, r, stop, &mut slices, dm_cfg)?;
+    let acc = strip.scan::<K, D, true>(math, warm, dst, r, pulse, &mut slices, dm_cfg)?;
 
     let [blend0, blend1, blend2, blend3] = dm_cfg.scale_blend;
     blend_warm_diffmap_scale::<1>(&local_dm[0][..lens[0]], w0, fused_strip, w0, blend0);
@@ -2192,11 +2491,11 @@ fn process_warm_diffmap_strip<K: Moments2Kernels, D: ImageSource + Sync>(
 
 fn run_warm_diffmap_walk<K: Moments2Kernels, D: ImageSource + Sync>(
     math: K,
-    warm: &WarmRefMoments2,
+    warm: &WarmRefView<'_>,
     dst: RowFeed<'_, D>,
     options: DiffmapOptions,
     parallel: bool,
-    stop: Option<&dyn enough::Stop>,
+    pulse: &dyn Pulse,
 ) -> DiffmapWalkOut {
     let g = warm.geometry;
     let (w0, h0) = (g[0].width, g[0].height);
@@ -2229,7 +2528,7 @@ fn run_warm_diffmap_walk<K: Moments2Kernels, D: ImageSource + Sync>(
                         strip,
                         local_dm,
                         fused_strip,
-                        stop,
+                        pulse,
                     )
                 },
             )
@@ -2253,7 +2552,7 @@ fn run_warm_diffmap_walk<K: Moments2Kernels, D: ImageSource + Sync>(
                 &mut strip,
                 &mut local_dm,
                 &mut fused[start_px..end_px],
-                stop,
+                pulse,
             )?;
             total.merge(&acc);
         }
@@ -2277,7 +2576,7 @@ fn run_warm_diffmap_walk<K: Moments2Kernels, D: ImageSource + Sync>(
                 &mut strip,
                 &mut local_dm,
                 &mut fused[start_px..end_px],
-                stop,
+                pulse,
             )?;
             total.merge(&acc);
         }
@@ -2354,7 +2653,7 @@ pub(crate) fn compute_b(
         src: RowFeed<'a, S>,
         dst: RowFeed<'a, D>,
         parallel: bool,
-        stop: Option<&'a dyn enough::Stop>,
+        pulse: &'a dyn Pulse,
     }
     impl<S: ImageSource + Sync, D: ImageSource + Sync>
         KernelCall<Result<(Vec<f64>, [f64; 3]), ZensimError>> for ColdCall<'_, S, D>
@@ -2363,16 +2662,20 @@ pub(crate) fn compute_b(
             &mut self,
             math: K,
         ) -> Result<(Vec<f64>, [f64; 3]), ZensimError> {
-            run_cold_walk(math, self.src, self.dst, self.parallel, self.stop)
+            run_cold_walk(math, self.src, self.dst, self.parallel, self.pulse)
         }
     }
-    let call = ColdCall {
-        src: RowFeed::Sdr(source),
-        dst: RowFeed::Sdr(distorted),
-        parallel,
-        stop: z.stop_ref(),
-    };
-    let (features, mean_offset) = dispatch_with_kernels(call)?;
+    let (features, mean_offset) = crate::progress::with_stop(z.stop_ref(), |pulse| {
+        crate::progress::stage(pulse, "candidate rows", source.height() as u64, |pulse| {
+            let call = ColdCall {
+                src: native_feed(source),
+                dst: native_feed(distorted),
+                parallel,
+                pulse,
+            };
+            dispatch_with_kernels(call)
+        })
+    })?;
     z.check_stop()?;
     finish_b_result(
         features,
@@ -2400,7 +2703,7 @@ pub(crate) fn compute_b_hdr(
         z.max_pixels(),
     )?;
     z.check_stop()?;
-    if images_byte_identical(source, distorted) {
+    if images_byte_identical_hdr(source, distorted, encoding) {
         return finish_b_result(
             vec![0.0; 288],
             [0.0; 3],
@@ -2414,7 +2717,7 @@ pub(crate) fn compute_b_hdr(
         src: RowFeed<'a, S>,
         dst: RowFeed<'a, D>,
         parallel: bool,
-        stop: Option<&'a dyn enough::Stop>,
+        pulse: &'a dyn Pulse,
     }
     impl<S: ImageSource + Sync, D: ImageSource + Sync>
         KernelCall<Result<(Vec<f64>, [f64; 3]), ZensimError>> for HdrCall<'_, S, D>
@@ -2423,24 +2726,28 @@ pub(crate) fn compute_b_hdr(
             &mut self,
             math: K,
         ) -> Result<(Vec<f64>, [f64; 3]), ZensimError> {
-            run_cold_walk(math, self.src, self.dst, self.parallel, self.stop)
+            run_cold_walk(math, self.src, self.dst, self.parallel, self.pulse)
         }
     }
-    let call = HdrCall {
-        src: RowFeed::Hdr {
-            src: source,
-            encoding,
-            inv_unit_nits,
-        },
-        dst: RowFeed::Hdr {
-            src: distorted,
-            encoding,
-            inv_unit_nits,
-        },
-        parallel,
-        stop: z.stop_ref(),
-    };
-    let (features, mean_offset) = dispatch_with_kernels(call)?;
+    let (features, mean_offset) = crate::progress::with_stop(z.stop_ref(), |pulse| {
+        crate::progress::stage(pulse, "candidate rows", source.height() as u64, |pulse| {
+            let call = HdrCall {
+                src: RowFeed::Hdr {
+                    src: source,
+                    encoding,
+                    inv_unit_nits,
+                },
+                dst: RowFeed::Hdr {
+                    src: distorted,
+                    encoding,
+                    inv_unit_nits,
+                },
+                parallel,
+                pulse,
+            };
+            dispatch_with_kernels(call)
+        })
+    })?;
     z.check_stop()?;
     finish_b_result(
         features,
@@ -2451,19 +2758,23 @@ pub(crate) fn compute_b_hdr(
     )
 }
 
-pub(crate) fn precompute_b_reference(source: &impl ImageSource) -> WarmRefMoments2 {
+pub(crate) fn precompute_b_reference_pulse(
+    source: &impl ImageSource,
+    pulse: &dyn Pulse,
+) -> Result<WarmRefMoments2, ZensimError> {
     struct PrepCall<'a, S: ImageSource> {
         src: RowFeed<'a, S>,
+        pulse: &'a dyn Pulse,
     }
-    impl<S: ImageSource> KernelCall<WarmRefMoments2> for PrepCall<'_, S> {
-        fn call<K: Moments2Kernels>(&mut self, math: K) -> WarmRefMoments2 {
-            prepare_warm_impl(math, self.src)
+    impl<S: ImageSource> KernelCall<Result<WarmRefMoments2, ZensimError>> for PrepCall<'_, S> {
+        fn call<K: Moments2Kernels>(&mut self, math: K) -> Result<WarmRefMoments2, ZensimError> {
+            prepare_warm_impl(math, self.src, self.pulse)
         }
     }
-    let call = PrepCall {
-        src: RowFeed::Sdr(source),
-    };
-    dispatch_with_kernels(call)
+    dispatch_with_kernels(PrepCall {
+        src: native_feed(source),
+        pulse,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -2486,27 +2797,40 @@ impl ImageSource for DummySource {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn precompute_b_reference_linear_planar(
     planes: [&[f32]; 3],
     width: usize,
     height: usize,
     stride: usize,
 ) -> WarmRefMoments2 {
+    precompute_b_reference_linear_planar_pulse(planes, width, height, stride, &how_far::NoPulse)
+        .expect("NoPulse cannot stop preparation")
+}
+pub(crate) fn precompute_b_reference_linear_planar_pulse(
+    planes: [&[f32]; 3],
+    width: usize,
+    height: usize,
+    stride: usize,
+    pulse: &dyn Pulse,
+) -> Result<WarmRefMoments2, ZensimError> {
+    pulse.check()?;
     struct PrepPlanarCall<'a> {
         planes: [&'a [f32]; 3],
         width: usize,
         height: usize,
         stride: usize,
+        pulse: &'a dyn Pulse,
     }
-    impl KernelCall<WarmRefMoments2> for PrepPlanarCall<'_> {
-        fn call<K: Moments2Kernels>(&mut self, math: K) -> WarmRefMoments2 {
+    impl KernelCall<Result<WarmRefMoments2, ZensimError>> for PrepPlanarCall<'_> {
+        fn call<K: Moments2Kernels>(&mut self, math: K) -> Result<WarmRefMoments2, ZensimError> {
             let feed: RowFeed<'_, DummySource> = RowFeed::LinearPlanar {
                 planes: self.planes,
                 width: self.width,
                 height: self.height,
                 stride: self.stride,
             };
-            prepare_warm_impl(math, feed)
+            prepare_warm_impl(math, feed, self.pulse)
         }
     }
     let call = PrepPlanarCall {
@@ -2514,24 +2838,29 @@ pub(crate) fn precompute_b_reference_linear_planar(
         width,
         height,
         stride,
+        pulse,
     };
     dispatch_with_kernels(call)
 }
 
-pub(crate) fn compute_b_with_ref_into(
+pub(crate) fn compute_b_with_ref_into_pulse(
     z: &Zensim,
     warm: &WarmRefMoments2,
     distorted: &impl ImageSource,
     scratch: &mut WarmBScratch,
     parallel: bool,
+    pulse: &dyn Pulse,
 ) -> Result<ZensimResult, ZensimError> {
     z.check_stop()?;
+    if warm.encoding != distorted.hdr_encoding() {
+        return Err(ZensimError::UnsupportedPixelFormat);
+    }
     struct WarmCall<'a, D: ImageSource> {
         warm: &'a WarmRefMoments2,
         dst: RowFeed<'a, D>,
         scratch: &'a mut WarmBScratch,
         parallel: bool,
-        stop: Option<&'a dyn enough::Stop>,
+        pulse: &'a dyn Pulse,
     }
     impl<D: ImageSource + Sync> KernelCall<Result<(Vec<f64>, [f64; 3]), ZensimError>>
         for WarmCall<'_, D>
@@ -2542,23 +2871,33 @@ pub(crate) fn compute_b_with_ref_into(
         ) -> Result<(Vec<f64>, [f64; 3]), ZensimError> {
             run_warm_walk(
                 math,
-                self.warm,
+                &self.warm.view(),
                 self.dst,
                 self.scratch,
                 self.parallel,
-                self.stop,
+                self.pulse,
             )
         }
     }
-    let call = WarmCall {
-        warm,
-        dst: RowFeed::Sdr(distorted),
-        scratch,
-        parallel,
-        stop: z.stop_ref(),
-    };
-    let (features, mean_offset) = dispatch_with_kernels(call)?;
+    let (features, mean_offset) = crate::progress::stage(
+        pulse,
+        "candidate rows",
+        distorted.height() as u64,
+        |pulse| {
+            let call = WarmCall {
+                warm,
+                dst: native_feed(distorted),
+                scratch,
+                parallel,
+                pulse,
+            };
+            dispatch_with_kernels(call)
+        },
+    )?;
     z.check_stop()?;
+    if warm.encoding != distorted.hdr_encoding() {
+        return Err(ZensimError::UnsupportedPixelFormat);
+    }
     finish_b_result(
         features,
         mean_offset,
@@ -2568,12 +2907,13 @@ pub(crate) fn compute_b_with_ref_into(
     )
 }
 
-pub(crate) fn compute_b_with_ref_and_diffmap(
+pub(crate) fn compute_b_with_ref_and_diffmap_pulse(
     z: &Zensim,
     warm: &WarmRefMoments2,
     distorted: &impl ImageSource,
     options: DiffmapOptions,
     parallel: bool,
+    pulse: &dyn Pulse,
 ) -> Result<DiffmapResult, ZensimError> {
     z.check_stop()?;
     struct DmCall<'a, D: ImageSource> {
@@ -2581,28 +2921,35 @@ pub(crate) fn compute_b_with_ref_and_diffmap(
         dst: RowFeed<'a, D>,
         options: DiffmapOptions,
         parallel: bool,
-        stop: Option<&'a dyn enough::Stop>,
+        pulse: &'a dyn Pulse,
     }
     impl<D: ImageSource + Sync> KernelCall<DiffmapWalkOut> for DmCall<'_, D> {
         fn call<K: Moments2Kernels>(&mut self, math: K) -> DiffmapWalkOut {
             run_warm_diffmap_walk(
                 math,
-                self.warm,
+                &self.warm.view(),
                 self.dst,
                 self.options,
                 self.parallel,
-                self.stop,
+                self.pulse,
             )
         }
     }
-    let call = DmCall {
-        warm,
-        dst: RowFeed::Sdr(distorted),
-        options,
-        parallel,
-        stop: z.stop_ref(),
-    };
-    let (features, mean_offset, diffmap) = dispatch_with_kernels(call)?;
+    let (features, mean_offset, diffmap) = crate::progress::stage(
+        pulse,
+        "candidate rows",
+        distorted.height() as u64,
+        |pulse| {
+            let call = DmCall {
+                warm,
+                dst: native_feed(distorted),
+                options,
+                parallel,
+                pulse,
+            };
+            dispatch_with_kernels(call)
+        },
+    )?;
     z.check_stop()?;
     let width = distorted.width();
     let height = distorted.height();
@@ -2622,6 +2969,9 @@ pub(crate) fn compute_b_with_ref_and_diffmap_linear_planar(
     options: DiffmapOptions,
     parallel: bool,
 ) -> Result<DiffmapResult, ZensimError> {
+    if warm.encoding.is_some() {
+        return Err(ZensimError::UnsupportedPixelFormat);
+    }
     z.check_stop()?;
     struct DmPlanarCall<'a> {
         warm: &'a WarmRefMoments2,
@@ -2631,7 +2981,7 @@ pub(crate) fn compute_b_with_ref_and_diffmap_linear_planar(
         stride: usize,
         options: DiffmapOptions,
         parallel: bool,
-        stop: Option<&'a dyn enough::Stop>,
+        pulse: &'a dyn Pulse,
     }
     impl KernelCall<DiffmapWalkOut> for DmPlanarCall<'_> {
         fn call<K: Moments2Kernels>(&mut self, math: K) -> DiffmapWalkOut {
@@ -2643,28 +2993,326 @@ pub(crate) fn compute_b_with_ref_and_diffmap_linear_planar(
             };
             run_warm_diffmap_walk(
                 math,
-                self.warm,
+                &self.warm.view(),
                 feed,
                 self.options,
                 self.parallel,
-                self.stop,
+                self.pulse,
             )
         }
     }
-    let call = DmPlanarCall {
-        warm,
-        planes,
-        width,
-        height,
-        stride,
-        options,
-        parallel,
-        stop: z.stop_ref(),
-    };
-    let (features, mean_offset, diffmap) = dispatch_with_kernels(call)?;
+    let (features, mean_offset, diffmap) = crate::progress::with_stop(z.stop_ref(), |pulse| {
+        crate::progress::stage(pulse, "candidate rows", height as u64, |pulse| {
+            let call = DmPlanarCall {
+                warm,
+                planes,
+                width,
+                height,
+                stride,
+                options,
+                parallel,
+                pulse,
+            };
+            dispatch_with_kernels(call)
+        })
+    })?;
     z.check_stop()?;
     let result = finish_b_result(features, mean_offset, width, height, false)?;
     Ok(DiffmapResult::from_parts_internal(
         result, diffmap, width, height,
     ))
+}
+
+/// All region reference reads go through the parent's strided views.
+pub(crate) fn compute_b_view_into(
+    z: &Zensim,
+    view: &WarmRefView<'_>,
+    dst: &impl ImageSource,
+    scratch: &mut WarmBScratch,
+    maps: bool,
+    stop: Option<&dyn enough::Stop>,
+) -> Result<ZensimResult, ZensimError> {
+    crate::progress::with_stop(stop, |pulse| {
+        compute_b_view_pulse(z, view, dst, scratch, maps, pulse)
+    })
+}
+pub(crate) fn compute_b_view_pulse(
+    z: &Zensim,
+    view: &WarmRefView<'_>,
+    dst: &impl ImageSource,
+    scratch: &mut WarmBScratch,
+    maps: bool,
+    pulse: &dyn Pulse,
+) -> Result<ZensimResult, ZensimError> {
+    if dst.width() != view.geometry[0].width || dst.height() != view.geometry[0].height {
+        return Err(ZensimError::DimensionMismatch);
+    }
+    if view.encoding != dst.hdr_encoding() {
+        return Err(ZensimError::UnsupportedPixelFormat);
+    }
+    z.check_stop()?;
+    struct Call<'a, 'r, D: ImageSource> {
+        view: &'a WarmRefView<'r>,
+        dst: &'a D,
+        scratch: &'a mut WarmBScratch,
+        maps: bool,
+        pulse: &'a dyn Pulse,
+    }
+    impl<D: ImageSource> KernelCall<Result<(Vec<f64>, [f64; 3]), ZensimError>> for Call<'_, '_, D> {
+        fn call<K: Moments2Kernels>(
+            &mut self,
+            math: K,
+        ) -> Result<(Vec<f64>, [f64; 3]), ZensimError> {
+            if !self.maps {
+                return run_warm_walk(
+                    math,
+                    self.view,
+                    native_feed(self.dst),
+                    self.scratch,
+                    false,
+                    self.pulse,
+                );
+            }
+            let g = self.view.geometry;
+            let w = g[0].width;
+            let h = g[0].height;
+            self.scratch.ensure_strips(&g, 1);
+            self.scratch.diffmap.resize(w * h, 0.0);
+            self.scratch.diffmap.fill(0.0);
+            let options = DiffmapOptions::default();
+            let cfg = WarmDiffmapWeights::from_options(options);
+            let mut total = StripAcc::default();
+            for r in strip_ranges(w, h) {
+                let start = r.start * w;
+                let end = r.end * w;
+                total.merge(&process_warm_diffmap_strip(
+                    math,
+                    self.view,
+                    native_feed(self.dst),
+                    r,
+                    &cfg,
+                    options,
+                    &mut self.scratch.strips[0],
+                    &mut self.scratch.local_dm,
+                    &mut self.scratch.diffmap[start..end],
+                    self.pulse,
+                )?);
+            }
+            let inv = 1.0 / (w * h) as f64;
+            Ok((
+                pack_288_warm(&total, &g, &self.view.scale_fragility),
+                core::array::from_fn(|c| (self.view.ref_xyb_sums[c] - total.dst_xyb_sum[c]) * inv),
+            ))
+        }
+    }
+    let (features, offset) =
+        crate::progress::stage(pulse, "candidate rows", dst.height() as u64, |pulse| {
+            dispatch_with_kernels(Call {
+                view,
+                dst,
+                scratch,
+                maps,
+                pulse,
+            })
+        })?;
+    z.check_stop()?;
+    finish_b_result(features, offset, dst.width(), dst.height(), false)
+}
+#[cfg(feature = "zenpsy")]
+pub(crate) fn compute_b_retained_into(
+    z: &Zensim,
+    warm: &WarmRefMoments2,
+    dst: &impl ImageSource,
+    scratch: &mut WarmBScratch,
+    maps: bool,
+    pulse: &dyn Pulse,
+) -> Result<ZensimResult, ZensimError> {
+    compute_b_view_pulse(z, &warm.view(), dst, scratch, maps, pulse)
+}
+
+#[cfg(test)]
+mod region_tests {
+    use super::*;
+    use crate::{RgbSlice, ZensimScratch};
+    #[test]
+    fn region_reads_parent_planes_after_input_drop_and_matches_local_constant_reference() {
+        let z = Zensim::new(ZensimProfile::B).with_parallel(false);
+        let mut original = vec![[96u8, 112, 128]; 128 * 96];
+        let pre = z
+            .precompute_reference(&RgbSlice::new(&original, 128, 96))
+            .unwrap();
+        let parent = pre.b_ref.as_deref().unwrap();
+        let region = parent.region((16, 8, 64, 64)).unwrap();
+        for s in 0..2 {
+            assert_eq!(
+                region.y_scales[s].mean_row(0).as_ptr(),
+                parent.y_scales[s].mean_row(8 >> s)[16 >> s..].as_ptr()
+            );
+            assert_eq!(
+                region.y_scales[s].sa_row(0).as_ptr(),
+                parent.y_scales[s].sa_row(8 >> s)[16 >> s..].as_ptr()
+            );
+            assert_eq!(
+                region.haar[s].ha[0].as_ptr(),
+                parent.haar[s].ha[0][(8 >> (s + 1)) * parent.haar[s].stride + (16 >> (s + 1))..]
+                    .as_ptr()
+            );
+            assert_eq!(
+                region.subs[s].pixel_row(1, 0).as_ptr(),
+                parent.subs[s].pixel_row(1, 8 >> (s + 2))[16 >> (s + 2)..].as_ptr()
+            );
+        }
+        original.fill([255, 0, 0]);
+        drop(original);
+        let candidate: Vec<_> = (0..64 * 64)
+            .map(|i| [96 + (i % 7) as u8, 112 - (i % 5) as u8, 128])
+            .collect();
+        let candidate = RgbSlice::new(&candidate, 64, 64);
+        let local = vec![[96u8, 112, 128]; 64 * 64];
+        let expected = z
+            .compute(&RgbSlice::new(&local, 64, 64), &candidate)
+            .unwrap();
+        PREPARES.with(|n| n.set(0));
+        let result = z
+            .compute_region_with_ref_into(
+                &pre,
+                (16, 8, 64, 64),
+                &candidate,
+                &mut ZensimScratch::new(),
+            )
+            .unwrap();
+        assert_eq!(result.score().to_bits(), expected.score().to_bits());
+        assert_eq!(result.features(), expected.features());
+        assert!(result.score() < 100.0);
+        PREPARES.with(|n| assert_eq!(n.get(), 0, "region recomputed reference"));
+    }
+    #[test]
+    fn concurrent_regions_borrow_one_parent_without_locks() {
+        let z = Zensim::new(ZensimProfile::B).with_parallel(false);
+        let input: Vec<_> = (0..129 * 97)
+            .map(|i| [(i % 253) as u8, (i * 7 % 251) as u8, (i * 13 % 249) as u8])
+            .collect();
+        let pre = z
+            .precompute_reference(&RgbSlice::new(&input, 129, 97))
+            .unwrap();
+        drop(input);
+        let candidate = vec![[100u8, 110, 120]; 64 * 64];
+        let cand = RgbSlice::new(&candidate, 64, 64);
+        let rects = [(0, 0, 64, 64), (8, 8, 64, 64), (64, 32, 64, 64)];
+        let expected = rects.map(|r| {
+            z.compute_region_with_ref_into(&pre, r, &cand, &mut ZensimScratch::new())
+                .unwrap()
+                .score()
+                .to_bits()
+        });
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = rects
+                .into_iter()
+                .map(|r| {
+                    let z = &z;
+                    let pre = &pre;
+                    let cand = &cand;
+                    scope.spawn(move || {
+                        PREPARES.with(|n| n.set(0));
+                        let result = z
+                            .compute_region_with_ref_into(pre, r, cand, &mut ZensimScratch::new())
+                            .unwrap();
+                        PREPARES.with(|n| assert_eq!(n.get(), 0));
+                        result.score().to_bits()
+                    })
+                })
+                .collect();
+            assert_eq!(
+                jobs.into_iter()
+                    .map(|j| j.join().unwrap())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        });
+        let warm = pre.b_ref.as_deref().unwrap();
+        for r in [
+            (1, 0, 64, 64),
+            (0, 1, 64, 64),
+            (0, 0, 63, 64),
+            (128, 0, 8, 64),
+            (usize::MAX, 0, 64, 64),
+            (0, 0, 0, 64),
+        ] {
+            assert!(warm.region(r).is_err(), "{r:?}");
+        }
+        assert!(
+            warm.region((64, 32, 65, 65)).is_ok(),
+            "odd parent edge allowed"
+        );
+    }
+}
+
+#[cfg(test)]
+mod region_color_oracle_tests {
+    use super::*;
+
+    #[test]
+    fn textured_region_color_table_matches_direct_native_xyb_sums() {
+        let (width, height) = (129, 97);
+        let source: Vec<[u8; 3]> = (0..width * height)
+            .map(|i| {
+                let x = i % width;
+                let y = i / width;
+                [
+                    ((17 * x + 31 * y + 3 * x * y) % 256) as u8,
+                    ((43 * x + 11 * y + 7 * x * y) % 256) as u8,
+                    ((5 * x + 61 * y + x * y) % 256) as u8,
+                ]
+            })
+            .collect();
+        let z = Zensim::new(ZensimProfile::B).with_parallel(false);
+        let pre = z
+            .precompute_reference(&crate::RgbSlice::new(&source, width, height))
+            .unwrap();
+        let parent = pre.b_ref.as_deref().unwrap();
+        struct Oracle<'a> {
+            parent: &'a WarmRefMoments2,
+            source: &'a [[u8; 3]],
+            width: usize,
+        }
+        impl KernelCall<()> for Oracle<'_> {
+            fn call<K: Moments2Kernels>(&mut self, math: K) {
+                let mut native = planes(self.parent.y_scales[0].pixel_stride);
+                for (x, y, w, h) in [
+                    (8, 16, 56, 64),
+                    (8, 8, 121, 89),
+                    (120, 88, 9, 9),
+                    (16, 88, 112, 9),
+                ] {
+                    PREPARES.with(|n| n.set(0));
+                    let view = self.parent.region((x, y, w, h)).unwrap();
+                    let mut direct = [0.0_f64; 3];
+                    // Convert native source rows independently of the cache/SAT,
+                    // and sum exactly the requested active samples in f64.
+                    for row in y..y + h {
+                        math.color_rgb8_row(
+                            &self.source[row * self.width..(row + 1) * self.width],
+                            &mut native,
+                        );
+                        for (c, sum) in direct.iter_mut().enumerate() {
+                            for &sample in &native[c][RADIUS + x..RADIUS + x + w] {
+                                *sum += f64::from(sample);
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        view.ref_xyb_sums.map(f64::to_bits),
+                        direct.map(f64::to_bits),
+                        "region ({x},{y},{w},{h})"
+                    );
+                    PREPARES.with(|n| assert_eq!(n.get(), 0, "query recomputed reference"));
+                }
+            }
+        }
+        dispatch_with_kernels(Oracle {
+            parent,
+            source: &source,
+            width,
+        });
+    }
 }

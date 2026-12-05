@@ -20,6 +20,20 @@
 
 ### Serving improvements
 
+#### zensim
+
+- Skip progress phase allocation for non-reporting callers while preserving stop checks; retain parallel A row conversion and reference downsampling.
+- Report scoped row/strip/scale progress through `how-far` in native preparation and prepared scoring, including B parent-cache regions; preserve cancellation and timeout reasons.
+- Adopt the pinned `zenpsy-testkit` contract and exhaustive progress/cancellation checks for the adapter.
+
+- Bound borrowed-region SIMD tail loads, including spatial neighbors; right/bottom-edge regions retain parent reference planes without copying.
+- Reject mismatched automatic HDR declarations and conflicting explicit HDR tags before decoding or identity shortcuts; untagged explicit HDR input remains supported.
+
+- Add native independent-stride F32 RGB ingress for SDR and declared Linear/PQ/HLG HDR; packed score arithmetic is preserved.
+- Add B parent-cache region evaluation with checked dyadic alignment, borrowed reference planes, and caller-owned scratch.
+- Add opt-in `zenpsy-api` integration for A/B, owned preparation, B region borrowing, explicit diagnostics, and retained B diffmap lending.
+- Use the explicit `mul_add_relaxed` SIMD spelling to preserve existing arithmetic with current magetypes deprecation checks.
+
 - Accept strided planar input through the last visible pixel and reuse one warm B scratch strip for serial scoring.
 - Reduce Rev7 source dispatch and use the canonical scalar kernel for incomplete SIMD edge groups.
 - Add opt-in `GamutMapping::Preserve` for Display P3 and BT.2020 SDR input. Clipping remains the default.

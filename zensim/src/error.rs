@@ -26,6 +26,12 @@ pub enum ZensimError {
     #[error("Row stride is smaller than width * bytes_per_pixel")]
     InvalidStride,
 
+    /// A parent-cache region does not preserve the four-scale dyadic lattice.
+    #[error(
+        "parent-cache region must have 8-pixel-aligned origin and extents (except parent edges)"
+    )]
+    InvalidRegion,
+
     /// Image dimensions exceed the configured `max_pixels` cap, or the
     /// notional pixel/byte count overflows `usize` on the current target
     /// (e.g. `width * height` wraps on 32-bit / wasm32). Use
@@ -95,3 +101,12 @@ impl From<enough::StopReason> for ZensimError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("Unsupported pixel format: {0}")]
 pub struct UnsupportedFormat(pub &'static str);
+
+impl how_far::AsStopReason for ZensimError {
+    fn as_stop_reason(&self) -> Option<enough::StopReason> {
+        match self {
+            Self::Cancelled { reason } => Some(*reason),
+            _ => None,
+        }
+    }
+}

@@ -438,6 +438,15 @@ macro_rules! define_row_math {
                 $V::load_t(self.0, x[start..start + $W].try_into().unwrap())
             }
 
+            // A borrowed region can end inside the parent's padded row. Only
+            // materialize this vector's lanes; never read past that row slice.
+            #[inline(always)]
+            fn load_tail(self, x: &[f32], start: usize) -> $V<T> {
+                $V::from_array_t(self.0, core::array::from_fn(|i| {
+                    x.get(start + i).copied().unwrap_or(0.0)
+                }))
+            }
+
             #[inline(always)]
             fn store(self, v: $V<T>, x: &mut [f32], start: usize) {
                 v.store((&mut x[start..start + $W]).try_into().unwrap());
@@ -758,7 +767,7 @@ macro_rules! define_row_math {
             }
 
             #[inline(always)]
-            fn spatial_ultra_side(
+            fn spatial_ultra_side<const BOUNDED: bool>(
                 self,
                 pixels: &PixelStencil<'_>,
                 side: usize,
@@ -768,12 +777,15 @@ macro_rules! define_row_math {
                 need_sym_g: bool,
             ) -> ($V<T>, $V<T>, $V<T>, $V<T>) {
                 let zero = self.splat(0.0);
+                let load = |row: &[f32], start| {
+                    if BOUNDED { self.load_tail(row, start) } else { self.load(row, start) }
+                };
                 let i = x + RADIUS;
-                let center = self.load(pixels.center[side], i);
-                let dx = self.load(pixels.center[side], i + 1) - center;
-                let dy = self.load(pixels.after[side], i) - center;
-                let back_x = center - self.load(pixels.center[side], i - 1);
-                let back_y = center - self.load(pixels.before[side], i);
+                let center = load(pixels.center[side], i);
+                let dx = load(pixels.center[side], i + 1) - center;
+                let dy = load(pixels.after[side], i) - center;
+                let back_x = center - load(pixels.center[side], i - 1);
+                let back_y = center - load(pixels.before[side], i);
                 let hx = dx.abs();
                 let hy = dy.abs();
                 let px = back_x.abs();
@@ -835,9 +847,9 @@ macro_rules! define_row_math {
                         .min(one);
 
                         let (a, sym_g_a, ba, ra) =
-                            self.spatial_ultra_side(&pixels, 0, x, block_x, phase_y, true);
+                            self.spatial_ultra_side::<false>(&pixels, 0, x, block_x, phase_y, true);
                         let (b, _, bb, rb) =
-                            self.spatial_ultra_side(&pixels, 1, x, block_x, phase_y, false);
+                            self.spatial_ultra_side::<false>(&pixels, 1, x, block_x, phase_y, false);
 
                         let rae = (a - b).abs();
                         let rg = (ra - rb).abs();
@@ -1028,8 +1040,8 @@ macro_rules! define_row_math {
                     ($x:expr, $block_x:expr, $n_valid:expr, $masked:expr, $live:expr) => {{
                         let x = $x;
                         let block_x = $block_x;
-                        let mean_a = self.load(mean_a_row, x);
-                        let sa = self.load(sa_row, x);
+                        let mean_a = if $masked { self.load_tail(mean_a_row, x) } else { self.load(mean_a_row, x) };
+                        let sa = if $masked { self.load_tail(sa_row, x) } else { self.load(sa_row, x) };
                         let m1 = self.vertical_slice_sum(taps_bc, x);
                         let mean_b = m1 * self.splat(MEAN) + offset;
                         let mean_e = mean_a - mean_b;
@@ -1039,9 +1051,9 @@ macro_rules! define_row_math {
                         .min(one);
 
                         let (a, _, ba, ra) =
-                            self.spatial_ultra_side(&pixels, 0, x, block_x, phase_y, false);
+                            self.spatial_ultra_side::<$masked>(&pixels, 0, x, block_x, phase_y, false);
                         let (b, _, bb, rb) =
-                            self.spatial_ultra_side(&pixels, 1, x, block_x, phase_y, false);
+                            self.spatial_ultra_side::<$masked>(&pixels, 1, x, block_x, phase_y, false);
 
                         let rae = (a - b).abs();
                         let rg = (ra - rb).abs();

@@ -70,7 +70,8 @@ KADID TERMINAL failed both registered limits against two research models. CLIC 2
 
 sRGB 8-bit RGB or RGBA (`RgbSlice`, `RgbaSlice`, `imgref`), 16-bit and linear `f32` through
 `StridedBytes`, Display P3 and BT.2020 primaries (clipped to sRGB), and `zenpixels` buffers
-with the `zenpixels` feature. Both images must have the same size; images smaller than 64
+with the `zenpixels` feature. `StridedPlanar` borrows independent F32 RGB plane
+strides and declares SDR linear light or explicit HDR encoding. Both images must have the same size; images smaller than 64
 pixels in either dimension are reflect-padded.
 
 `compute_hdr` decodes declared linear, PQ or HLG input to absolute light and uses
@@ -81,7 +82,9 @@ light without clipping. Details: [HDR input](docs/PROFILES.md#hdr-input).
 
 `avx512`, `threads` and `imgref` are on by default. `training` exposes the linear-model
 internals, `classification` the error-classification API used by `zensim-regress`, and
-`zenpixels` the `ZenpixelsSource` adapter.
+`zenpixels` the `ZenpixelsSource` adapter. `zenpsy` enables typed metric, owned
+warm-reference, borrowed B region, and diagnostic lending adapters; see
+[prepared input and integration](docs/PROFILES.md#strided-planar-and-prepared-hdr-input).
 
 ## License
 

@@ -263,3 +263,68 @@ recorded separately.
 
 [Per-case SDR comparison](../benchmarks/profile_a_phase3_parity_2026-11-04.tsv),
 [validation, removal counts and artifact pointer](../benchmarks/profile_a_phase3_2026-11-04.pointer.md).
+
+## Strided planar and prepared HDR input
+
+`StridedPlanar::new([red, green, blue], width, height, [r_stride, g_stride,
+b_stride], primaries)` borrows three F32 planes. Strides count samples and can
+vary independently; the final row needs only its active samples. Padding is
+never converted. The regular `precompute_reference`, `compute_with_ref_into`,
+and `compute_with_ref_and_diffmap` methods accept this `ImageSource` directly.
+B reads the planes through its native row front end without an RGBA packing
+buffer. SDR values are linear light; `.with_hdr(HdrEncoding::...)` explicitly
+selects absolute linear nits, PQ, or HLG and the associated display conditions.
+Automatic pairs must have matching HDR declarations, including display
+parameters; mixed SDR/HDR pairs are refused in either order. Explicit
+`compute_hdr` continues to accept untagged packed inputs, but any declared tag
+must match its supplied encoding.
+Both A and B preserve the established packed front-end arithmetic, including
+HDR light above SDR white. Existing packed sources continue to work.
+
+## Borrowed B regions
+
+`compute_region_with_ref_into(&parent, (x, y, width, height), &candidate,
+&mut scratch)` evaluates a region from a B `PrecomputedReference`. Origins must
+be divisible by eight. Extents must also be divisible by eight unless they
+reach a parent edge; both dimensions must be at least eight. Invalid phase,
+overflow, bounds, and candidate dimensions return errors.
+
+A region borrows the parent luma pixels, box means, susceptibility proxies,
+coarse RGB planes, and Haar coefficients at each dyadic origin. It performs
+zero reference preparation and allocates no persistent crop reference planes.
+Each caller owns its candidate scratch; independent calls can share an
+immutable parent across threads. Source pixels may be changed or dropped as
+soon as preparation completes.
+
+Reference neighborhoods and fragility normalization retain parent context.
+Reference color totals come from a small parent-owned summed-area table on the
+8×8 lattice, so mean offsets use the actual region. Candidate neighborhoods
+reflect at region edges. These
+semantics deliberately differ from preparing a fresh crop, particularly near
+boundaries and when the crop's texture differs from the whole reference.
+A does not expose this B-specific parent-moment region operation.
+
+## zenpsy-api integration
+
+The opt-in `zenpsy` feature implements `Metric` and `PrepareReference` on
+`Zensim` for SDR input. `zenpsy::ZenpsyMetric` defaults to B and also supports A;
+its `.with_hdr(encoding)` configures explicit HDR display conditions. It accepts
+sRGB RGB8 and native F32 RGB packed or planar input in sRGB, Display P3, or
+BT.2020 primaries. HDR transfer tags must match that explicit configuration.
+Linear HDR samples are absolute nits: relative diffuse-white metadata is
+refused. HLG input must be scene code values, since the configured display
+model performs the rendering. Unsupported layouts, non-finite active samples,
+alpha, range, matrix, and pending orientation are refused.
+
+Prepared references own their caches and retain no caller pixels or controls.
+`PrepareRegion` borrows B's parent-cache views, without caller crop pixels;
+A returns `UnsupportedRequest` for regions. The adapter runs serially, honoring
+any `max_threads` ceiling, and checks operation-local cancellation and pixel
+limits. Scalar key `zensim` retains the native score (higher is better, perfect
+100); diagnostic key `zensim.diffmap` retains default native diffmap units
+(lower is better, perfect zero). Maps are off by default. B's `with_evaluation`
+lends its actual retained `WarmBScratch` map; requesting an owned result copies
+the requested map. `release_scratch` frees candidate buffers while retaining
+the reference cache. Factory memory estimates include owned cache storage;
+`ZenpsyReference::persistent_bytes` reports actual allocation sizes. Candidate
+scratch estimates are unknown. B regions add zero persistent reference bytes.
