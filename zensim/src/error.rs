@@ -101,3 +101,12 @@ impl From<enough::StopReason> for ZensimError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("Unsupported pixel format: {0}")]
 pub struct UnsupportedFormat(pub &'static str);
+
+impl how_far::AsStopReason for ZensimError {
+    fn as_stop_reason(&self) -> Option<enough::StopReason> {
+        match self {
+            Self::Cancelled { reason } => Some(*reason),
+            _ => None,
+        }
+    }
+}

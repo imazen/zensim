@@ -361,8 +361,23 @@ impl Metric for ZenpsyMetric {
         candidate: &FrameView<'_>,
         opts: EvalOpts<'_>,
     ) -> MetricResult<Self::Output> {
-        let mut warm = self.warm_reference(reference, opts)?;
-        warm.evaluate(candidate, opts)
+        use how_far::{Complete, PhaseSpec, Stages, Total};
+        let mut stages = Stages::new(
+            opts.pulse(),
+            &[
+                PhaseSpec::new("prepare reference", 1, Total::Unknown),
+                PhaseSpec::new("evaluate candidate", 1, Total::Unknown),
+            ],
+        );
+        let result = (|| {
+            let mut warm = stages.run_classified(api::is_stopped, |p| {
+                self.warm_reference(reference, opts.with_pulse(p))
+            })?;
+            stages.run_classified(api::is_stopped, |p| {
+                warm.evaluate(candidate, opts.with_pulse(p))
+            })
+        })();
+        stages.complete_classified(result, api::is_stopped)
     }
 }
 impl PrepareReference for ZenpsyMetric {
@@ -423,7 +438,9 @@ impl PrepareReference for ZenpsyMetric {
     ) -> MetricResult<Self::Prepared> {
         let z = self.configured(opts)?;
         let source = Source::new(reference, self.hdr, opts)?;
-        let reference = z.precompute_reference(&source).map_err(native)?;
+        let reference = z
+            .precompute_reference_pulse(&source, opts.pulse())
+            .map_err(native)?;
         opts.checkpoint()?;
         Ok(ZenpsyReference {
             factory: self.clone(),
@@ -465,22 +482,23 @@ impl ZenpsyReference {
                 &source,
                 &mut self.scratch.b_scratch,
                 opts.diagnostics(),
-                Some(opts.stop()),
+                opts.pulse(),
             )
             .map_err(native)?
         } else if opts.diagnostics() {
             let (result, map, _, _) = z
-                .compute_with_ref_and_diffmap(
+                .compute_with_ref_and_diffmap_pulse(
                     &self.reference,
                     &source,
                     crate::DiffmapOptions::default(),
+                    opts.pulse(),
                 )
                 .map_err(native)?
                 .into_parts();
             self.map = map;
             result
         } else {
-            z.compute_with_ref_into(&self.reference, &source, &mut self.scratch)
+            z.compute_with_ref_into_pulse(&self.reference, &source, &mut self.scratch, opts.pulse())
                 .map_err(native)?
         };
         opts.checkpoint()?;
@@ -549,20 +567,26 @@ impl PrepareRegion for ZenpsyReference {
             .b_ref
             .as_deref()
             .ok_or_else(|| error(ErrorKind::UnsupportedRequest))?;
-        let view = warm
-            .region((
+        let view = crate::progress::stage(opts.pulse(), "borrow parent region", 1, |p| {
+            let mut pace = how_far::Paced::new(p, 1);
+            pace.check()?;
+            let view = warm.region((
                 r.x as usize,
                 r.y as usize,
                 r.width as usize,
                 r.height as usize,
-            ))
-            .map_err(|e| {
-                if e == ZensimError::InvalidRegion {
-                    error(ErrorKind::UnsupportedRequest)
-                } else {
-                    native(e)
-                }
-            })?;
+            ))?;
+            pace.step(1)?;
+            pace.finish()?;
+            Ok(view)
+        })
+        .map_err(|e| {
+            if e == ZensimError::InvalidRegion {
+                error(ErrorKind::UnsupportedRequest)
+            } else {
+                native(e)
+            }
+        })?;
         opts.checkpoint()?;
         Ok(ZenpsyRegion {
             factory: self.factory.clone(),
@@ -577,13 +601,13 @@ impl ZenpsyRegion<'_> {
         let source = Source::new(candidate, self.factory.hdr, opts)?;
         crate::metric::check_within_max_pixels(source.width(), source.height(), z.max_pixels())
             .map_err(native)?;
-        let result = crate::moments2::compute_b_view_into(
+        let result = crate::moments2::compute_b_view_pulse(
             &z,
             &self.view,
             &source,
             &mut self.scratch.b_scratch,
             opts.diagnostics(),
-            Some(opts.stop()),
+            opts.pulse(),
         )
         .map_err(native)?;
         opts.checkpoint()?;

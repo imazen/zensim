@@ -297,3 +297,5 @@ pub(crate) const NUM_SCALES: usize = 4;
 /// Opt-in typed metric and warm-cache adapter for zenpsy-api.
 #[cfg(feature = "zenpsy")]
 pub mod zenpsy;
+
+mod progress;

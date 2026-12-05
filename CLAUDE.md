@@ -57,6 +57,12 @@ pushed tag and GitHub release.
 
 ## Known Bugs
 
+- Resolved prepared progress/cancellation gaps (2026-12-05): native prepared
+  work reports exact active row/strip/scale totals, excluding repeated halos.
+  Legacy A walks can return partial accumulators after a stop; pulse callers
+  latch the first stop reason and discard that output, preserving one-shot
+  timeout callbacks. Cold adapter preparation and scoring use distinct phases.
+
 - Resolved prepared-region/HDR admission bugs (2026-12-04): right-edge cache
   views can have shorter mean/susceptibility and pixel tails than a SIMD vector.
   Warm partial vectors now bound all reference loads without copying planes;

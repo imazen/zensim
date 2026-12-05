@@ -742,16 +742,29 @@ impl crate::metric::Zensim {
         distorted: &impl ImageSource,
         options: impl Into<DiffmapOptions>,
     ) -> Result<DiffmapResult, ZensimError> {
+        let options = options.into();
+        crate::progress::with_stop(self.stop_ref(), |p| {
+            self.compute_with_ref_and_diffmap_pulse(precomputed, distorted, options, p)
+        })
+    }
+    pub(crate) fn compute_with_ref_and_diffmap_pulse(
+        &self,
+        precomputed: &PrecomputedReference,
+        distorted: &impl ImageSource,
+        options: DiffmapOptions,
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<DiffmapResult, ZensimError> {
+        pulse.check()?;
         crate::metric::validate_ref_match(precomputed, distorted)?;
         crate::metric::validate_declared_hdr(distorted, self.max_pixels())?;
         if self.profile() != crate::ZensimProfile::B && distorted.hdr_encoding().is_some() {
-            return self.compute_with_ref_and_diffmap(
+            return self.compute_with_ref_and_diffmap_pulse(
                 precomputed,
                 &crate::source::HdrNormalized(distorted),
                 options,
+                pulse,
             );
         }
-        let options = options.into();
         let params = self.profile().params();
         if distorted.width() == 0 || distorted.height() == 0 {
             return Err(ZensimError::ImageTooSmall);
@@ -772,12 +785,13 @@ impl crate::metric::Zensim {
                 .ok_or(ZensimError::ModelLoadFailed {
                     reason: "reference cache pyramid family differs from scorer; precompute with this profile",
                 })?;
-            return crate::moments2::compute_b_with_ref_and_diffmap(
+            return crate::moments2::compute_b_with_ref_and_diffmap_pulse(
                 self,
                 warm,
                 distorted,
                 options,
                 self.parallel(),
+                pulse,
             );
         }
         if precomputed.b_ref.is_some() {
@@ -788,66 +802,86 @@ impl crate::metric::Zensim {
         self.check_stop()?;
         let config = config_from_params(params, self.parallel());
         crate::metric::validate_cached_revision(precomputed, config.revision())?;
-        let (per_scale_ch, scale_blend) = options.weighting.resolve_multiscale(
-            params.weights,
-            config.num_scales,
-            options.include_edge_mse,
-            options.include_hf,
+        use how_far::{Complete, PhaseSpec, Stages, Total};
+        let mut stages = Stages::new(
+            pulse,
+            &[
+                PhaseSpec::new("diagnostic map", 1, Total::Unknown),
+                PhaseSpec::new("native score", 1, Total::Unknown),
+            ],
         );
+        let result = (|| {
+            let (per_scale_ch, scale_blend) = options.weighting.resolve_multiscale(
+                params.weights,
+                config.num_scales,
+                options.include_edge_mse,
+                options.include_hf,
+            );
 
-        let guided = false;
+            let guided = false;
 
-        // Fused: compute the full zensim score AND the multi-scale diffmap in a
-        // single pipeline. Each scale's SSIM error is collected, then coarser
-        // scales are upsampled and blended with trained scale weights.
-        // Sub-64px distorted is reflect-padded to align with the (padded)
-        // reference pyramid; the reflect-pad keeps the original image in the
-        // top-left, so the diffmap trim below recovers it via `width`/`height`.
-        let (result, diffmap_padded, padded_width) =
-            if width < crate::metric::MIN_PYRAMID_DIM || height < crate::metric::MIN_PYRAMID_DIM {
-                let d = crate::metric::reflect_pad_to_min(distorted);
-                crate::streaming::compute_zensim_streaming_with_ref_and_diffmap(
-                    precomputed,
-                    &d,
-                    &config,
-                    params.weights,
-                    &per_scale_ch,
-                    &scale_blend,
-                    guided,
-                    self.stop_ref(),
-                )
-            } else {
-                crate::streaming::compute_zensim_streaming_with_ref_and_diffmap(
-                    precomputed,
-                    distorted,
-                    &config,
-                    params.weights,
-                    &per_scale_ch,
-                    &scale_blend,
-                    guided,
-                    self.stop_ref(),
-                )
-            };
-        self.check_stop()?;
-        let result = self.score_diffmap(result, &config, width, height, || {
-            self.compute_with_ref(precomputed, distorted)
-        })?;
+            // Fused: compute the full zensim score AND the multi-scale diffmap in a
+            // single pipeline. Each scale's SSIM error is collected, then coarser
+            // scales are upsampled and blended with trained scale weights.
+            // Sub-64px distorted is reflect-padded to align with the (padded)
+            // reference pyramid; the reflect-pad keeps the original image in the
+            // top-left, so the diffmap trim below recovers it via `width`/`height`.
+            let (result, diffmap_padded, padded_width) = stages.run(|p| {
+                if width < crate::metric::MIN_PYRAMID_DIM || height < crate::metric::MIN_PYRAMID_DIM
+                {
+                    let d = crate::metric::reflect_pad_to_min(distorted);
+                    crate::streaming::compute_map_with_ref_pulse(
+                        precomputed,
+                        &d,
+                        &config,
+                        params.weights,
+                        &per_scale_ch,
+                        &scale_blend,
+                        guided,
+                        p,
+                    )
+                } else {
+                    crate::streaming::compute_map_with_ref_pulse(
+                        precomputed,
+                        distorted,
+                        &config,
+                        params.weights,
+                        &per_scale_ch,
+                        &scale_blend,
+                        guided,
+                        p,
+                    )
+                }
+            })?;
+            self.check_stop()?;
+            let result = stages.run(|p| {
+                self.score_diffmap(result, &config, width, height, || {
+                    self.compute_with_ref_into_pulse(
+                        precomputed,
+                        distorted,
+                        &mut crate::ZensimScratch::new(),
+                        p,
+                    )
+                })
+            })?;
 
-        let diffmap = finish_diffmap(
-            diffmap_padded,
-            precomputed,
-            width,
-            height,
-            padded_width,
-            options,
-        );
+            let diffmap = finish_diffmap(
+                diffmap_padded,
+                precomputed,
+                width,
+                height,
+                padded_width,
+                options,
+            );
 
-        Ok(DiffmapResult {
-            result,
-            diffmap,
-            width,
-            height,
-        })
+            Ok(DiffmapResult {
+                result,
+                diffmap,
+                width,
+                height,
+            })
+        })();
+        stages.complete(result)
     }
 
     /// Compare planar linear RGB f32 against a precomputed reference, producing

@@ -1113,9 +1113,22 @@ impl Zensim {
         &self,
         source: &impl ImageSource,
     ) -> Result<crate::streaming::PrecomputedReference, ZensimError> {
+        crate::progress::with_stop(self.stop_ref(), |pulse| {
+            self.precompute_reference_pulse(source, pulse)
+        })
+    }
+
+    pub(crate) fn precompute_reference_pulse(
+        &self,
+        source: &impl ImageSource,
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<crate::PrecomputedReference, ZensimError> {
+        pulse.check()?;
+        self.check_stop()?;
         validate_declared_hdr(source, self.max_pixels)?;
         if self.profile != ZensimProfile::B && source.hdr_encoding().is_some() {
-            let mut reference = self.precompute_reference(&crate::source::HdrNormalized(source))?;
+            let mut reference =
+                self.precompute_reference_pulse(&crate::source::HdrNormalized(source), pulse)?;
             reference.hdr = source.hdr_encoding();
             return Ok(reference);
         }
@@ -1127,7 +1140,7 @@ impl Zensim {
         // (matching the buffered path), so no 8px floor here.
         check_within_max_pixels(source.width(), source.height(), self.max_pixels)?;
         if self.profile == ZensimProfile::B {
-            let warm = crate::moments2::precompute_b_reference(source);
+            let warm = crate::moments2::precompute_b_reference_pulse(source, pulse)?;
             return Ok(crate::streaming::PrecomputedReference::from_b_ref(
                 warm,
                 source.width(),
@@ -1135,95 +1148,12 @@ impl Zensim {
                 config_from_params(params, self.parallel_now()).revision(),
             ));
         }
-        Ok(crate::streaming::PrecomputedReference::new(
+        crate::streaming::PrecomputedReference::new_pulse(
             source,
             params.num_scales,
             self.parallel_now(),
             config_from_params(params, self.parallel_now()).revision(),
-        ))
-    }
-
-    /// The engine-routed body of [`Self::compute_with_ref`]: the fold-backed
-    /// ref-cached compare when this instance asks for it AND the fold can
-    /// serve the request bit-identically, the buffered `*_with_ref` walk
-    /// otherwise. Both consume the SAME `PrecomputedReference` — the pyramid
-    /// cache is not buffered-walk state (fold-engine lane stage 3).
-    fn compare_against_ref(
-        &self,
-        precomputed: &crate::streaming::PrecomputedReference,
-        distorted: &impl ImageSource,
-        config: &ZensimConfig,
-        weights: &[f64],
-    ) -> ZensimResult {
-        self.compare_against_ref_into(precomputed, distorted, config, weights, None)
-    }
-
-    /// [`Self::compare_against_ref`] with an optional caller-owned scratch.
-    /// `None` allocates a fresh one per call (what `compute_with_ref` does on
-    /// both engines); `Some` is the ref-loop shape `compute_with_ref_into`
-    /// exposes, and is what makes the fold's ref-cache saving match buffered's
-    /// instead of being halved by a per-compare allocation (fold-MT lane).
-    fn compare_against_ref_into(
-        &self,
-        precomputed: &crate::streaming::PrecomputedReference,
-        distorted: &impl ImageSource,
-        config: &ZensimConfig,
-        weights: &[f64],
-        scratch: Option<&mut crate::streaming::ZensimScratch>,
-    ) -> ZensimResult {
-        let mut scratch = scratch;
-        if config.revision() >= crate::feature_defs::FormulaRevision::Rev5
-            && crate::fold_engine::is_fold_backable(config)
-        {
-            let mut owned;
-            let v2 = match scratch.as_mut() {
-                Some(s) => &mut s.v2,
-                None => {
-                    owned = crate::feature_v2::V2Scratch::new();
-                    &mut owned
-                }
-            };
-            if config.revision() >= crate::feature_defs::FormulaRevision::Rev5 {
-                let plan = self.scoring_plan(self.profile.params(), config);
-                if let Some(result) =
-                    crate::fold_engine::compute_fold_backed_with_ref_stoppable_plan(
-                        precomputed,
-                        distorted,
-                        config,
-                        weights,
-                        v2,
-                        plan.as_ref().map(|p| p.compute.v1_pools),
-                        plan.as_ref(),
-                        self.stop_ref(),
-                    )
-                {
-                    return result;
-                }
-            }
-            // The ref-cached walk emits the v1 layout only; a wide bake is
-            // not servable through it yet (phase 2 — registered, and the
-            // servability census reports it as such rather than silently
-            // scoring a truncated vector). Take just the pool axis.
-            let pool_mode = self
-                .scoring_plan(self.profile.params(), config)
-                .map(|p| p.compute.v1_pools);
-            if let Some(r) = crate::fold_engine::compute_fold_backed_with_ref(
-                precomputed,
-                distorted,
-                config,
-                weights,
-                v2,
-                pool_mode,
-            ) {
-                return r;
-            }
-        }
-        crate::streaming::compute_zensim_streaming_with_ref(
-            precomputed,
-            distorted,
-            config,
-            weights,
-            self.stop_ref(),
+            pulse,
         )
     }
 
@@ -1243,60 +1173,14 @@ impl Zensim {
         precomputed: &crate::streaming::PrecomputedReference,
         distorted: &impl ImageSource,
     ) -> Result<ZensimResult, ZensimError> {
-        validate_ref_match(precomputed, distorted)?;
-        validate_declared_hdr(distorted, self.max_pixels)?;
-        if self.profile != ZensimProfile::B && distorted.hdr_encoding().is_some() {
-            return self.compute_with_ref(precomputed, &crate::source::HdrNormalized(distorted));
-        }
-        let params = self.profile.params();
-        if distorted.width() == 0 || distorted.height() == 0 {
-            return Err(ZensimError::ImageTooSmall);
-        }
-        // Contract: distorted must match the reference's ORIGINAL (unpadded)
-        // dims (`PrecomputedReference` keeps those even when its pyramid was
-        // built on a reflect-padded source).
-        validate_ref_match(precomputed, distorted)?;
-        check_within_max_pixels(distorted.width(), distorted.height(), self.max_pixels)?;
-        if self.profile == ZensimProfile::B {
-            let warm = precomputed
-                .b_ref
-                .as_deref()
-                .ok_or(ZensimError::ModelLoadFailed {
-                    reason: "reference cache pyramid family differs from scorer; precompute with this profile",
-                })?;
-            let mut scratch = crate::moments2::WarmBScratch::default();
-            return crate::moments2::compute_b_with_ref_into(
-                self,
-                warm,
+        crate::progress::with_stop(self.stop_ref(), |p| {
+            self.compute_with_ref_into_pulse(
+                precomputed,
                 distorted,
-                &mut scratch,
-                self.parallel_now(),
-            );
-        }
-        if precomputed.b_ref.is_some() {
-            return Err(ZensimError::ModelLoadFailed {
-                reason: "reference cache pyramid family differs from scorer; precompute with this profile",
-            });
-        }
-        // The precomputed reference was built via `precompute_reference`,
-        // which already rejected HDR — so only check the distorted side
-        // here. Symmetry across the call path is preserved.
-        let config = config_from_params(params, self.parallel_now());
-        validate_cached_revision(precomputed, config.revision())?;
-        let (ow, oh) = (distorted.width(), distorted.height());
-        // Pad a sub-64px distorted to the pyramid minimum so it aligns with the
-        // (also-padded) reference pyramid; score with the original dims. The
-        // pad is SHARED — it runs before either engine, so both see the same
-        // pixels against the same cached pyramid.
-        let mut result = if needs_pyramid_pad(ow, oh, config.num_scales) {
-            let d = reflect_pad_for_scales(distorted, config.num_scales);
-            self.compare_against_ref(precomputed, &d, &config, params.weights)
-        } else {
-            self.compare_against_ref(precomputed, distorted, &config, params.weights)
-        };
-        self.check_stop()?;
-        apply_mlp_scoring(&mut result, params, ow as u32, oh as u32)?;
-        Ok(result.with_profile(self.profile))
+                &mut crate::ZensimScratch::new(),
+                p,
+            )
+        })
     }
 
     /// Compare against a precomputed reference, reusing caller-owned scratch
@@ -1319,19 +1203,34 @@ impl Zensim {
     ) -> Result<ZensimResult, ZensimError> {
         validate_ref_match(precomputed, distorted)?;
         validate_declared_hdr(distorted, self.max_pixels)?;
+        if self.profile != ZensimProfile::B && (distorted.width() < 8 || distorted.height() < 8) {
+            return Err(ZensimError::ImageTooSmall);
+        }
+        crate::progress::with_stop(self.stop_ref(), |p| {
+            self.compute_with_ref_into_pulse(precomputed, distorted, scratch, p)
+        })
+    }
+    pub(crate) fn compute_with_ref_into_pulse(
+        &self,
+        precomputed: &crate::PrecomputedReference,
+        distorted: &impl ImageSource,
+        scratch: &mut crate::ZensimScratch,
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<ZensimResult, ZensimError> {
+        pulse.check()?;
+        self.check_stop()?;
+        validate_ref_match(precomputed, distorted)?;
+        validate_declared_hdr(distorted, self.max_pixels)?;
         if self.profile != ZensimProfile::B && distorted.hdr_encoding().is_some() {
-            return self.compute_with_ref_into(
+            return self.compute_with_ref_into_pulse(
                 precomputed,
                 &crate::source::HdrNormalized(distorted),
                 scratch,
+                pulse,
             );
         }
         let params = self.profile.params();
-        if distorted.width() == 0
-            || distorted.height() == 0
-            || (self.profile != ZensimProfile::B
-                && (distorted.width() < 8 || distorted.height() < 8))
-        {
+        if distorted.width() == 0 || distorted.height() == 0 {
             return Err(ZensimError::ImageTooSmall);
         }
         validate_ref_match(precomputed, distorted)?;
@@ -1343,12 +1242,13 @@ impl Zensim {
                 .ok_or(ZensimError::ModelLoadFailed {
                     reason: "reference cache pyramid family differs from scorer; precompute with this profile",
                 })?;
-            return crate::moments2::compute_b_with_ref_into(
+            return crate::moments2::compute_b_with_ref_into_pulse(
                 self,
                 warm,
                 distorted,
                 &mut scratch.b_scratch,
                 self.parallel_now(),
+                pulse,
             );
         }
         if precomputed.b_ref.is_some() {
@@ -1359,69 +1259,60 @@ impl Zensim {
         let config = config_from_params(params, self.parallel_now());
         validate_cached_revision(precomputed, config.revision())?;
         let (ow, oh) = (distorted.width(), distorted.height());
-        // ENGINE ROUTING (fold-MT lane). `compute_with_ref` has routed to the
-        // fold since the fold-engine lane; this entry did not, so a ref LOOP —
-        // the one shape that exists to amortise work — was the one shape that
-        // could not use the fold. It routes through the same
-        // `compare_against_ref_into` and hands it `scratch`, so the fold's
-        // per-compare `V2Scratch` is reused exactly like buffered's
-        // `dst_planes`. Out-of-domain requests still degrade to the buffered
-        // walk below, byte-for-byte.
-        if config.revision() >= crate::feature_defs::FormulaRevision::Rev5
-            && crate::fold_engine::is_fold_backable(&config)
-        {
-            // Same shared reflect-pad `compute_with_ref` applies, so the two
-            // ref entries route identically rather than differing on sub-64.
-            let mut result = if needs_pyramid_pad(ow, oh, config.num_scales) {
-                let d = reflect_pad_for_scales(distorted, config.num_scales);
-                self.compare_against_ref_into(
-                    precomputed,
-                    &d,
-                    &config,
-                    params.weights,
-                    Some(scratch),
-                )
-            } else {
-                self.compare_against_ref_into(
-                    precomputed,
-                    distorted,
-                    &config,
-                    params.weights,
-                    Some(scratch),
-                )
-            };
-            apply_mlp_scoring(&mut result, params, ow as u32, oh as u32)?;
-            return Ok(result.with_profile(self.profile));
-        }
-        // Pad a sub-pyramid-minimum distorted so it aligns with the (also
-        // padded) reference pyramid — the same rule `compute_with_ref`
-        // applies. Without it this entry fed a 48-wide plane to a 64-wide
-        // reference scale and tripped `scale 0 width mismatch`; scoring still
-        // uses the ORIGINAL dims (2026-08-30).
-        let (stats, mean_offset) = if needs_pyramid_pad(ow, oh, config.num_scales) {
+        let mut result = if needs_pyramid_pad(ow, oh, config.num_scales) {
             let d = reflect_pad_for_scales(distorted, config.num_scales);
-            crate::streaming::compute_multiscale_stats_streaming_with_ref_borrowed(
-                precomputed,
-                &d,
-                &mut scratch.dst_planes,
-                &config,
-                params.weights,
-                self.stop_ref(),
-            )
+            self.compare_ref_pulse(precomputed, &d, scratch, &config, params.weights, pulse)?
         } else {
-            crate::streaming::compute_multiscale_stats_streaming_with_ref_borrowed(
+            self.compare_ref_pulse(
                 precomputed,
                 distorted,
-                &mut scratch.dst_planes,
+                scratch,
                 &config,
                 params.weights,
-                self.stop_ref(),
-            )
+                pulse,
+            )?
         };
         self.check_stop()?;
-        let mut result = combine_scores(&stats, params.weights, &config, mean_offset);
+        pulse.check()?;
         apply_mlp_scoring(&mut result, params, ow as u32, oh as u32)?;
         Ok(result.with_profile(self.profile))
+    }
+
+    fn compare_ref_pulse(
+        &self,
+        precomputed: &crate::PrecomputedReference,
+        distorted: &impl ImageSource,
+        scratch: &mut crate::ZensimScratch,
+        config: &ZensimConfig,
+        weights: &[f64],
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<ZensimResult, ZensimError> {
+        if config.revision() >= crate::feature_defs::FormulaRevision::Rev5
+            && crate::fold_engine::is_fold_backable(config)
+        {
+            let plan = self.scoring_plan(self.profile.params(), config);
+            if let Some(result) = crate::fold_engine::compute_fold_backed_with_ref_pulse(
+                precomputed,
+                distorted,
+                config,
+                weights,
+                &mut scratch.v2,
+                plan.as_ref().map(|p| p.compute.v1_pools),
+                plan.as_ref(),
+                pulse,
+            )? {
+                return Ok(result);
+            }
+        }
+        let (stats, offset) = crate::streaming::compute_stats_with_ref_pulse(
+            precomputed,
+            distorted,
+            &mut scratch.dst_planes,
+            config,
+            weights,
+            pulse,
+        )?;
+        Ok(combine_scores(&stats, weights, config, offset))
     }
 
     /// Evaluate an aligned B region directly against the parent's cached planes.
@@ -1480,9 +1371,11 @@ impl Zensim {
         check_within_max_pixels(width, height, self.max_pixels)?;
         check_linear_planar_rows(planes, width, height, stride)?;
         if self.profile == ZensimProfile::B {
-            let warm = crate::moments2::precompute_b_reference_linear_planar(
-                planes, width, height, stride,
-            );
+            let warm = crate::progress::with_stop(self.stop_ref(), |p| {
+                crate::moments2::precompute_b_reference_linear_planar_pulse(
+                    planes, width, height, stride, p,
+                )
+            })?;
             return Ok(crate::streaming::PrecomputedReference::from_b_ref(
                 warm,
                 width,

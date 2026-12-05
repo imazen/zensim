@@ -22,6 +22,9 @@
 
 #### zensim
 
+- Report scoped row/strip/scale progress through `how-far` in native preparation and prepared scoring, including B parent-cache regions; preserve cancellation and timeout reasons.
+- Adopt the pinned `zenpsy-testkit` contract and exhaustive progress/cancellation checks for the adapter.
+
 - Bound borrowed-region SIMD tail loads, including spatial neighbors; right/bottom-edge regions retain parent reference planes without copying.
 - Reject mismatched automatic HDR declarations and conflicting explicit HDR tags before decoding or identity shortcuts; untagged explicit HDR input remains supported.
 

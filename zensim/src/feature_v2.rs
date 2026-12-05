@@ -6,6 +6,7 @@
 use crate::det_math::DetRoots;
 use crate::error::ZensimError;
 use crate::source::ImageSource;
+use how_far::ProgressExt;
 
 use archmage::incant;
 use archmage::magetypes;
@@ -2708,17 +2709,19 @@ pub(crate) fn cached_ref_feed_usable(
     true
 }
 
-pub(crate) fn compute_folded_prefix_with_ref_stoppable(
+type FoldedReferenceFeatures = (Vec<f64>, [f64; 3]);
+
+pub(crate) fn compute_folded_prefix_with_ref_pulse(
     precomputed: &crate::streaming::PrecomputedReference,
     distorted: &impl ImageSource,
     parallel: bool,
     scratch: &mut V2Scratch,
     pool_mode: Option<V1PoolsMode>,
     plan: Option<&crate::feature_plan::Plan>,
-    stop: Option<&dyn enough::Stop>,
-) -> Option<(Vec<f64>, [f64; 3])> {
+    pulse: &dyn how_far::Pulse,
+) -> Result<Option<FoldedReferenceFeatures>, ZensimError> {
     if !ref_feed_admits(precomputed, distorted, plan) {
-        return None;
+        return Ok(None);
     }
     let (cw, ch) = (precomputed.scales[0].1, precomputed.scales[0].2);
     let toggles = plan.map_or(
@@ -2735,21 +2738,37 @@ pub(crate) fn compute_folded_prefix_with_ref_stoppable(
     // the distorted image and let the feed override it. The producer's
     // `ref_planes` branch is taken for EVERY side-0 fill, so no pixel of this
     // argument is ever read for side 0.
-    let res = foldapp_streaming_walk(
-        distorted,
-        distorted,
-        parallel,
-        toggles,
-        crate::feature_v2_stream::FrontEnd::Sdr,
-        scratch,
-        FoldWalkExtras {
-            stop,
-            mean_offset: Some(&mut mo),
-            ref_planes: Some(&precomputed.scales),
-            compute: plan.map(|p| p.compute),
-        },
-    );
-    Some((res.into_features(), mo.finish()))
+    let mut sh = ch;
+    let mut strips = 0;
+    for _ in 0..crate::NUM_SCALES {
+        strips += sh.div_ceil(STRIP_ROWS);
+        sh = toggles.formula_revision.pyramid_half(sh);
+    }
+    crate::progress::stage(pulse, "candidate pyramid strips", strips as u64, |p| {
+        let latched = crate::progress::Latched::new(p);
+        enough::Stop::check(&latched)?;
+        let res = foldapp_streaming_walk(
+            distorted,
+            distorted,
+            parallel,
+            toggles,
+            crate::feature_v2_stream::FrontEnd::Sdr,
+            scratch,
+            FoldWalkExtras {
+                stop: if p.live().is_some() {
+                    Some(&latched)
+                } else {
+                    None
+                },
+                pulse: Some(&latched),
+                mean_offset: Some(&mut mo),
+                ref_planes: Some(&precomputed.scales),
+                compute: plan.map(|p| p.compute),
+            },
+        );
+        enough::Stop::check(&latched)?;
+        Ok(Some((res.into_features(), mo.finish())))
+    })
 }
 
 pub(crate) fn ref_feed_admits(
@@ -2899,6 +2918,7 @@ impl MeanOffsetRows {
 /// byte-for-byte the walk as it was before any of them existed.
 #[derive(Default)]
 pub(crate) struct FoldWalkExtras<'a> {
+    pub(crate) pulse: Option<&'a dyn how_far::Pulse>,
     // A cancelled partial walk is discarded by the named scorer's post-check.
     pub(crate) stop: Option<&'a dyn enough::Stop>,
     /// Resolved extraction plan; raw public extraction keeps all channels.
@@ -2950,12 +2970,14 @@ fn foldapp_streaming_walk_impl<const ALL_CHANNELS: bool>(
     extras: FoldWalkExtras<'_>,
 ) -> ZensimV2Result {
     let FoldWalkExtras {
+        pulse,
         stop,
         mut mean_offset,
         ref_planes,
         compute,
     } = extras;
     use crate::feature_v2_stream::StripPlaneProducer;
+    let mut pace = how_far::Paced::new(pulse.unwrap_or(&how_far::NoPulse), 1);
     let (w0, h0) = (source.width(), source.height());
     let parallel = parallel && w0 * h0 >= PARALLEL_MIN_PIXELS;
     // ITEM D: one derivation of WHAT this request computes. Every local
@@ -3150,6 +3172,9 @@ fn foldapp_streaming_walk_impl<const ALL_CHANNELS: bool>(
             let Some(info) = next else {
                 break;
             };
+            if pace.step(1).is_err() {
+                break;
+            }
             let scale = info.scale;
             let local = compute.at_scale(scale);
             let v2_blocks = local.v2_blocks;
@@ -3452,6 +3477,9 @@ fn foldapp_streaming_walk_impl<const ALL_CHANNELS: bool>(
             let Some(info) = next else {
                 break;
             };
+            if pace.step(1).is_err() {
+                break;
+            }
             let scale = info.scale;
             let local = compute.at_scale(scale);
             let v2_blocks = local.v2_blocks;
@@ -3550,6 +3578,9 @@ fn foldapp_streaming_walk_impl<const ALL_CHANNELS: bool>(
         producer.recycle(stream_pool);
     }
 
+    // The pulse-native caller latches and propagates the exact stop reason;
+    // legacy extraction callers continue discarding their partial accumulators.
+    let _finished = pace.finish();
     // --- Finalize: the materialized walk's per-scale epilogue, replayed
     //     on the merged accumulators (identical f64 ops on identical
     //     values ⇒ identical bits). ---

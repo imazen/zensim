@@ -23,6 +23,7 @@ use crate::simd_ops::{
 };
 use crate::source::{AlphaMode, ColorPrimaries, ImageSource, PixelFormat};
 use archmage::autoversion;
+use how_far::ProgressExt;
 #[cfg(feature = "threads")]
 use rayon::prelude::*;
 #[cfg(all(feature = "threads", not(target_arch = "wasm32")))]
@@ -895,6 +896,37 @@ pub(crate) fn native_sdr_linear_row(
             apply_sdr_gamut_mapping(pixel, source.color_primaries(), source.gamut_mapping());
         }
     }
+}
+
+pub(crate) fn convert_source_into_pulse(
+    source: &impl ImageSource,
+    planes: &mut [Vec<f32>; 3],
+    padded: usize,
+    parallel: bool,
+    revision: crate::feature_defs::FormulaRevision,
+    pulse: &dyn how_far::Pulse,
+) -> Result<(), crate::ZensimError> {
+    let height = source.height();
+    let mut pace = how_far::Paced::new(pulse, 64);
+    pace.check()?;
+    for y in (0..height).step_by(DEFAULT_CONVERT_CHUNK_ROWS) {
+        let rows = (height - y).min(DEFAULT_CONVERT_CHUNK_ROWS);
+        let sub = crate::source::SubsetView::new(source, y, rows);
+        let [a, b, c] = planes;
+        let range = y * padded..(y + rows) * padded;
+        convert_source_to_xyb_into_slices(
+            &sub,
+            &mut a[range.clone()],
+            &mut b[range.clone()],
+            &mut c[range],
+            padded,
+            parallel,
+            y,
+            revision,
+        );
+        pace.step(rows as u64)?;
+    }
+    pace.finish().map_err(crate::ZensimError::from)
 }
 
 pub(crate) fn convert_source_to_xyb(
@@ -2029,6 +2061,7 @@ impl PrecomputedReference {
         self.ref_height
     }
 
+    #[cfg(any(feature = "training", all(test, feature = "legacy-models")))]
     pub(crate) fn new(
         source: &impl ImageSource,
         num_scales: usize,
@@ -2052,6 +2085,97 @@ impl PrecomputedReference {
         }
     }
 
+    pub(crate) fn new_pulse(
+        source: &impl ImageSource,
+        num_scales: usize,
+        parallel: bool,
+        revision: crate::feature_defs::FormulaRevision,
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<Self, crate::ZensimError> {
+        use how_far::{Complete, Paced, PhaseSpec, Stages, Total};
+        if crate::metric::needs_pyramid_pad(source.width(), source.height(), num_scales) {
+            let padded = crate::metric::reflect_pad_for_scales(source, num_scales);
+            return Self::new_pulse(&padded, num_scales, parallel, revision, pulse)
+                .map(|r| r.with_ref_dims(source.width(), source.height()));
+        }
+        let width = source.width();
+        let height = source.height();
+        let padded = pyramid_plane_stride(width);
+        let mut dims = Vec::new();
+        let (mut w, mut h) = (padded, height);
+        for _ in 0..num_scales {
+            if w < 8 || h < 8 {
+                break;
+            }
+            dims.push((w, h));
+            w = revision.pyramid_half(w);
+            h = revision.pyramid_half(h);
+        }
+        let mut stages = Stages::new(
+            pulse,
+            &[
+                PhaseSpec::new("reference color rows", 1, Total::Exact(height as u64)),
+                PhaseSpec::new(
+                    "reference pyramid scales",
+                    1,
+                    Total::Exact(dims.len().saturating_sub(1) as u64),
+                ),
+            ],
+        );
+        let result = (|| {
+            let mut scales: Vec<XybPyramidLevel> = dims
+                .iter()
+                .map(|&(w, h)| (std::array::from_fn(|_| vec![0.0; w * h]), w, h))
+                .collect();
+            stages.run(|p| {
+                let mut pace = Paced::new(p, 64);
+                pace.check()?;
+                for y in (0..height).step_by(DEFAULT_CONVERT_CHUNK_ROWS) {
+                    let rows = (height - y).min(DEFAULT_CONVERT_CHUNK_ROWS);
+                    let sub = crate::source::SubsetView::new(source, y, rows);
+                    let [a, b, c] = &mut scales[0].0;
+                    let range = y * padded..(y + rows) * padded;
+                    convert_source_to_xyb_into_slices(
+                        &sub,
+                        &mut a[range.clone()],
+                        &mut b[range.clone()],
+                        &mut c[range],
+                        padded,
+                        parallel,
+                        y,
+                        revision,
+                    );
+                    pace.step(rows as u64)?;
+                }
+                pace.finish().map_err(crate::ZensimError::from)
+            })?;
+            stages.run(|p| {
+                let mut pace = Paced::new(p, 1);
+                pace.check()?;
+                for i in 1..scales.len() {
+                    let (lo, hi) = scales.split_at_mut(i);
+                    let (planes, w, h) = &mut hi[0];
+                    let previous = &lo[i - 1];
+                    for (c, dst) in planes.iter_mut().enumerate() {
+                        crate::blur::downscale_2x_into(&previous.0[c], previous.1, dst, *w, *h);
+                    }
+                    pace.step(1)?;
+                }
+                pace.finish().map_err(crate::ZensimError::from)
+            })?;
+            Ok(Self {
+                hdr: None,
+                formula_revision: revision,
+                scales,
+                b_ref: None,
+                ref_width: width,
+                ref_height: height,
+            })
+        })();
+        stages.complete(result)
+    }
+
+    #[cfg(any(feature = "training", all(test, feature = "legacy-models")))]
     fn new_inner(
         source: &impl ImageSource,
         num_scales: usize,
@@ -2391,6 +2515,7 @@ pub(crate) fn convert_linear_planar_to_xyb_into(
 ///
 /// Only converts the distorted image to XYB and downscales it between scales.
 /// Reference planes are borrowed from the precomputed data.
+#[cfg(any(feature = "training", all(test, feature = "legacy-models")))]
 pub(crate) fn compute_multiscale_stats_streaming_with_ref(
     precomputed: &PrecomputedReference,
     distorted: &impl ImageSource,
@@ -2422,6 +2547,7 @@ pub(crate) fn compute_multiscale_stats_streaming_with_ref(
 /// `dst_planes` from the caller. The Vecs are resized to `padded_width *
 /// height` (preserving capacity if it already fits) and reused — no
 /// per-call allocation. After return they hold the smallest-scale data.
+#[cfg(any(feature = "training", all(test, feature = "legacy-models")))]
 pub(crate) fn compute_multiscale_stats_streaming_with_ref_borrowed(
     precomputed: &PrecomputedReference,
     distorted: &impl ImageSource,
@@ -2457,6 +2583,51 @@ pub(crate) fn compute_multiscale_stats_streaming_with_ref_borrowed(
     (stats, mean_offset)
 }
 
+pub(crate) fn compute_stats_with_ref_pulse(
+    precomputed: &PrecomputedReference,
+    distorted: &impl ImageSource,
+    dst_planes: &mut [Vec<f32>; 3],
+    config: &ZensimConfig,
+    weights: &[f64],
+    pulse: &dyn how_far::Pulse,
+) -> Result<(Vec<ScaleStats>, [f64; 3]), crate::ZensimError> {
+    crate::progress::stage(
+        pulse,
+        "candidate pyramid scales",
+        config.num_scales.min(precomputed.scales.len()) as u64,
+        |p| {
+            let latched = crate::progress::Latched::new(p);
+            enough::Stop::check(&latched)?;
+            let (accums, sums, count) = compute_multiscale_accums_observed(
+                precomputed,
+                distorted,
+                dst_planes,
+                config,
+                weights,
+                None,
+                None,
+                if p.live().is_some() {
+                    Some(&latched)
+                } else {
+                    None
+                },
+                Some(&latched),
+            );
+            enough::Stop::check(&latched)?;
+            let stats = accums
+                .iter()
+                .map(|a| a.finalize(4.0, config.formula_revision))
+                .collect();
+            let mean = if count == 0 {
+                [0.0; 3]
+            } else {
+                sums.map(|v| v * (1.0 / count as f64))
+            };
+            Ok((stats, mean))
+        },
+    )
+}
+
 /// **Raw-accumulator** variant: returns per-scale [`ScaleAccumulators`]
 /// (un-finalized) + mean_offset numerator sums + pixel count, instead of
 /// finalized [`ScaleStats`] + means. Used by
@@ -2474,6 +2645,7 @@ pub(crate) fn compute_multiscale_stats_streaming_with_ref_borrowed(
 /// row count than the full-image path). Returns the mean-offset SUMS
 /// computed over the filter range only; if `inner_y_filter` is `None`,
 /// the entire plane contributes (matching the non-streaming path).
+#[cfg(any(feature = "training", all(test, feature = "legacy-models")))]
 pub(crate) fn compute_multiscale_accums_streaming_with_ref_borrowed<R: MultiScaleRef>(
     precomputed: &R,
     distorted: &impl ImageSource,
@@ -2483,6 +2655,30 @@ pub(crate) fn compute_multiscale_accums_streaming_with_ref_borrowed<R: MultiScal
     inner_y_filter: Option<(usize, usize)>,
     outer_layout_scale_0: Option<(usize, usize)>,
     stop: Option<&dyn enough::Stop>,
+) -> (Vec<ScaleAccumulators>, [f64; 3], usize) {
+    compute_multiscale_accums_observed(
+        precomputed,
+        distorted,
+        dst_planes,
+        config,
+        weights,
+        inner_y_filter,
+        outer_layout_scale_0,
+        stop,
+        None,
+    )
+}
+
+pub(crate) fn compute_multiscale_accums_observed<R: MultiScaleRef>(
+    precomputed: &R,
+    distorted: &impl ImageSource,
+    dst_planes: &mut [Vec<f32>; 3],
+    config: &ZensimConfig,
+    weights: &[f64],
+    inner_y_filter: Option<(usize, usize)>,
+    outer_layout_scale_0: Option<(usize, usize)>,
+    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
 ) -> (Vec<ScaleAccumulators>, [f64; 3], usize) {
     let width = distorted.width();
     let height = distorted.height();
@@ -2555,6 +2751,7 @@ pub(crate) fn compute_multiscale_accums_streaming_with_ref_borrowed<R: MultiScal
         }
     };
 
+    let mut pace = how_far::Paced::new(pulse.unwrap_or(&how_far::NoPulse), 1);
     let mut accums = Vec::with_capacity(num_scales);
     let mut w = padded_width;
     let mut h = height;
@@ -2603,8 +2800,11 @@ pub(crate) fn compute_multiscale_accums_streaming_with_ref_borrowed<R: MultiScal
             scale_outer = scale_outer
                 .map(|(outer_h, offset)| (config.revision().pyramid_half(outer_h), offset / 2));
         }
+        if pace.step(1).is_err() {
+            break;
+        }
     }
-
+    let _finished = pace.finish();
     (accums, offset_sums, pixel_count)
 }
 
@@ -2616,6 +2816,7 @@ pub(crate) fn compute_multiscale_accums_streaming_with_ref_borrowed<R: MultiScal
 
 /// Entry point: compute zensim using streaming with precomputed reference.
 /// Produces identical results to the non-precomputed path.
+#[cfg(any(feature = "training", all(test, feature = "legacy-models")))]
 pub(crate) fn compute_zensim_streaming_with_ref(
     precomputed: &PrecomputedReference,
     distorted: &impl ImageSource,
@@ -2628,8 +2829,7 @@ pub(crate) fn compute_zensim_streaming_with_ref(
     combine_scores(&scale_stats, weights, config, mean_offset)
 }
 
-/// Like `compute_zensim_streaming_with_ref`, but also produces a per-pixel error
-/// diffmap fused from all pyramid scales.
+/// Compute a prepared-reference score and per-pixel error map with scoped progress.
 ///
 /// Each scale's SSIM error map is weighted by per-scale channel weights, then
 /// coarser scales are upsampled 2× (nearest-neighbor) back to full resolution
@@ -2637,43 +2837,72 @@ pub(crate) fn compute_zensim_streaming_with_ref(
 ///
 /// Returns `(ZensimResult, diffmap_padded, padded_width)` where `diffmap_padded`
 /// has `padded_width × height` elements in padded-width row layout.
-pub(crate) fn compute_zensim_streaming_with_ref_and_diffmap(
+pub(crate) fn compute_map_with_ref_pulse(
     precomputed: &PrecomputedReference,
     distorted: &impl ImageSource,
     config: &ZensimConfig,
     weights: &[f64],
-    per_scale_channel_weights: &[[PixelFeatureWeights; 3]],
-    scale_blend_weights: &[f32],
-    guided_redistribution: bool,
-    stop: Option<&dyn enough::Stop>,
-) -> (crate::metric::ZensimResult, Vec<f32>, usize) {
-    let width = distorted.width();
-    let height = distorted.height();
-    let padded_width = pyramid_plane_stride(width);
-    let dst_planes = convert_source_to_xyb(
-        distorted,
-        padded_width,
-        config.allow_multithreading,
-        config.revision(),
+    channel_weights: &[[PixelFeatureWeights; 3]],
+    blend: &[f32],
+    guided: bool,
+    pulse: &dyn how_far::Pulse,
+) -> Result<(crate::ZensimResult, Vec<f32>, usize), crate::ZensimError> {
+    use how_far::{Complete, PhaseSpec, Stages, Total};
+    let (width, height) = (distorted.width(), distorted.height());
+    let padded = pyramid_plane_stride(width);
+    let mut stages = Stages::new(
+        pulse,
+        &[
+            PhaseSpec::new("map RGB rows", 1, Total::Exact(height as u64)),
+            PhaseSpec::new(
+                "map pyramid scales",
+                1,
+                Total::Exact(config.num_scales.min(precomputed.scales.len()) as u64),
+            ),
+        ],
     );
-
-    compute_diffmap_from_xyb(
-        precomputed,
-        dst_planes,
-        width,
-        height,
-        padded_width,
-        config,
-        weights,
-        per_scale_channel_weights,
-        scale_blend_weights,
-        guided_redistribution,
-        stop,
-    )
+    let result = (|| {
+        let mut planes = std::array::from_fn(|_| vec![0.0; padded * height]);
+        stages.run(|p| {
+            convert_source_into_pulse(
+                distorted,
+                &mut planes,
+                padded,
+                config.allow_multithreading,
+                config.revision(),
+                p,
+            )
+        })?;
+        stages.run(|p| {
+            let latched = crate::progress::Latched::new(p);
+            enough::Stop::check(&latched)?;
+            let out = compute_diffmap_from_xyb(
+                precomputed,
+                planes,
+                width,
+                height,
+                padded,
+                config,
+                weights,
+                channel_weights,
+                blend,
+                guided,
+                if p.live().is_some() {
+                    Some(&latched)
+                } else {
+                    None
+                },
+                Some(&latched),
+            );
+            enough::Stop::check(&latched)?;
+            Ok(out)
+        })
+    })();
+    stages.complete(result)
 }
 
-/// Like `compute_zensim_streaming_with_ref_and_diffmap`, but takes planar linear
-/// RGB f32 input instead of `ImageSource`. Eliminates interleaving overhead.
+/// Prepared-reference score and map from planar linear RGB f32 input.
+/// Eliminates interleaving overhead.
 pub(crate) fn compute_zensim_streaming_with_ref_and_diffmap_linear_planar(
     precomputed: &PrecomputedReference,
     planes: [&[f32]; 3],
@@ -2709,6 +2938,7 @@ pub(crate) fn compute_zensim_streaming_with_ref_and_diffmap_linear_planar(
         scale_blend_weights,
         guided_redistribution,
         stop,
+        None,
     )
 }
 
@@ -2726,6 +2956,7 @@ fn compute_diffmap_from_xyb(
     scale_blend_weights: &[f32],
     guided_redistribution: bool,
     stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
 ) -> (crate::metric::ZensimResult, Vec<f32>, usize) {
     let num_scales = config.num_scales.min(precomputed.scales.len());
     let parallel = config.allow_multithreading;
@@ -2735,6 +2966,7 @@ fn compute_diffmap_from_xyb(
     let mean_offset =
         compute_xyb_mean_offset(src_planes_s0, dst_view_s0, width, height, padded_width);
 
+    let mut pace = how_far::Paced::new(pulse.unwrap_or(&how_far::NoPulse), 1);
     let mut stats = Vec::with_capacity(num_scales);
     // Collect per-scale diffmaps with their dimensions
     let mut scale_diffmaps: Vec<(Vec<f32>, usize, usize)> = Vec::with_capacity(num_scales);
@@ -2796,8 +3028,11 @@ fn compute_diffmap_from_xyb(
             w = nw;
             h = nh;
         }
+        if pace.step(1).is_err() {
+            break;
+        }
     }
-
+    let _finished = pace.finish();
     #[cfg(feature = "threads")]
     dealloc_planes(dst_planes, None);
     #[cfg(not(feature = "threads"))]
