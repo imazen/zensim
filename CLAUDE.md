@@ -62,6 +62,9 @@ pushed tag and GitHub release.
   Legacy A walks can return partial accumulators after a stop; pulse callers
   latch the first stop reason and discard that output, preserving one-shot
   timeout callbacks. Cold adapter preparation and scoring use distinct phases.
+  Non-reporting pulses bypass phase planning entirely while retaining their
+  cancellation checks. A conversion submits all row chunks together, and
+  reference downsampling preserves parallel channel joins.
 
 - Resolved prepared-region/HDR admission bugs (2026-12-04): right-edge cache
   views can have shorter mean/susceptibility and pixel tails than a SIMD vector.

@@ -7,7 +7,7 @@
 //! `StopOnly::borrowed` keeps the existing non-static borrowed Stop contract;
 //! `NoPulse` leaves `Paced` inactive, avoiding callbacks in the hot loops.
 use crate::ZensimError;
-use how_far::{Complete, PhaseSpec, ProgressExt, Pulse, Stages, Total};
+use how_far::{Complete, PhaseSpec, Pulse, Total};
 use std::sync::OnceLock;
 
 pub(crate) fn with_stop<T>(
@@ -25,12 +25,52 @@ pub(crate) fn stage<T>(
     total: u64,
     work: impl FnOnce(&dyn Pulse) -> Result<T, ZensimError>,
 ) -> Result<T, ZensimError> {
-    if pulse.live().is_none() {
-        return work(&how_far::NoPulse);
-    }
     let mut stages = Stages::new(pulse, &[PhaseSpec::new(name, 1, Total::Exact(total))]);
     let result = stages.run(work);
     stages.complete(result)
+}
+
+/// Plan only when a caller can observe phases. Cancellation-only callers keep
+/// their original pulse, without allocating child vectors or boxed handles.
+pub(crate) enum Stages<'a> {
+    Observed(how_far::Stages<'a>),
+    Unobserved(&'a dyn Pulse),
+}
+impl<'a> Stages<'a> {
+    pub(crate) fn new(pulse: &'a dyn Pulse, parts: &[PhaseSpec<'_>]) -> Self {
+        if pulse.may_report() {
+            Self::Observed(how_far::Stages::new(pulse, parts))
+        } else {
+            Self::Unobserved(pulse)
+        }
+    }
+    pub(crate) fn run<T, E: how_far::AsStopReason>(
+        &mut self,
+        work: impl FnOnce(&dyn Pulse) -> Result<T, E>,
+    ) -> Result<T, E> {
+        match self {
+            Self::Observed(stages) => stages.run(work),
+            Self::Unobserved(pulse) => work(*pulse),
+        }
+    }
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn run_classified<T, E>(
+        &mut self,
+        is_stop: impl FnOnce(&E) -> bool,
+        work: impl FnOnce(&dyn Pulse) -> Result<T, E>,
+    ) -> Result<T, E> {
+        match self {
+            Self::Observed(stages) => stages.run_classified(is_stop, work),
+            Self::Unobserved(pulse) => work(*pulse),
+        }
+    }
+}
+impl Complete for Stages<'_> {
+    fn complete_as(self, outcome: how_far::Outcome) {
+        if let Self::Observed(stages) = self {
+            stages.complete_as(outcome);
+        }
+    }
 }
 
 /// Older extraction walks return partial accumulators after stopping. Retain

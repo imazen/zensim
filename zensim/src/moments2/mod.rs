@@ -11,10 +11,11 @@
 //!   bit-exact vs cold `compute`), reusing `WarmBScratch` inside `ZensimScratch` with zero
 //!   steady-state heap allocations.
 
+use crate::progress::Stages;
 mod kernels;
 
 use core::ops::Range;
-use how_far::{Complete, Paced, PhaseSpec, Pulse, Stages, Total};
+use how_far::{Complete, Paced, PhaseSpec, Pulse, Total};
 
 #[cfg(feature = "threads")]
 use rayon::prelude::*;

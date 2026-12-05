@@ -17,6 +17,7 @@ use crate::diffmap::PixelFeatureWeights;
 use crate::fused::{fused_vblur_features_edge, fused_vblur_features_ssim};
 use crate::metric::{FEATURES_PER_CHANNEL_BASIC, ScaleStats, ZensimConfig, combine_scores};
 use crate::pool::ScaleBuffers;
+use crate::progress::Stages;
 use crate::simd_ops::{
     abs_diff_sum, edge_diff_channel_extended, mul_into, sq_diff_sum, sq_sum_into,
     ssim_channel_extended,
@@ -92,6 +93,29 @@ pub(crate) fn downscale_3_planes(
         },
     );
     nw_nh
+}
+
+/// Build a cached pyramid level out of place, keeping channels independent.
+fn downscale_reference_planes(
+    src: &[Vec<f32>; 3],
+    prev_w: usize,
+    dst: &mut [Vec<f32>; 3],
+    new_w: usize,
+    new_h: usize,
+    parallel: bool,
+) {
+    let [d0, d1, d2] = dst;
+    maybe_join(
+        parallel,
+        || crate::blur::downscale_2x_into(&src[0], prev_w, d0, new_w, new_h),
+        || {
+            maybe_join(
+                parallel,
+                || crate::blur::downscale_2x_into(&src[1], prev_w, d1, new_w, new_h),
+                || crate::blur::downscale_2x_into(&src[2], prev_w, d2, new_w, new_h),
+            )
+        },
+    );
 }
 
 /// Downscale 6 planes (src + dst) in-place, parallel or sequential.
@@ -906,27 +930,19 @@ pub(crate) fn convert_source_into_pulse(
     revision: crate::feature_defs::FormulaRevision,
     pulse: &dyn how_far::Pulse,
 ) -> Result<(), crate::ZensimError> {
-    let height = source.height();
-    let mut pace = how_far::Paced::new(pulse, 64);
-    pace.check()?;
-    for y in (0..height).step_by(DEFAULT_CONVERT_CHUNK_ROWS) {
-        let rows = (height - y).min(DEFAULT_CONVERT_CHUNK_ROWS);
-        let sub = crate::source::SubsetView::new(source, y, rows);
-        let [a, b, c] = planes;
-        let range = y * padded..(y + rows) * padded;
-        convert_source_to_xyb_into_slices(
-            &sub,
-            &mut a[range.clone()],
-            &mut b[range.clone()],
-            &mut c[range],
-            padded,
-            parallel,
-            y,
-            revision,
-        );
-        pace.step(rows as u64)?;
-    }
-    pace.finish().map_err(crate::ZensimError::from)
+    let [a, b, c] = planes;
+    convert_source_to_xyb_observed(
+        source,
+        a,
+        b,
+        c,
+        padded,
+        parallel,
+        0,
+        DEFAULT_CONVERT_CHUNK_ROWS,
+        revision,
+        pulse,
+    )
 }
 
 pub(crate) fn convert_source_to_xyb(
@@ -1029,6 +1045,33 @@ pub(crate) fn convert_source_to_xyb_into_slices_chunked(
     chunk_rows: usize,
     revision: crate::feature_defs::FormulaRevision,
 ) {
+    convert_source_to_xyb_observed(
+        source,
+        p0,
+        p1,
+        p2,
+        padded_width,
+        parallel,
+        abs_row_offset,
+        chunk_rows,
+        revision,
+        &how_far::NoPulse,
+    )
+    .expect("NoPulse cannot stop conversion");
+}
+
+fn convert_source_to_xyb_observed(
+    source: &impl ImageSource,
+    p0: &mut [f32],
+    p1: &mut [f32],
+    p2: &mut [f32],
+    padded_width: usize,
+    parallel: bool,
+    abs_row_offset: usize,
+    chunk_rows: usize,
+    revision: crate::feature_defs::FormulaRevision,
+    pulse: &dyn how_far::Pulse,
+) -> Result<(), crate::ZensimError> {
     let width = source.width();
     let height = source.height();
 
@@ -1042,6 +1085,8 @@ pub(crate) fn convert_source_to_xyb_into_slices_chunked(
         && source.pixel_format() == PixelFormat::Srgb8Rgb
         && source.color_primaries() == ColorPrimaries::Srgb
     {
+        let mut pace = how_far::Paced::new(pulse, DEFAULT_CONVERT_CHUNK_ROWS as u64);
+        pace.check()?;
         for y in 0..height {
             let row: &[[u8; 3]] = bytemuck::cast_slice(&source.row_bytes(y)[..width * 3]);
             let offset = y * width;
@@ -1052,8 +1097,9 @@ pub(crate) fn convert_source_to_xyb_into_slices_chunked(
                 &mut p2[offset..offset + width],
                 revision,
             );
+            pace.step(1)?;
         }
-        return;
+        return pace.finish().map_err(crate::ZensimError::from);
     }
 
     let chunk_rows = chunk_rows.max(1);
@@ -1086,6 +1132,8 @@ pub(crate) fn convert_source_to_xyb_into_slices_chunked(
     #[allow(clippy::type_complexity)]
     let process_chunk =
         |(chunk_idx, ((c0, c1), c2)): (usize, ((&mut [f32], &mut [f32]), &mut [f32]))| {
+            let mut pace = how_far::Paced::new(pulse, chunk_rows as u64);
+            pace.check()?;
             let row_start = chunk_idx * chunk_rows;
             let row_end = (row_start + chunk_rows).min(height);
             let rows = row_end - row_start;
@@ -1334,6 +1382,8 @@ pub(crate) fn convert_source_to_xyb_into_slices_chunked(
                     }
                 }
             }
+            pace.step(rows as u64)?;
+            pace.finish().map_err(crate::ZensimError::from)
         };
 
     #[allow(clippy::redundant_closure)]
@@ -1345,14 +1395,14 @@ pub(crate) fn convert_source_to_xyb_into_slices_chunked(
                 .zip(p1_chunks)
                 .zip(p2_chunks)
                 .enumerate()
-                .for_each(|args| process_chunk(args));
+                .try_for_each(|args| process_chunk(args))?;
         } else {
             p0_chunks
                 .into_iter()
                 .zip(p1_chunks)
                 .zip(p2_chunks)
                 .enumerate()
-                .for_each(|args| process_chunk(args));
+                .try_for_each(|args| process_chunk(args))?;
         }
         #[cfg(not(feature = "threads"))]
         p0_chunks
@@ -1360,8 +1410,9 @@ pub(crate) fn convert_source_to_xyb_into_slices_chunked(
             .zip(p1_chunks)
             .zip(p2_chunks)
             .enumerate()
-            .for_each(|args| process_chunk(args));
+            .try_for_each(|args| process_chunk(args))?;
     }
+    Ok(())
 }
 
 /// Process one channel of one strip: blur, extract inner rows, accumulate features.
@@ -2092,7 +2143,7 @@ impl PrecomputedReference {
         revision: crate::feature_defs::FormulaRevision,
         pulse: &dyn how_far::Pulse,
     ) -> Result<Self, crate::ZensimError> {
-        use how_far::{Complete, Paced, PhaseSpec, Stages, Total};
+        use how_far::{Complete, Paced, PhaseSpec, Total};
         if crate::metric::needs_pyramid_pad(source.width(), source.height(), num_scales) {
             let padded = crate::metric::reflect_pad_for_scales(source, num_scales);
             return Self::new_pulse(&padded, num_scales, parallel, revision, pulse)
@@ -2128,26 +2179,7 @@ impl PrecomputedReference {
                 .map(|&(w, h)| (std::array::from_fn(|_| vec![0.0; w * h]), w, h))
                 .collect();
             stages.run(|p| {
-                let mut pace = Paced::new(p, 64);
-                pace.check()?;
-                for y in (0..height).step_by(DEFAULT_CONVERT_CHUNK_ROWS) {
-                    let rows = (height - y).min(DEFAULT_CONVERT_CHUNK_ROWS);
-                    let sub = crate::source::SubsetView::new(source, y, rows);
-                    let [a, b, c] = &mut scales[0].0;
-                    let range = y * padded..(y + rows) * padded;
-                    convert_source_to_xyb_into_slices(
-                        &sub,
-                        &mut a[range.clone()],
-                        &mut b[range.clone()],
-                        &mut c[range],
-                        padded,
-                        parallel,
-                        y,
-                        revision,
-                    );
-                    pace.step(rows as u64)?;
-                }
-                pace.finish().map_err(crate::ZensimError::from)
+                convert_source_into_pulse(source, &mut scales[0].0, padded, parallel, revision, p)
             })?;
             stages.run(|p| {
                 let mut pace = Paced::new(p, 1);
@@ -2156,9 +2188,7 @@ impl PrecomputedReference {
                     let (lo, hi) = scales.split_at_mut(i);
                     let (planes, w, h) = &mut hi[0];
                     let previous = &lo[i - 1];
-                    for (c, dst) in planes.iter_mut().enumerate() {
-                        crate::blur::downscale_2x_into(&previous.0[c], previous.1, dst, *w, *h);
-                    }
+                    downscale_reference_planes(&previous.0, previous.1, planes, *w, *h, parallel);
                     pace.step(1)?;
                 }
                 pace.finish().map_err(crate::ZensimError::from)
@@ -2245,31 +2275,7 @@ impl PrecomputedReference {
             let (lo, hi) = scales.split_at_mut(i);
             let src = &lo[i - 1].0;
             let dst = &mut hi[0].0;
-            let [ref mut d0, ref mut d1, ref mut d2] = *dst;
-            #[cfg(feature = "threads")]
-            if parallel {
-                let _ = maybe_join(
-                    true,
-                    || crate::blur::downscale_2x_into(&src[0], prev_w, d0, new_w, new_h),
-                    || {
-                        maybe_join(
-                            true,
-                            || crate::blur::downscale_2x_into(&src[1], prev_w, d1, new_w, new_h),
-                            || crate::blur::downscale_2x_into(&src[2], prev_w, d2, new_w, new_h),
-                        );
-                    },
-                );
-            } else {
-                crate::blur::downscale_2x_into(&src[0], prev_w, d0, new_w, new_h);
-                crate::blur::downscale_2x_into(&src[1], prev_w, d1, new_w, new_h);
-                crate::blur::downscale_2x_into(&src[2], prev_w, d2, new_w, new_h);
-            }
-            #[cfg(not(feature = "threads"))]
-            {
-                crate::blur::downscale_2x_into(&src[0], prev_w, d0, new_w, new_h);
-                crate::blur::downscale_2x_into(&src[1], prev_w, d1, new_w, new_h);
-                crate::blur::downscale_2x_into(&src[2], prev_w, d2, new_w, new_h);
-            }
+            downscale_reference_planes(src, prev_w, dst, new_w, new_h, parallel);
         }
 
         Self {
@@ -2847,7 +2853,7 @@ pub(crate) fn compute_map_with_ref_pulse(
     guided: bool,
     pulse: &dyn how_far::Pulse,
 ) -> Result<(crate::ZensimResult, Vec<f32>, usize), crate::ZensimError> {
-    use how_far::{Complete, PhaseSpec, Stages, Total};
+    use how_far::{Complete, PhaseSpec, Total};
     let (width, height) = (distorted.width(), distorted.height());
     let padded = pyramid_plane_stride(width);
     let mut stages = Stages::new(
@@ -3603,6 +3609,107 @@ mod tests {
     use crate::metric::compute_zensim_with_config;
     #[cfg(feature = "legacy-models")]
     use crate::source::RgbSlice;
+
+    // Hold the first two conversion chunks until both enter on separate pool
+    // workers. A serial outer loop fails the bounded receive, without hanging.
+    #[cfg(feature = "threads")]
+    #[test]
+    fn a_preparation_and_map_conversion_schedule_chunks_concurrently() {
+        use std::sync::{Arc, Condvar, Mutex, mpsc};
+        use std::time::Duration;
+        let _tokens = archmage::testing::lock_token_testing();
+        struct GatedRows<'a> {
+            pixels: &'a [[u8; 3]],
+            gate: Arc<(Mutex<bool>, Condvar)>,
+            entered: mpsc::Sender<(usize, std::thread::ThreadId)>,
+        }
+        impl ImageSource for GatedRows<'_> {
+            fn width(&self) -> usize {
+                64
+            }
+            fn height(&self) -> usize {
+                128
+            }
+            fn pixel_format(&self) -> PixelFormat {
+                PixelFormat::Srgb8Rgb
+            }
+            fn alpha_mode(&self) -> AlphaMode {
+                AlphaMode::Opaque
+            }
+            fn row_bytes(&self, y: usize) -> &[u8] {
+                if y == 0 || y == DEFAULT_CONVERT_CHUNK_ROWS {
+                    let (lock, ready) = &*self.gate;
+                    let mut released = lock.lock().unwrap();
+                    if !*released {
+                        self.entered.send((y, std::thread::current().id())).unwrap();
+                        while !*released {
+                            released = ready.wait(released).unwrap();
+                        }
+                    }
+                }
+                bytemuck::cast_slice(&self.pixels[y * 64..(y + 1) * 64])
+            }
+        }
+        let pixels: Vec<[u8; 3]> = (0..64 * 128)
+            .map(|i| [i as u8, (i / 64) as u8, (i * 13) as u8])
+            .collect();
+        let plain = crate::RgbSlice::new(&pixels, 64, 128);
+        let serial = crate::Zensim::new(crate::ZensimProfile::A).with_parallel(false);
+        let reference = serial.precompute_reference(&plain).unwrap();
+        let expected = serial
+            .compute_with_ref_and_diffmap(&reference, &plain, crate::DiffmapOptions::default())
+            .unwrap();
+        for maps in [false, true] {
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let (tx, rx) = mpsc::channel();
+            let source = GatedRows {
+                pixels: &pixels,
+                gate: gate.clone(),
+                entered: tx,
+            };
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(2)
+                        .build()
+                        .unwrap()
+                        .install(|| {
+                            let metric =
+                                crate::Zensim::new(crate::ZensimProfile::A).with_parallel(true);
+                            if maps {
+                                let actual = metric
+                                    .compute_with_ref_and_diffmap(
+                                        &reference,
+                                        &source,
+                                        crate::DiffmapOptions::default(),
+                                    )
+                                    .unwrap();
+                                assert_eq!(
+                                    actual.result().score().to_bits(),
+                                    expected.result().score().to_bits()
+                                );
+                                assert_eq!(actual.diffmap(), expected.diffmap());
+                            } else {
+                                let actual = metric.precompute_reference(&source).unwrap();
+                                assert_eq!(actual.scales, reference.scales);
+                            }
+                        });
+                });
+                let first = rx.recv_timeout(Duration::from_secs(5));
+                let second = rx.recv_timeout(Duration::from_secs(5));
+                // Release before asserting, including on a regression/timeout.
+                let (lock, ready) = &*gate;
+                *lock.lock().unwrap() = true;
+                ready.notify_all();
+                worker.join().unwrap();
+                let (row0, thread0) = first.expect("first conversion chunk must start");
+                let (row1, thread1) =
+                    second.expect("second conversion chunk must start concurrently");
+                assert_ne!(row0, row1);
+                assert_ne!(thread0, thread1);
+            });
+        }
+    }
 
     #[test]
     fn rev5_borrowed_rgb_rows_match_chunked_conversion() {

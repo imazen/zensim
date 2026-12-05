@@ -2,6 +2,7 @@
 //! B regions borrow parent moments/Haar planes, keep parent fragility and reference
 //! context, and reflect the candidate at its local edges. A supports
 //! full-frame owned preparation; it refuses the B-specific region operation.
+use crate::progress::Stages;
 use crate::{
     AlphaMode, ColorPrimaries, HdrEncoding, ImageSource, PixelFormat, PrecomputedReference, Zensim,
     ZensimError, ZensimProfile, ZensimResult, ZensimScratch,
@@ -361,7 +362,7 @@ impl Metric for ZenpsyMetric {
         candidate: &FrameView<'_>,
         opts: EvalOpts<'_>,
     ) -> MetricResult<Self::Output> {
-        use how_far::{Complete, PhaseSpec, Stages, Total};
+        use how_far::{Complete, PhaseSpec, Total};
         let mut stages = Stages::new(
             opts.pulse(),
             &[

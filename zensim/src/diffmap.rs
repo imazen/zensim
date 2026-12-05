@@ -9,6 +9,7 @@
 //! Designed for encoder quantization loops: the global zensim score tracks
 //! convergence, while the diffmap tells the encoder WHERE to adjust quality.
 
+use crate::progress::Stages;
 use archmage::autoversion;
 
 use crate::metric::{FEATURES_PER_CHANNEL_BASIC, config_from_params, validate_pair};
@@ -802,7 +803,7 @@ impl crate::metric::Zensim {
         self.check_stop()?;
         let config = config_from_params(params, self.parallel());
         crate::metric::validate_cached_revision(precomputed, config.revision())?;
-        use how_far::{Complete, PhaseSpec, Stages, Total};
+        use how_far::{Complete, PhaseSpec, Total};
         let mut stages = Stages::new(
             pulse,
             &[

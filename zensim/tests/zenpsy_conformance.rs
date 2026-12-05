@@ -142,3 +142,110 @@ fn discover_native_preparation_score_and_region_checkpoints() {
             .map(|_| ())
     });
 }
+
+// A cancellation-only caller must never pay for phase planning. Unlike
+// StopOnly's fallback split, this sentinel makes any accidental plan fail.
+#[test]
+fn nonreporting_pulses_never_plan_and_keep_one_shot_stop_reasons() {
+    use how_far::{Child, Execution, PhaseSpec, PlanError, Pulse, Report, Stop, StopReason};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zenpsy_api::{EvalOpts, Metric, PrepareReference, PrepareRegion, WarmReference};
+    use zenpsy_testkit::fixtures;
+    struct NoPlan {
+        checks: AtomicUsize,
+        stop_at: usize,
+        reason: StopReason,
+        cancellable: bool,
+    }
+    impl Stop for NoPlan {
+        fn check(&self) -> Result<(), StopReason> {
+            if self.checks.fetch_add(1, Ordering::Relaxed) == self.stop_at {
+                Err(self.reason)
+            } else {
+                Ok(())
+            }
+        }
+        fn may_stop(&self) -> bool {
+            self.cancellable
+        }
+    }
+    impl Report for NoPlan {
+        fn advance(&self, _: u64) {}
+        fn may_report(&self) -> bool {
+            false
+        }
+    }
+    impl Pulse for NoPlan {
+        fn split(&self, _: Execution, _: &[PhaseSpec<'_>]) -> Result<Vec<Child<'_>>, PlanError> {
+            panic!("non-reporting pulses must never receive a phase plan")
+        }
+    }
+    fn sweep(mut run: impl FnMut(&dyn Pulse) -> zenpsy_api::MetricResult<()>) {
+        let mut probe = NoPlan {
+            checks: AtomicUsize::new(0),
+            stop_at: usize::MAX,
+            reason: StopReason::Cancelled,
+            cancellable: false,
+        };
+        run(&probe).unwrap(); // Neither reporting nor cancellation: NoPulse equivalent.
+        probe.cancellable = true;
+        probe.checks.store(0, Ordering::Relaxed);
+        run(&probe).unwrap();
+        let checkpoints = probe.checks.load(Ordering::Relaxed);
+        assert!(checkpoints > 0);
+        for reason in [StopReason::Cancelled, StopReason::TimedOut] {
+            probe.reason = reason;
+            for stop_at in 0..checkpoints {
+                probe.stop_at = stop_at;
+                probe.checks.store(0, Ordering::Relaxed);
+                let error = run(&probe).unwrap_err();
+                assert_eq!(zenpsy_api::stop_reason(&error), Some(reason));
+            }
+        }
+    }
+    for profile in [ZensimProfile::A, ZensimProfile::B] {
+        for (w, h) in [(64, 64), (65, 63)] {
+            let r = fixtures::rgb8(w, h, 0, false).unwrap();
+            let d = fixtures::rgb8(w, h, 0, true).unwrap();
+            let factory = ZenpsyMetric::new(profile);
+            sweep(|p| {
+                factory
+                    .warm_reference(&r.view(), EvalOpts::new().with_pulse(p))
+                    .map(|_| ())
+            });
+            for maps in [false, true] {
+                let opts = if maps {
+                    EvalOpts::new().with_native_map()
+                } else {
+                    EvalOpts::new()
+                };
+                sweep(|p| {
+                    factory
+                        .clone()
+                        .evaluate(&r.view(), &d.view(), opts.with_pulse(p))
+                        .map(|_| ())
+                });
+                sweep(|p| {
+                    factory
+                        .warm_reference(&r.view(), EvalOpts::new())?
+                        .evaluate(&d.view(), opts.with_pulse(p))
+                        .map(|_| ())
+                });
+                if profile == ZensimProfile::B {
+                    let rect = PixelRect::new(56, 48, 8, 8);
+                    sweep(|p| {
+                        let prepared = factory.warm_reference(&r.view(), EvalOpts::new())?;
+                        prepared.warm_region(rect, opts.with_pulse(p)).map(|_| ())
+                    });
+                    sweep(|p| {
+                        let prepared = factory.warm_reference(&r.view(), EvalOpts::new())?;
+                        let mut region = prepared.warm_region(rect, EvalOpts::new())?;
+                        region
+                            .evaluate(&d.crop(rect).unwrap(), opts.with_pulse(p))
+                            .map(|_| ())
+                    });
+                }
+            }
+        }
+    }
+}

@@ -22,6 +22,7 @@
 
 #### zensim
 
+- Skip progress phase allocation for non-reporting callers while preserving stop checks; retain parallel A row conversion and reference downsampling.
 - Report scoped row/strip/scale progress through `how-far` in native preparation and prepared scoring, including B parent-cache regions; preserve cancellation and timeout reasons.
 - Adopt the pinned `zenpsy-testkit` contract and exhaustive progress/cancellation checks for the adapter.
 
