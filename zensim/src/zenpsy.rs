@@ -90,20 +90,7 @@ struct BorrowedEvaluation<'a> {
 }
 fn maps(values: &[f32], size: (u32, u32)) -> impl Iterator<Item = MapView<'_>> {
     (!values.is_empty())
-        .then(|| {
-            let plane = zp::PlaneView::from_samples(
-                values,
-                size.0,
-                size.1,
-                zp::PlaneFormat::new(zp::PlaneRole::Y, zp::SampleType::F32),
-            )
-            .expect("native map geometry");
-            MapView::new(
-                &MAP,
-                plane,
-                MapGrid::new(size.0, size.1).expect("nonzero native image"),
-            )
-        })
+        .then(|| MapView::from_f32(&MAP, values, size.0, size.1).expect("native map geometry"))
         .into_iter()
 }
 impl Evaluation for ZenpsyEvaluation {
@@ -353,8 +340,14 @@ impl Metric for ZenpsyMetric {
             })
             .with_config("hdr", format!("{:?}", self.hdr))
     }
-    fn primary_map_key(&self) -> Option<&str> {
-        Some(MAP_KEY)
+    fn score_specs(&self) -> &[ScoreSpec] {
+        core::slice::from_ref(&SCORE)
+    }
+    fn map_specs(&self) -> &[ScoreSpec] {
+        core::slice::from_ref(&MAP)
+    }
+    fn min_size(&self) -> Option<(u32, u32)> {
+        Some((1, 1))
     }
     fn evaluate(
         &mut self,
@@ -663,8 +656,14 @@ impl Metric for Zensim {
     fn id(&self) -> MetricId {
         ZenpsyMetric::from(self.clone()).id()
     }
-    fn primary_map_key(&self) -> Option<&str> {
-        Some(MAP_KEY)
+    fn score_specs(&self) -> &[ScoreSpec] {
+        core::slice::from_ref(&SCORE)
+    }
+    fn map_specs(&self) -> &[ScoreSpec] {
+        core::slice::from_ref(&MAP)
+    }
+    fn min_size(&self) -> Option<(u32, u32)> {
+        Some((1, 1))
     }
     fn evaluate(
         &mut self,
