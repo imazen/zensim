@@ -61,10 +61,10 @@ zenpredict = { workspace = true }
 enough = { workspace = true }
 how-far = { version = "0.1.0", default-features = false }
 
-zenpsy-api = { git = "https://github.com/imazen/zenpixels", rev = "800574945c589b68b8c27d8693391f9a80217046", default-features = false, features = ["implementer-helpers"], optional = true }
+zenpsy-api = { path = "../../zenpixels/zenpsy-api", version = "0.1.0", default-features = false, features = ["implementer-helpers"], optional = true }
 
 [dev-dependencies]
-zenpsy-testkit = { git = "https://github.com/imazen/zenpixels", rev = "800574945c589b68b8c27d8693391f9a80217046", package = "zenpsy-testkit" }
+zenpsy-testkit = { path = "../../zenpixels/zenpsy-testkit", package = "zenpsy-testkit" }
 zenbench = { workspace = true }
 image = { workspace = true }
 # Builds synthetic bakes for the layout tests; stripped from the published manifest.

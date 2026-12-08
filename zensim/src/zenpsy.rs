@@ -95,7 +95,7 @@ fn maps(values: &[f32], size: (u32, u32)) -> impl Iterator<Item = MapView<'_>> {
                 values,
                 size.0,
                 size.1,
-                zp::PlaneFormat::new(zp::PlaneRole::extra(0), zp::SampleType::F32),
+                zp::PlaneFormat::new(zp::PlaneRole::Y, zp::SampleType::F32),
             )
             .expect("native map geometry");
             MapView::new(
