@@ -90,9 +90,11 @@ KADID TERMINAL failed both registered limits against two research models. CLIC 2
 ## Input
 
 sRGB 8-bit RGB or RGBA (`RgbSlice`, `RgbaSlice`, `imgref`), 16-bit and linear `f32` through
-`StridedBytes`, Display P3 and BT.2020 primaries (clipped to sRGB), and `zenpixels` buffers
-with the `zenpixels` feature. `StridedPlanar` borrows independent F32 RGB plane
-strides and declares SDR linear light or explicit HDR encoding. Both images must have the same size; images smaller than 64
+`StridedBytes`, Display P3 and BT.2020 primaries (clipped to sRGB by default, or preserved via
+`GamutMapping::Preserve`), and `zenpixels` 0.6 packed, strided, or banded views (including
+linear `RGBF32`) zero-copy through `ZenpixelsSource` with the `zenpixels` feature.
+`StridedPlanar` borrows independent F32 RGB plane strides and declares SDR linear light or
+explicit HDR encoding. Both images must have the same size; images smaller than 64
 pixels in either dimension are reflect-padded.
 
 `compute_hdr` decodes declared linear, PQ or HLG input to absolute light and uses

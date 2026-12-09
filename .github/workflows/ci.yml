@@ -139,6 +139,7 @@ jobs:
       - name: Test on 32-bit
         env:
           CODEC_CORPUS_CACHE: /target/codec-corpus-cache
+          CROSS_CONTAINER_OPTS: --security-opt seccomp=unconfined
         run: cross test --target i686-unknown-linux-gnu --no-fail-fast -p zensim -p zensim-regress -- --nocapture
 
   feature-matrix:
@@ -162,6 +163,8 @@ jobs:
             "training"
             "classification"
             "zenpixels"
+            "zenpsy"
+            "zenpixels,zenpsy"
             "avx512,threads"
             "threads,imgref"
             "training,classification"

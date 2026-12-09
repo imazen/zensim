@@ -25,6 +25,8 @@
 
 #### zensim
 
+- Borrow packed, strided, and banded Zenpixels 0.6 views (including `RGBF32_LINEAR`) zero-copy in `ZenpixelsSource`; explicitly reject custom CIE primaries, non-RGB color spaces, nonlinear `f32` layouts, and custom SDR `diffuse_white`.
+- Eliminate per-call heap allocations in steady-state Zensim-B warm reference and borrowed-region `zenpsy::WarmReference::with_evaluation` (reusing a cached `BakeScorer` inside `ZensimScratch`, zero-alloc strip iteration, and zero-alloc `Source::new` finite scanning).
 - Skip progress phase allocation for non-reporting callers while preserving stop checks; retain parallel A row conversion and reference downsampling.
 - Report scoped row/strip/scale progress through `how-far` in native preparation and prepared scoring, including B parent-cache regions; preserve cancellation and timeout reasons.
 - Adopt the pinned `zenpsy-testkit` contract and exhaustive progress/cancellation checks for the adapter.
