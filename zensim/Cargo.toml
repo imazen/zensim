@@ -41,7 +41,7 @@ imgref = ["dep:imgref", "dep:rgb"]
 ## color primaries. Handles RGBX/BGRX (automatic opaque) and premultiplied
 ## alpha (un-premultiplied on the fly).
 zenpixels = ["dep:zenpixels"]
-## Opt-in zenpsy metric, warm-reference and borrowed-region adapter.
+## Zenpixels 0.6 frame views and ZenPsyAPI scoring, warm references and B regions.
 zenpsy = ["dep:zenpsy-api"]
 
 [dependencies]
@@ -61,10 +61,10 @@ zenpredict = { workspace = true }
 enough = { workspace = true }
 how-far = { version = "0.1.0", default-features = false }
 
-zenpsy-api = { path = "../../zenpixels/zenpsy-api", version = "0.1.0", default-features = false, features = ["implementer-helpers"], optional = true }
+zenpsy-api = { version = "0.1.0", default-features = false, features = ["implementer-helpers"], optional = true }
 
 [dev-dependencies]
-zenpsy-testkit = { path = "../../zenpixels/zenpsy-testkit", package = "zenpsy-testkit" }
+zenpsy-testkit = "0.1.0"
 zenbench = { workspace = true }
 image = { workspace = true }
 # Builds synthetic bakes for the layout tests; stripped from the published manifest.

@@ -2,6 +2,9 @@
 //! B regions borrow parent moments/Haar planes, keep parent fragility and reference
 //! context, and reflect the candidate at its local edges. A supports
 //! full-frame owned preparation; it refuses the B-specific region operation.
+/// The shared metric contract and its compatible Zenpixels types.
+pub use zenpsy_api;
+
 use crate::progress::Stages;
 use crate::{
     AlphaMode, ColorPrimaries, HdrEncoding, ImageSource, PixelFormat, PrecomputedReference, Zensim,
@@ -180,6 +183,7 @@ impl<'a, 'p> Source<'a, 'p> {
             range,
             alpha,
             diffuse_white,
+            ..
         } = color
         else {
             return Err(error(ErrorKind::UnsupportedInput));
@@ -711,13 +715,7 @@ mod tests {
         )
     }
     fn color(primaries: zp::Primaries, transfer: zp::Transfer) -> zp::ColorSpace {
-        zp::ColorSpace::Rgb {
-            primaries,
-            transfer,
-            range: zp::SignalRange::Full,
-            alpha: zp::AlphaMode::None,
-            diffuse_white: None,
-        }
+        zp::ColorSpace::rgb_full(primaries, transfer)
     }
     fn planar<'a>(
         planes: &'a [Vec<f32>; 3],
