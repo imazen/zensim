@@ -18,6 +18,7 @@ fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let profile = match a[0].as_str() {
         "A" | "zensim-a" => ZensimProfile::A,
+        "B" | "zensim-b" => ZensimProfile::B,
         #[cfg(feature = "legacy-models")]
         "PreviewV0_1" => ZensimProfile::PreviewV0_1,
         #[cfg(feature = "legacy-models")]

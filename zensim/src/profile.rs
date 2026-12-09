@@ -2,8 +2,8 @@
 //!
 //! Each [`ZensimProfile`] variant selects a named model. [`ZensimProfile::latest`]
 //! returns the general-purpose default ([`ZensimProfile::A`]) and
-//! [`ZensimProfile::codec_target`] selects the same adopted model for codec
-//! quality targets. Pin the crate version when reproducing exact
+//! [`ZensimProfile::codec_target`] selects the fast codec-tuning profile
+//! ([`ZensimProfile::B`]). Pin the crate version when reproducing exact
 //! scores: a profile name alone does not freeze its coefficients or calibration.
 
 /// Named metric profile. Scores for a given profile should be approximately
@@ -40,6 +40,17 @@ pub enum ZensimProfile {
     /// training set with the base legs rehearsed. See `docs/PROFILES.md` for
     /// held-out evaluation and the recipe reference.
     A,
+    /// Fast codec-tuning profile `B` (`zensim-b`), returned by
+    /// [`Self::codec_target`].
+    ///
+    /// A certified-monotone ZNPR v3 MLP + calibrated PCHIP output spline over
+    /// 288 `RefMoments2` features (144 base + 144 gradient-fragility `fx2`
+    /// products): 2-moment `11×11` luma (`Y`) box-ring features at scales 0–1
+    /// paired with zero-ring cross-channel luma-masked `2×2` Haar chroma on
+    /// `X, B`, plus 3-channel `XYB` 2-moment features at scales 2–3 (`0` `x²`
+    /// blurs, `0` per-pixel `sqrt`, `1.484` `bc` blurs/px in warm reference-cached
+    /// encoder loops).
+    B,
     /// **INTERNAL — legacy 228-weight linear scoring, no MLP head.**
     /// Tags results from the training entry points `compute_zensim_with_config`
     /// and `compute_zensim_with_ref_and_config`, which score via a plain
@@ -58,13 +69,12 @@ impl ZensimProfile {
         Self::A
     }
 
-    /// The adopted model for codec-quality targets: [`Self::A`]. The public
-    /// crate ships no separate codec profile; this currently matches [`Self::latest`].
+    /// The adopted model for codec-quality targets: [`Self::B`].
     pub const fn codec_target() -> Self {
-        Self::A
+        Self::B
     }
 
-    /// Canonical name string, e.g. `"zensim-a"`.
+    /// Canonical name string, e.g. `"zensim-a"` or `"zensim-b"`.
     pub fn name(&self) -> &'static str {
         match self {
             #[cfg(feature = "legacy-models")]
@@ -72,6 +82,7 @@ impl ZensimProfile {
             #[cfg(feature = "legacy-models")]
             Self::PreviewV0_2 => "zensim-preview-v0.2",
             Self::A => "zensim-a",
+            Self::B => "zensim-b",
             #[cfg(all(feature = "legacy-models", any(feature = "training", test)))]
             Self::LegacyLinearV0_2 => "zensim-legacy-linear-v0.2",
         }
@@ -85,6 +96,7 @@ impl ZensimProfile {
             #[cfg(feature = "legacy-models")]
             Self::PreviewV0_2 => &PROFILE_PREVIEW_V0_2,
             Self::A => &PROFILE_A,
+            Self::B => &PROFILE_B,
             #[cfg(all(feature = "legacy-models", any(feature = "training", test)))]
             Self::LegacyLinearV0_2 => &PROFILE_LEGACY_LINEAR_V0_2,
         }
@@ -112,6 +124,7 @@ impl core::str::FromStr for ZensimProfile {
             #[cfg(feature = "legacy-models")]
             "zensim-preview-v0.2" => Ok(Self::PreviewV0_2),
             "zensim-a" => Ok(Self::A),
+            "zensim-b" => Ok(Self::B),
             #[cfg(all(feature = "legacy-models", any(feature = "training", test)))]
             "zensim-legacy-linear-v0.2" => Ok(Self::LegacyLinearV0_2),
             _ => Err("unknown zensim profile"),
@@ -263,6 +276,12 @@ pub(crate) fn mlp_bake_a_general() -> &'static [u8] {
     include_bytes!("../weights/rev7_mix_h128_2026-11-03.bin")
 }
 
+/// `ZensimProfile::B` bake: 288-input `RefMoments2` (`UltraFastRefUnifiedS4`)
+/// certified-monotone ZNPR v3 MLP + PCHIP output calibration spline.
+pub(crate) fn mlp_bake_b_codec() -> &'static [u8] {
+    include_bytes!("../weights/zensim_b_d1_2026-11-28.bin")
+}
+
 /// Shared runtime shape of the revision-7 profiles. Feature IDs, formula revision,
 /// derived inputs and output calibration all come from the bake's metadata.
 const fn rev7_params(bake: fn() -> &'static [u8]) -> ProfileParams {
@@ -281,6 +300,7 @@ const fn rev7_params(bake: fn() -> &'static [u8]) -> ProfileParams {
 }
 
 static PROFILE_A: ProfileParams = rev7_params(mlp_bake_a_general);
+static PROFILE_B: ProfileParams = rev7_params(mlp_bake_b_codec);
 
 // A's steering map uses this historical 156-coefficient projection. It is
 // independent of the opt-in 228-input linear scoring path.

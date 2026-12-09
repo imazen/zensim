@@ -112,6 +112,18 @@ pub(crate) fn apply_gamut_matrix_preserve(rgb: &mut [f32; 3], primaries: ColorPr
     ];
 }
 
+#[inline]
+pub(crate) fn apply_sdr_gamut_mapping(
+    rgb: &mut [f32; 3],
+    primaries: ColorPrimaries,
+    mapping: crate::GamutMapping,
+) {
+    match mapping {
+        crate::GamutMapping::Clip => apply_gamut_matrix(rgb, primaries),
+        crate::GamutMapping::Preserve => apply_gamut_matrix_preserve(rgb, primaries),
+    }
+}
+
 /// Convert sRGB u8 to linear f32 via lookup table.
 #[inline(always)]
 pub(crate) fn srgb_u8_to_linear(v: u8) -> f32 {

@@ -9,6 +9,7 @@
 //! Designed for encoder quantization loops: the global zensim score tracks
 //! convergence, while the diffmap tells the encoder WHERE to adjust quality.
 
+use crate::progress::Stages;
 use archmage::autoversion;
 
 use crate::metric::{FEATURES_PER_CHANNEL_BASIC, config_from_params, validate_pair};
@@ -587,6 +588,20 @@ pub struct DiffmapResult {
 }
 
 impl DiffmapResult {
+    pub(crate) fn from_parts_internal(
+        result: ZensimResult,
+        diffmap: Vec<f32>,
+        width: usize,
+        height: usize,
+    ) -> Self {
+        Self {
+            result,
+            diffmap,
+            width,
+            height,
+        }
+    }
+
     /// The full zensim comparison result (score, features, etc.).
     pub fn result(&self) -> &ZensimResult {
         &self.result
@@ -729,6 +744,28 @@ impl crate::metric::Zensim {
         options: impl Into<DiffmapOptions>,
     ) -> Result<DiffmapResult, ZensimError> {
         let options = options.into();
+        crate::progress::with_stop(self.stop_ref(), |p| {
+            self.compute_with_ref_and_diffmap_pulse(precomputed, distorted, options, p)
+        })
+    }
+    pub(crate) fn compute_with_ref_and_diffmap_pulse(
+        &self,
+        precomputed: &PrecomputedReference,
+        distorted: &impl ImageSource,
+        options: DiffmapOptions,
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<DiffmapResult, ZensimError> {
+        pulse.check()?;
+        crate::metric::validate_ref_match(precomputed, distorted)?;
+        crate::metric::validate_declared_hdr(distorted, self.max_pixels())?;
+        if self.profile() != crate::ZensimProfile::B && distorted.hdr_encoding().is_some() {
+            return self.compute_with_ref_and_diffmap_pulse(
+                precomputed,
+                &crate::source::HdrNormalized(distorted),
+                options,
+                pulse,
+            );
+        }
         let params = self.profile().params();
         if distorted.width() == 0 || distorted.height() == 0 {
             return Err(ZensimError::ImageTooSmall);
@@ -742,75 +779,116 @@ impl crate::metric::Zensim {
 
         let width = distorted.width();
         let height = distorted.height();
+        if self.profile() == crate::ZensimProfile::B {
+            let warm = precomputed
+                .b_ref
+                .as_deref()
+                .ok_or(ZensimError::ModelLoadFailed {
+                    reason: "reference cache pyramid family differs from scorer; precompute with this profile",
+                })?;
+            return crate::moments2::compute_b_with_ref_and_diffmap_pulse(
+                self,
+                warm,
+                distorted,
+                options,
+                self.parallel(),
+                pulse,
+            );
+        }
+        if precomputed.b_ref.is_some() {
+            return Err(ZensimError::ModelLoadFailed {
+                reason: "reference cache pyramid family differs from scorer; precompute with this profile",
+            });
+        }
         self.check_stop()?;
         let config = config_from_params(params, self.parallel());
         crate::metric::validate_cached_revision(precomputed, config.revision())?;
-        let (per_scale_ch, scale_blend) = options.weighting.resolve_multiscale(
-            params.weights,
-            config.num_scales,
-            options.include_edge_mse,
-            options.include_hf,
+        use how_far::{Complete, PhaseSpec, Total};
+        let mut stages = Stages::new(
+            pulse,
+            &[
+                PhaseSpec::new("diagnostic map", 1, Total::Unknown),
+                PhaseSpec::new("native score", 1, Total::Unknown),
+            ],
         );
+        let result = (|| {
+            let (per_scale_ch, scale_blend) = options.weighting.resolve_multiscale(
+                params.weights,
+                config.num_scales,
+                options.include_edge_mse,
+                options.include_hf,
+            );
 
-        let guided = false;
+            let guided = false;
 
-        // Fused: compute the full zensim score AND the multi-scale diffmap in a
-        // single pipeline. Each scale's SSIM error is collected, then coarser
-        // scales are upsampled and blended with trained scale weights.
-        // Sub-64px distorted is reflect-padded to align with the (padded)
-        // reference pyramid; the reflect-pad keeps the original image in the
-        // top-left, so the diffmap trim below recovers it via `width`/`height`.
-        let (result, diffmap_padded, padded_width) =
-            if width < crate::metric::MIN_PYRAMID_DIM || height < crate::metric::MIN_PYRAMID_DIM {
-                let d = crate::metric::reflect_pad_to_min(distorted);
-                crate::streaming::compute_zensim_streaming_with_ref_and_diffmap(
-                    precomputed,
-                    &d,
-                    &config,
-                    params.weights,
-                    &per_scale_ch,
-                    &scale_blend,
-                    guided,
-                    self.stop_ref(),
-                )
-            } else {
-                crate::streaming::compute_zensim_streaming_with_ref_and_diffmap(
-                    precomputed,
-                    distorted,
-                    &config,
-                    params.weights,
-                    &per_scale_ch,
-                    &scale_blend,
-                    guided,
-                    self.stop_ref(),
-                )
-            };
-        self.check_stop()?;
-        let result = self.score_diffmap(result, &config, width, height, || {
-            self.compute_with_ref(precomputed, distorted)
-        })?;
+            // Fused: compute the full zensim score AND the multi-scale diffmap in a
+            // single pipeline. Each scale's SSIM error is collected, then coarser
+            // scales are upsampled and blended with trained scale weights.
+            // Sub-64px distorted is reflect-padded to align with the (padded)
+            // reference pyramid; the reflect-pad keeps the original image in the
+            // top-left, so the diffmap trim below recovers it via `width`/`height`.
+            let (result, diffmap_padded, padded_width) = stages.run(|p| {
+                if width < crate::metric::MIN_PYRAMID_DIM || height < crate::metric::MIN_PYRAMID_DIM
+                {
+                    let d = crate::metric::reflect_pad_to_min(distorted);
+                    crate::streaming::compute_map_with_ref_pulse(
+                        precomputed,
+                        &d,
+                        &config,
+                        params.weights,
+                        &per_scale_ch,
+                        &scale_blend,
+                        guided,
+                        p,
+                    )
+                } else {
+                    crate::streaming::compute_map_with_ref_pulse(
+                        precomputed,
+                        distorted,
+                        &config,
+                        params.weights,
+                        &per_scale_ch,
+                        &scale_blend,
+                        guided,
+                        p,
+                    )
+                }
+            })?;
+            self.check_stop()?;
+            let result = stages.run(|p| {
+                self.score_diffmap(result, &config, width, height, || {
+                    self.compute_with_ref_into_pulse(
+                        precomputed,
+                        distorted,
+                        &mut crate::ZensimScratch::new(),
+                        p,
+                    )
+                })
+            })?;
 
-        let diffmap = finish_diffmap(
-            diffmap_padded,
-            precomputed,
-            width,
-            height,
-            padded_width,
-            options,
-        );
+            let diffmap = finish_diffmap(
+                diffmap_padded,
+                precomputed,
+                width,
+                height,
+                padded_width,
+                options,
+            );
 
-        Ok(DiffmapResult {
-            result,
-            diffmap,
-            width,
-            height,
-        })
+            Ok(DiffmapResult {
+                result,
+                diffmap,
+                width,
+                height,
+            })
+        })();
+        stages.complete(result)
     }
 
     /// Compare planar linear RGB f32 against a precomputed reference, producing
     /// both a score and a per-pixel error map.
     ///
-    /// `planes` are `[R, G, B]`, each with at least `stride * height` elements.
+    /// `planes` are `[R, G, B]`, each containing all `width` samples of every row.
     /// `stride` is the number of f32 elements per row (≥ `width`).
     ///
     /// This avoids the interleave-to-RGBA overhead when the caller already has
@@ -845,18 +923,29 @@ impl crate::metric::Zensim {
             return Err(ZensimError::DimensionMismatch);
         }
         crate::metric::check_within_max_pixels(width, height, self.max_pixels())?;
-        if stride < width {
-            return Err(ZensimError::InvalidStride);
+        crate::metric::check_linear_planar_rows(planes, width, height, stride)?;
+        if self.profile() == crate::ZensimProfile::B {
+            let warm = precomputed
+                .b_ref
+                .as_deref()
+                .ok_or(ZensimError::ModelLoadFailed {
+                    reason: "reference cache pyramid family differs from scorer; precompute with this profile",
+                })?;
+            return crate::moments2::compute_b_with_ref_and_diffmap_linear_planar(
+                self,
+                warm,
+                planes,
+                width,
+                height,
+                stride,
+                options,
+                self.parallel(),
+            );
         }
-        // `stride * height` must fit in usize; reject overflow up front so
-        // downstream `y * stride + x` arithmetic cannot wrap on 32-bit.
-        let row_capacity = stride
-            .checked_mul(height)
-            .ok_or(ZensimError::ImageTooLarge)?;
-        for plane in &planes {
-            if plane.len() < row_capacity {
-                return Err(ZensimError::InvalidDataLength);
-            }
+        if precomputed.b_ref.is_some() {
+            return Err(ZensimError::ModelLoadFailed {
+                reason: "reference cache pyramid family differs from scorer; precompute with this profile",
+            });
         }
 
         self.check_stop()?;

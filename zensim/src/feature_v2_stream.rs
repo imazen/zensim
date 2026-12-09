@@ -258,9 +258,9 @@ struct ScaleState {
 
 /// The streaming producer: rolling XYB pyramids for both sides of a pair
 /// plus the per-scale kernel-strip emission cursors.
-pub(crate) struct StripPlaneProducer<'a, S: ImageSource, D: ImageSource> {
-    source: &'a S,
-    distorted: &'a D,
+pub(crate) struct StripPlaneProducer<'a> {
+    source: &'a dyn ImageSource,
+    distorted: &'a dyn ImageSource,
     sampled: Option<[Vec<crate::streaming::XybPyramidLevel>; 2]>,
     omit_scale0_xb: bool,
     /// `[side][channel][scale]` rolling planes; side 0 = source.
@@ -309,7 +309,7 @@ pub(crate) struct StripPlaneProducer<'a, S: ImageSource, D: ImageSource> {
 /// which thread runs it changes.
 #[cfg(feature = "threads")]
 fn convert_side_scale0(
-    src: &impl ImageSource,
+    src: &dyn ImageSource,
     planes: &mut [Vec<RollingPlane>; 3],
     hi0: usize,
     n_new: usize,
@@ -340,7 +340,7 @@ fn convert_side_scale0(
 /// Rev5 unread X/B scale zero: retain two rows only, immediately downscale.
 /// Canonical color conversion is pointwise, including its partial vector tail.
 fn convert_side_y_and_downscale(
-    source: &impl ImageSource,
+    source: &dyn ImageSource,
     planes: &mut [Vec<RollingPlane>; 3],
     hi0: usize,
     n_new: usize,
@@ -369,14 +369,14 @@ fn convert_side_y_and_downscale(
             row,
             revision,
         );
-        if rows == 2 {
+        if revision.pyramid_half(rows) != 0 {
             for ch in [&mut *x, &mut *b] {
                 let (head, tail) = ch.split_at_mut(1);
                 crate::blur::downscale_2x_into(
                     &head[0].buf[..n],
                     width,
                     tail[0].append_rows(1),
-                    width / 2,
+                    revision.pyramid_half(width),
                     1,
                 );
             }
@@ -392,7 +392,7 @@ fn convert_side_y_and_downscale(
 /// disjoint Y/coarse-X/coarse-B output rows and two-row chroma scratch.
 #[cfg(feature = "threads")]
 fn convert_side_y_and_downscale_parallel(
-    source: &impl ImageSource,
+    source: &dyn ImageSource,
     planes: &mut [Vec<RollingPlane>; 3],
     hi0: usize,
     n_new: usize,
@@ -425,9 +425,9 @@ fn convert_side_y_and_downscale_parallel(
     }
     let [x, y, b] = planes;
     let mut ys = y[0].append_rows(n_new);
-    let mut xs = x[1].append_rows(n_new / 2);
-    let mut bs = b[1].append_rows(n_new / 2);
-    let coarse_width = width / 2;
+    let mut xs = x[1].append_rows(revision.pyramid_half(n_new));
+    let mut bs = b[1].append_rows(revision.pyramid_half(n_new));
+    let coarse_width = revision.pyramid_half(width);
     for (chunk, (x_scratch, b_scratch)) in scratch.into_iter().enumerate() {
         // Keep a possible odd final row in the last task, including when
         // only one row remains after a lattice boundary. No empty coarse
@@ -439,8 +439,8 @@ fn convert_side_y_and_downscale_parallel(
             CONVERT_CHUNK_ROWS
         };
         let (yc, y_tail) = ys.split_at_mut(rows * width);
-        let (xc, x_tail) = xs.split_at_mut((rows / 2) * coarse_width);
-        let (bc, b_tail) = bs.split_at_mut((rows / 2) * coarse_width);
+        let (xc, x_tail) = xs.split_at_mut(revision.pyramid_half(rows) * coarse_width);
+        let (bc, b_tail) = bs.split_at_mut(revision.pyramid_half(rows) * coarse_width);
         work.push((hi0 + offset, yc, xc, bc, x_scratch, b_scratch));
         (ys, xs, bs) = (y_tail, x_tail, b_tail);
     }
@@ -461,7 +461,7 @@ fn convert_side_y_and_downscale_parallel(
                     row0 + dy,
                     revision,
                 );
-                if count == 2 {
+                if revision.pyramid_half(count) != 0 {
                     let out = (dy / 2) * coarse_width;
                     crate::blur::downscale_2x_into(
                         &x[..n],
@@ -512,14 +512,14 @@ fn scale_capacity_rows(scale: usize, plane_h: usize, advance_rows: usize) -> usi
     (STRIP_ROWS + 2 * HALO_P + step + 32).min(plane_h.max(1) + 2 * HALO_P)
 }
 
-impl<'a, S: ImageSource, D: ImageSource> StripPlaneProducer<'a, S, D> {
+impl<'a> StripPlaneProducer<'a> {
     /// [`Self::new_with_front_end`] with an optional pre-built source-side XYB
     /// pyramid (see the `ref_planes` field). `None` is byte-for-byte the
     /// non-cached constructor. `revision` is the walk's formula revision.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_ref_feed(
-        source: &'a S,
-        distorted: &'a D,
+        source: &'a dyn ImageSource,
+        distorted: &'a dyn ImageSource,
         parallel: bool,
         pool: &mut Vec<Vec<f32>>,
         front_end: FrontEnd,
@@ -545,8 +545,8 @@ impl<'a, S: ImageSource, D: ImageSource> StripPlaneProducer<'a, S, D> {
     /// on [`advance_rows_for`] being a schedule knob and not semantics.
     #[cfg(test)]
     pub(crate) fn new_with_advance(
-        source: &'a S,
-        distorted: &'a D,
+        source: &'a dyn ImageSource,
+        distorted: &'a dyn ImageSource,
         parallel: bool,
         pool: &mut Vec<Vec<f32>>,
         advance_rows: usize,
@@ -566,8 +566,8 @@ impl<'a, S: ImageSource, D: ImageSource> StripPlaneProducer<'a, S, D> {
 
     #[allow(clippy::too_many_arguments)]
     fn new_inner(
-        source: &'a S,
-        distorted: &'a D,
+        source: &'a dyn ImageSource,
+        distorted: &'a dyn ImageSource,
         parallel: bool,
         pool: &mut Vec<Vec<f32>>,
         front_end: FrontEnd,
@@ -592,8 +592,8 @@ impl<'a, S: ImageSource, D: ImageSource> StripPlaneProducer<'a, S, D> {
                 plane_h: h,
                 next_ks: 0,
             });
-            w /= 2;
-            h /= 2;
+            w = revision.pyramid_half(w);
+            h = revision.pyramid_half(h);
         }
 
         let advance_rows = advance_override.unwrap_or_else(|| advance_rows_for(parallel, h0));
@@ -919,8 +919,8 @@ impl<'a, S: ImageSource, D: ImageSource> StripPlaneProducer<'a, S, D> {
             }
         }
 
-        // --- Cascade downscales: fill each deeper scale from complete
-        //     even row pairs of its parent. ---
+        // Fill deeper scales from complete row pairs and the replicated final
+        // row once a parent is complete.
         //
         // MT (fold-MT lane): within ONE scale the six (side, channel) planes
         // are fully independent — each reads its own parent plane and writes
@@ -948,10 +948,15 @@ impl<'a, S: ImageSource, D: ImageSource> StripPlaneProducer<'a, S, D> {
         for scale in 1..crate::NUM_SCALES {
             let (plane_w, plane_h) = (self.scales[scale].plane_w, self.scales[scale].plane_h);
             let parent_w = self.scales[scale - 1].plane_w;
+            let parent_h = self.scales[scale - 1].plane_h;
             let one = |(si, ch, planes): &mut (usize, usize, &mut Vec<RollingPlane>)| {
                 let parent_hi = planes[scale - 1].hi;
                 let child_hi = planes[scale].hi;
-                let target = (parent_hi / 2).min(plane_h);
+                let target = if parent_hi == parent_h {
+                    plane_h
+                } else {
+                    parent_hi / 2
+                };
                 if target <= child_hi {
                     return;
                 }
@@ -972,7 +977,7 @@ impl<'a, S: ImageSource, D: ImageSource> StripPlaneProducer<'a, S, D> {
                 let (head, tail) = planes.split_at_mut(scale);
                 let parent = &head[scale - 1];
                 let child = &mut tail[0];
-                let src_rows = parent.rows(child_hi * 2, child_hi * 2 + n_out * 2);
+                let src_rows = parent.rows(child_hi * 2, (target * 2).min(parent_hi));
                 let dst = child.append_rows(n_out);
                 crate::blur::downscale_2x_into(src_rows, parent_w, dst, plane_w, n_out);
             };
@@ -1111,46 +1116,48 @@ impl<'a, S: ImageSource, D: ImageSource> StripPlaneProducer<'a, S, D> {
 /// `Linear`, code values for `Pq`/`Hlg`; alpha ignored, Opaque required)
 /// and `Srgb16Rgba` (u16 code values normalized by 65535 — `Pq`/`Hlg`
 /// code-value containers like cICP-spliced 16-bit PNG).
-fn hdr_source_row_to_nits(
-    src: &impl ImageSource,
+pub(crate) fn hdr_source_row_to_nits(
+    src: &dyn ImageSource,
     y: usize,
     encoding: HdrEncoding,
     out: &mut [[f32; 3]],
     revision: crate::feature_defs::FormulaRevision,
 ) {
     let width = src.width();
-    let row_bytes = &src.row_bytes(y)[..width * src.pixel_format().bytes_per_pixel()];
     let mut already_nits = false;
-    match src.pixel_format() {
-        PixelFormat::LinearF32Rgba => {
-            let px = crate::source::packed_row::<[f32; 4]>(row_bytes, width);
-            for (o, p) in out[..width].iter_mut().zip(&px[..width]) {
-                *o = [p[0], p[1], p[2]];
-            }
-        }
-        PixelFormat::Srgb16Rgba => {
-            if let HdrEncoding::Pq { peak_nits } = encoding {
-                crate::transfer::decode_pq_u16_rgba_row_at_revision(
-                    row_bytes,
-                    &mut out[..width],
-                    peak_nits,
-                    revision,
-                );
-                already_nits = true;
-            } else {
-                const INV: f32 = 1.0 / 65535.0;
-                for (x, o) in out[..width].iter_mut().enumerate() {
-                    let off = x * 8;
-                    let r = u16::from_ne_bytes([row_bytes[off], row_bytes[off + 1]]);
-                    let g = u16::from_ne_bytes([row_bytes[off + 2], row_bytes[off + 3]]);
-                    let b = u16::from_ne_bytes([row_bytes[off + 4], row_bytes[off + 5]]);
-                    *o = [r as f32 * INV, g as f32 * INV, b as f32 * INV];
+    if !src.read_f32_rgb_row(y, &mut out[..width]) {
+        let row_bytes = &src.row_bytes(y)[..width * src.pixel_format().bytes_per_pixel()];
+        match src.pixel_format() {
+            PixelFormat::LinearF32Rgba => {
+                let px = crate::source::packed_row::<[f32; 4]>(row_bytes, width);
+                for (o, p) in out[..width].iter_mut().zip(&px[..width]) {
+                    *o = [p[0], p[1], p[2]];
                 }
             }
+            PixelFormat::Srgb16Rgba => {
+                if let HdrEncoding::Pq { peak_nits } = encoding {
+                    crate::transfer::decode_pq_u16_rgba_row_at_revision(
+                        row_bytes,
+                        &mut out[..width],
+                        peak_nits,
+                        revision,
+                    );
+                    already_nits = true;
+                } else {
+                    const INV: f32 = 1.0 / 65535.0;
+                    for (x, o) in out[..width].iter_mut().enumerate() {
+                        let off = x * 8;
+                        let r = u16::from_ne_bytes([row_bytes[off], row_bytes[off + 1]]);
+                        let g = u16::from_ne_bytes([row_bytes[off + 2], row_bytes[off + 3]]);
+                        let b = u16::from_ne_bytes([row_bytes[off + 4], row_bytes[off + 5]]);
+                        *o = [r as f32 * INV, g as f32 * INV, b as f32 * INV];
+                    }
+                }
+            }
+            other => unreachable!(
+                "HDR route accepts LinearF32Rgba/Srgb16Rgba only (validated at the entry); got {other:?}"
+            ),
         }
-        other => unreachable!(
-            "HDR route accepts LinearF32Rgba/Srgb16Rgba only (validated at the entry); got {other:?}"
-        ),
     }
     if !already_nits {
         match encoding {
@@ -1271,7 +1278,7 @@ mod tests {
         #[allow(clippy::needless_range_loop)] // scale drives geometry AND indexes reference/planes
         for scale in 1..crate::NUM_SCALES {
             for p in planes.iter_mut() {
-                crate::blur::downscale_2x_inplace(p, cw, ch_);
+                crate::blur::downscale_2x_inplace(p, cw, ch_, crate::ssim_form::active_revision());
             }
             cw /= 2;
             ch_ /= 2;
@@ -1389,8 +1396,11 @@ mod tests {
                     let dst = distort(&src);
                     let s_img = RgbSlice::new(&src, w, h);
                     let d_img = RgbSlice::new(&dst, w, h);
-                    let dims: Vec<(usize, usize)> =
-                        (0..crate::NUM_SCALES).map(|s| (w >> s, h >> s)).collect();
+                    let dims: Vec<_> = std::iter::successors(Some((w, h)), |&(w, h)| {
+                        Some((revision.pyramid_half(w), revision.pyramid_half(h)))
+                    })
+                    .take(crate::NUM_SCALES)
+                    .collect();
                     let pool = Arc::new(BlockPool::default());
                     let chunks: Vec<[crate::feature_v2_blocks::ChunkPlanes; 2]> = (0..h
                         .div_ceil(CHUNK_ROWS))

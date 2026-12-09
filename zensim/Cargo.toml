@@ -14,6 +14,7 @@ categories = ["multimedia::images", "computer-vision"]
 include = [
     "src/**/*.rs",
     "weights/rev7_mix_h128_2026-11-03.bin",
+    "weights/zensim_b_d1_2026-11-28.bin",
 ]
 
 [package.metadata.docs.rs]
@@ -40,6 +41,8 @@ imgref = ["dep:imgref", "dep:rgb"]
 ## color primaries. Handles RGBX/BGRX (automatic opaque) and premultiplied
 ## alpha (un-premultiplied on the fly).
 zenpixels = ["dep:zenpixels"]
+## Zenpixels 0.6 frame views and ZenPsyAPI scoring, warm references and B regions.
+zenpsy = ["dep:zenpsy-api"]
 
 [dependencies]
 archmage = { workspace = true }
@@ -56,8 +59,12 @@ zenpixels = { version = ">=0.2.11, <0.4.0", default-features = false, features =
 zenpredict = { workspace = true }
 # Cooperative cancellation: `Zensim::with_stop`, `ZensimError::Cancelled`.
 enough = { workspace = true }
+how-far = { version = "0.1.0", default-features = false }
+
+zenpsy-api = { version = "0.1.0", default-features = false, features = ["implementer-helpers"], optional = true }
 
 [dev-dependencies]
+zenpsy-testkit = "0.1.0"
 zenbench = { workspace = true }
 image = { workspace = true }
 # Builds synthetic bakes for the layout tests; stripped from the published manifest.
@@ -79,3 +86,7 @@ check-cfg = ['cfg(feature, values("training", "imgref", "classification", "zenpi
 [[example]]
 name = "split_parity_check"
 required-features = ["training"]
+
+[[bench]]
+name = "bench_profiles"
+harness = false

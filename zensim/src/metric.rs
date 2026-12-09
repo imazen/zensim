@@ -1072,6 +1072,15 @@ impl Zensim {
         source: &impl ImageSource,
         distorted: &impl ImageSource,
     ) -> Result<ZensimResult, ZensimError> {
+        if source.hdr_encoding() != distorted.hdr_encoding() {
+            return Err(ZensimError::UnsupportedPixelFormat);
+        }
+        if let Some(encoding) = source.hdr_encoding() {
+            return self.compute_hdr(source, distorted, encoding);
+        }
+        if self.profile == ZensimProfile::B {
+            return crate::moments2::compute_b(self, source, distorted, self.parallel_now());
+        }
         let params = self.profile.params();
         validate_pair(source, distorted)?;
         check_within_max_pixels(source.width(), source.height(), self.max_pixels)?;
@@ -1104,6 +1113,25 @@ impl Zensim {
         &self,
         source: &impl ImageSource,
     ) -> Result<crate::streaming::PrecomputedReference, ZensimError> {
+        crate::progress::with_stop(self.stop_ref(), |pulse| {
+            self.precompute_reference_pulse(source, pulse)
+        })
+    }
+
+    pub(crate) fn precompute_reference_pulse(
+        &self,
+        source: &impl ImageSource,
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<crate::PrecomputedReference, ZensimError> {
+        pulse.check()?;
+        self.check_stop()?;
+        validate_declared_hdr(source, self.max_pixels)?;
+        if self.profile != ZensimProfile::B && source.hdr_encoding().is_some() {
+            let mut reference =
+                self.precompute_reference_pulse(&crate::source::HdrNormalized(source), pulse)?;
+            reference.hdr = source.hdr_encoding();
+            return Ok(reference);
+        }
         let params = self.profile.params();
         if source.width() == 0 || source.height() == 0 {
             return Err(ZensimError::ImageTooSmall);
@@ -1111,95 +1139,21 @@ impl Zensim {
         // Sub-64px sources are reflect-padded inside `PrecomputedReference::new`
         // (matching the buffered path), so no 8px floor here.
         check_within_max_pixels(source.width(), source.height(), self.max_pixels)?;
-        Ok(crate::streaming::PrecomputedReference::new(
+        if self.profile == ZensimProfile::B {
+            let warm = crate::moments2::precompute_b_reference_pulse(source, pulse)?;
+            return Ok(crate::streaming::PrecomputedReference::from_b_ref(
+                warm,
+                source.width(),
+                source.height(),
+                config_from_params(params, self.parallel_now()).revision(),
+            ));
+        }
+        crate::streaming::PrecomputedReference::new_pulse(
             source,
             params.num_scales,
             self.parallel_now(),
             config_from_params(params, self.parallel_now()).revision(),
-        ))
-    }
-
-    /// The engine-routed body of [`Self::compute_with_ref`]: the fold-backed
-    /// ref-cached compare when this instance asks for it AND the fold can
-    /// serve the request bit-identically, the buffered `*_with_ref` walk
-    /// otherwise. Both consume the SAME `PrecomputedReference` — the pyramid
-    /// cache is not buffered-walk state (fold-engine lane stage 3).
-    fn compare_against_ref(
-        &self,
-        precomputed: &crate::streaming::PrecomputedReference,
-        distorted: &impl ImageSource,
-        config: &ZensimConfig,
-        weights: &[f64],
-    ) -> ZensimResult {
-        self.compare_against_ref_into(precomputed, distorted, config, weights, None)
-    }
-
-    /// [`Self::compare_against_ref`] with an optional caller-owned scratch.
-    /// `None` allocates a fresh one per call (what `compute_with_ref` does on
-    /// both engines); `Some` is the ref-loop shape `compute_with_ref_into`
-    /// exposes, and is what makes the fold's ref-cache saving match buffered's
-    /// instead of being halved by a per-compare allocation (fold-MT lane).
-    fn compare_against_ref_into(
-        &self,
-        precomputed: &crate::streaming::PrecomputedReference,
-        distorted: &impl ImageSource,
-        config: &ZensimConfig,
-        weights: &[f64],
-        scratch: Option<&mut crate::streaming::ZensimScratch>,
-    ) -> ZensimResult {
-        let mut scratch = scratch;
-        if config.revision() >= crate::feature_defs::FormulaRevision::Rev5
-            && crate::fold_engine::is_fold_backable(config)
-        {
-            let mut owned;
-            let v2 = match scratch.as_mut() {
-                Some(s) => &mut s.v2,
-                None => {
-                    owned = crate::feature_v2::V2Scratch::new();
-                    &mut owned
-                }
-            };
-            if config.revision() >= crate::feature_defs::FormulaRevision::Rev5 {
-                let plan = self.scoring_plan(self.profile.params(), config);
-                if let Some(result) =
-                    crate::fold_engine::compute_fold_backed_with_ref_stoppable_plan(
-                        precomputed,
-                        distorted,
-                        config,
-                        weights,
-                        v2,
-                        plan.as_ref().map(|p| p.compute.v1_pools),
-                        plan.as_ref(),
-                        self.stop_ref(),
-                    )
-                {
-                    return result;
-                }
-            }
-            // The ref-cached walk emits the v1 layout only; a wide bake is
-            // not servable through it yet (phase 2 — registered, and the
-            // servability census reports it as such rather than silently
-            // scoring a truncated vector). Take just the pool axis.
-            let pool_mode = self
-                .scoring_plan(self.profile.params(), config)
-                .map(|p| p.compute.v1_pools);
-            if let Some(r) = crate::fold_engine::compute_fold_backed_with_ref(
-                precomputed,
-                distorted,
-                config,
-                weights,
-                v2,
-                pool_mode,
-            ) {
-                return r;
-            }
-        }
-        crate::streaming::compute_zensim_streaming_with_ref(
-            precomputed,
-            distorted,
-            config,
-            weights,
-            self.stop_ref(),
+            pulse,
         )
     }
 
@@ -1219,34 +1173,14 @@ impl Zensim {
         precomputed: &crate::streaming::PrecomputedReference,
         distorted: &impl ImageSource,
     ) -> Result<ZensimResult, ZensimError> {
-        let params = self.profile.params();
-        if distorted.width() == 0 || distorted.height() == 0 {
-            return Err(ZensimError::ImageTooSmall);
-        }
-        // Contract: distorted must match the reference's ORIGINAL (unpadded)
-        // dims (`PrecomputedReference` keeps those even when its pyramid was
-        // built on a reflect-padded source).
-        validate_ref_match(precomputed, distorted)?;
-        check_within_max_pixels(distorted.width(), distorted.height(), self.max_pixels)?;
-        // The precomputed reference was built via `precompute_reference`,
-        // which already rejected HDR — so only check the distorted side
-        // here. Symmetry across the call path is preserved.
-        let config = config_from_params(params, self.parallel_now());
-        validate_cached_revision(precomputed, config.revision())?;
-        let (ow, oh) = (distorted.width(), distorted.height());
-        // Pad a sub-64px distorted to the pyramid minimum so it aligns with the
-        // (also-padded) reference pyramid; score with the original dims. The
-        // pad is SHARED — it runs before either engine, so both see the same
-        // pixels against the same cached pyramid.
-        let mut result = if needs_pyramid_pad(ow, oh, config.num_scales) {
-            let d = reflect_pad_for_scales(distorted, config.num_scales);
-            self.compare_against_ref(precomputed, &d, &config, params.weights)
-        } else {
-            self.compare_against_ref(precomputed, distorted, &config, params.weights)
-        };
-        self.check_stop()?;
-        apply_mlp_scoring(&mut result, params, ow as u32, oh as u32)?;
-        Ok(result.with_profile(self.profile))
+        crate::progress::with_stop(self.stop_ref(), |p| {
+            self.compute_with_ref_into_pulse(
+                precomputed,
+                distorted,
+                &mut crate::ZensimScratch::new(),
+                p,
+            )
+        })
     }
 
     /// Compare against a precomputed reference, reusing caller-owned scratch
@@ -1267,86 +1201,153 @@ impl Zensim {
         distorted: &impl ImageSource,
         scratch: &mut crate::streaming::ZensimScratch,
     ) -> Result<ZensimResult, ZensimError> {
+        validate_ref_match(precomputed, distorted)?;
+        validate_declared_hdr(distorted, self.max_pixels)?;
+        if self.profile != ZensimProfile::B && (distorted.width() < 8 || distorted.height() < 8) {
+            return Err(ZensimError::ImageTooSmall);
+        }
+        crate::progress::with_stop(self.stop_ref(), |p| {
+            self.compute_with_ref_into_pulse(precomputed, distorted, scratch, p)
+        })
+    }
+    pub(crate) fn compute_with_ref_into_pulse(
+        &self,
+        precomputed: &crate::PrecomputedReference,
+        distorted: &impl ImageSource,
+        scratch: &mut crate::ZensimScratch,
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<ZensimResult, ZensimError> {
+        pulse.check()?;
+        self.check_stop()?;
+        validate_ref_match(precomputed, distorted)?;
+        validate_declared_hdr(distorted, self.max_pixels)?;
+        if self.profile != ZensimProfile::B && distorted.hdr_encoding().is_some() {
+            return self.compute_with_ref_into_pulse(
+                precomputed,
+                &crate::source::HdrNormalized(distorted),
+                scratch,
+                pulse,
+            );
+        }
         let params = self.profile.params();
-        if distorted.width() == 0
-            || distorted.height() == 0
-            || (distorted.width() < 8 || distorted.height() < 8)
-        {
+        if distorted.width() == 0 || distorted.height() == 0 {
             return Err(ZensimError::ImageTooSmall);
         }
         validate_ref_match(precomputed, distorted)?;
         check_within_max_pixels(distorted.width(), distorted.height(), self.max_pixels)?;
+        if self.profile == ZensimProfile::B {
+            let warm = precomputed
+                .b_ref
+                .as_deref()
+                .ok_or(ZensimError::ModelLoadFailed {
+                    reason: "reference cache pyramid family differs from scorer; precompute with this profile",
+                })?;
+            return crate::moments2::compute_b_with_ref_into_pulse(
+                self,
+                warm,
+                distorted,
+                &mut scratch.b_scratch,
+                self.parallel_now(),
+                pulse,
+            );
+        }
+        if precomputed.b_ref.is_some() {
+            return Err(ZensimError::ModelLoadFailed {
+                reason: "reference cache pyramid family differs from scorer; precompute with this profile",
+            });
+        }
         let config = config_from_params(params, self.parallel_now());
         validate_cached_revision(precomputed, config.revision())?;
         let (ow, oh) = (distorted.width(), distorted.height());
-        // ENGINE ROUTING (fold-MT lane). `compute_with_ref` has routed to the
-        // fold since the fold-engine lane; this entry did not, so a ref LOOP —
-        // the one shape that exists to amortise work — was the one shape that
-        // could not use the fold. It routes through the same
-        // `compare_against_ref_into` and hands it `scratch`, so the fold's
-        // per-compare `V2Scratch` is reused exactly like buffered's
-        // `dst_planes`. Out-of-domain requests still degrade to the buffered
-        // walk below, byte-for-byte.
-        if config.revision() >= crate::feature_defs::FormulaRevision::Rev5
-            && crate::fold_engine::is_fold_backable(&config)
-        {
-            // Same shared reflect-pad `compute_with_ref` applies, so the two
-            // ref entries route identically rather than differing on sub-64.
-            let mut result = if needs_pyramid_pad(ow, oh, config.num_scales) {
-                let d = reflect_pad_for_scales(distorted, config.num_scales);
-                self.compare_against_ref_into(
-                    precomputed,
-                    &d,
-                    &config,
-                    params.weights,
-                    Some(scratch),
-                )
-            } else {
-                self.compare_against_ref_into(
-                    precomputed,
-                    distorted,
-                    &config,
-                    params.weights,
-                    Some(scratch),
-                )
-            };
-            apply_mlp_scoring(&mut result, params, ow as u32, oh as u32)?;
-            return Ok(result.with_profile(self.profile));
-        }
-        // Pad a sub-pyramid-minimum distorted so it aligns with the (also
-        // padded) reference pyramid — the same rule `compute_with_ref`
-        // applies. Without it this entry fed a 48-wide plane to a 64-wide
-        // reference scale and tripped `scale 0 width mismatch`; scoring still
-        // uses the ORIGINAL dims (2026-08-30).
-        let (stats, mean_offset) = if needs_pyramid_pad(ow, oh, config.num_scales) {
+        let mut result = if needs_pyramid_pad(ow, oh, config.num_scales) {
             let d = reflect_pad_for_scales(distorted, config.num_scales);
-            crate::streaming::compute_multiscale_stats_streaming_with_ref_borrowed(
-                precomputed,
-                &d,
-                &mut scratch.dst_planes,
-                &config,
-                params.weights,
-                self.stop_ref(),
-            )
+            self.compare_ref_pulse(precomputed, &d, scratch, &config, params.weights, pulse)?
         } else {
-            crate::streaming::compute_multiscale_stats_streaming_with_ref_borrowed(
+            self.compare_ref_pulse(
                 precomputed,
                 distorted,
-                &mut scratch.dst_planes,
+                scratch,
                 &config,
                 params.weights,
-                self.stop_ref(),
-            )
+                pulse,
+            )?
         };
         self.check_stop()?;
-        let mut result = combine_scores(&stats, params.weights, &config, mean_offset);
+        pulse.check()?;
         apply_mlp_scoring(&mut result, params, ow as u32, oh as u32)?;
         Ok(result.with_profile(self.profile))
     }
 
+    fn compare_ref_pulse(
+        &self,
+        precomputed: &crate::PrecomputedReference,
+        distorted: &impl ImageSource,
+        scratch: &mut crate::ZensimScratch,
+        config: &ZensimConfig,
+        weights: &[f64],
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<ZensimResult, ZensimError> {
+        if config.revision() >= crate::feature_defs::FormulaRevision::Rev5
+            && crate::fold_engine::is_fold_backable(config)
+        {
+            let plan = self.scoring_plan(self.profile.params(), config);
+            if let Some(result) = crate::fold_engine::compute_fold_backed_with_ref_pulse(
+                precomputed,
+                distorted,
+                config,
+                weights,
+                &mut scratch.v2,
+                plan.as_ref().map(|p| p.compute.v1_pools),
+                plan.as_ref(),
+                pulse,
+            )? {
+                return Ok(result);
+            }
+        }
+        let (stats, offset) = crate::streaming::compute_stats_with_ref_pulse(
+            precomputed,
+            distorted,
+            &mut scratch.dst_planes,
+            config,
+            weights,
+            pulse,
+        )?;
+        Ok(combine_scores(&stats, weights, config, offset))
+    }
+
+    /// Evaluate an aligned B region directly against the parent's cached planes.
+    /// Reference box moments and fragility retain parent context. The candidate
+    /// is region-local; this deliberately differs from fresh-crop preparation.
+    /// Origins must be multiples of eight, extents multiples of eight or reach
+    /// the parent edge, and both dimensions at least eight. No crop cache is built.
+    pub fn compute_region_with_ref_into(
+        &self,
+        parent: &crate::PrecomputedReference,
+        rect: (usize, usize, usize, usize),
+        candidate: &impl ImageSource,
+        scratch: &mut crate::ZensimScratch,
+    ) -> Result<ZensimResult, ZensimError> {
+        if self.profile != ZensimProfile::B {
+            return Err(ZensimError::UnsupportedPixelFormat);
+        }
+        check_within_max_pixels(rect.2, rect.3, self.max_pixels)?;
+        let warm = parent
+            .b_ref
+            .as_deref()
+            .ok_or(ZensimError::UnsupportedPixelFormat)?;
+        crate::moments2::compute_b_view_into(
+            self,
+            &warm.region(rect)?,
+            candidate,
+            &mut scratch.b_scratch,
+            false,
+            self.stop_ref(),
+        )
+    }
+
     /// Precompute reference from planar linear RGB f32 data.
     ///
-    /// `planes` are `[R, G, B]`, each with at least `stride * height` elements.
+    /// `planes` are `[R, G, B]`, each containing all `width` samples of every row.
     /// `stride` is the number of f32 elements per row (≥ `width`; may be larger
     /// for padded buffers like the encoder's `padded_width`).
     ///
@@ -1355,7 +1356,7 @@ impl Zensim {
     ///
     /// # Errors
     ///
-    /// Returns [`ZensimError::ImageTooSmall`] if either dimension is zero.
+    /// Both dimensions must be at least eight pixels.
     pub fn precompute_reference_linear_planar(
         &self,
         planes: [&[f32]; 3],
@@ -1368,15 +1369,19 @@ impl Zensim {
             return Err(ZensimError::ImageTooSmall);
         }
         check_within_max_pixels(width, height, self.max_pixels)?;
-        // `stride * height` must fit in usize on 32-bit; reject overflow up
-        // front so downstream `y * stride + x` arithmetic cannot wrap.
-        let row_capacity = stride
-            .checked_mul(height)
-            .ok_or(ZensimError::ImageTooLarge)?;
-        for plane in &planes {
-            if plane.len() < row_capacity {
-                return Err(ZensimError::InvalidDataLength);
-            }
+        check_linear_planar_rows(planes, width, height, stride)?;
+        if self.profile == ZensimProfile::B {
+            let warm = crate::progress::with_stop(self.stop_ref(), |p| {
+                crate::moments2::precompute_b_reference_linear_planar_pulse(
+                    planes, width, height, stride, p,
+                )
+            })?;
+            return Ok(crate::streaming::PrecomputedReference::from_b_ref(
+                warm,
+                width,
+                height,
+                config_from_params(params, self.parallel_now()).revision(),
+            ));
         }
         Ok(crate::streaming::PrecomputedReference::from_linear_planar(
             planes,
@@ -1399,6 +1404,9 @@ impl Zensim {
         source: &impl ImageSource,
         distorted: &impl ImageSource,
     ) -> Result<ZensimResult, ZensimError> {
+        if self.profile == ZensimProfile::B {
+            return crate::moments2::compute_b(self, source, distorted, self.parallel_now());
+        }
         let params = self.profile.params();
         validate_pair(source, distorted)?;
         let mut config = config_from_params(params, self.parallel_now());
@@ -1465,6 +1473,15 @@ impl Zensim {
         distorted: &impl ImageSource,
         encoding: HdrEncoding,
     ) -> Result<ZensimResult, ZensimError> {
+        if self.profile == ZensimProfile::B {
+            return crate::moments2::compute_b_hdr(
+                self,
+                source,
+                distorted,
+                encoding,
+                self.parallel_now(),
+            );
+        }
         let params = self.profile.params();
         validate_pair(source, distorted)?;
         let config = config_from_params(params, self.parallel_now());
@@ -1535,7 +1552,7 @@ impl Zensim {
             score_v1_layout_features(&mut features, params.weights, &config, config.num_scales);
         let mut result =
             ZensimResult::new(score, raw_distance, features, self.profile, mo.finish());
-        if images_byte_identical(source, distorted) {
+        if images_byte_identical_hdr(source, distorted, encoding) {
             result.score = 100.0;
             result.raw_distance = 0.0;
             result = result.mark_identical();
@@ -1786,8 +1803,47 @@ pub(crate) fn validate_pair(
     distorted: &impl ImageSource,
 ) -> Result<(), ZensimError> {
     validate_pair_dims(source, distorted)?;
-    // Refuse HDR-flagged input on either side — a mixed SDR/HDR pair is
-    // just as unscorable by the SDR pipeline as an all-HDR one.
+    Ok(())
+}
+
+/// Validate an explicitly declared native HDR encoding before normalization.
+pub(crate) fn validate_declared_hdr(
+    source: &impl ImageSource,
+    max_pixels: Option<usize>,
+) -> Result<(), ZensimError> {
+    if let Some(encoding) = source.hdr_encoding() {
+        crate::feature_v2::validate_hdr_pair(
+            source,
+            source,
+            encoding,
+            crate::feature_v2::HdrFrontEnd::CubeRoot {
+                unit_nits: crate::feature_v2::HDR_SDR_WHITE_NITS,
+            },
+            max_pixels,
+        )?;
+    }
+    Ok(())
+}
+
+/// Validate a strided plane through its final visible sample. Padding after
+/// the last row is optional for borrowed encoder planes.
+pub(crate) fn check_linear_planar_rows(
+    planes: [&[f32]; 3],
+    width: usize,
+    height: usize,
+    stride: usize,
+) -> Result<(), ZensimError> {
+    if stride < width {
+        return Err(ZensimError::InvalidStride);
+    }
+    let last_row = height.checked_sub(1).ok_or(ZensimError::ImageTooSmall)?;
+    let required = last_row
+        .checked_mul(stride)
+        .and_then(|offset| offset.checked_add(width))
+        .ok_or(ZensimError::ImageTooLarge)?;
+    if planes.iter().any(|plane| plane.len() < required) {
+        return Err(ZensimError::InvalidDataLength);
+    }
     Ok(())
 }
 
@@ -1840,6 +1896,11 @@ pub(crate) fn validate_ref_dimensions(
     precomputed: &crate::streaming::PrecomputedReference,
     distorted: &impl ImageSource,
 ) -> Result<(), ZensimError> {
+    if precomputed.hdr != distorted.hdr_encoding()
+        && !(precomputed.hdr.is_some() && distorted.hdr_normalized())
+    {
+        return Err(ZensimError::UnsupportedPixelFormat);
+    }
     if precomputed.width() != distorted.width() || precomputed.height() != distorted.height() {
         return Err(ZensimError::DimensionMismatch);
     }
@@ -1882,6 +1943,30 @@ pub(crate) fn images_byte_identical(
     source: &impl ImageSource,
     distorted: &impl ImageSource,
 ) -> bool {
+    if source.hdr_encoding() != distorted.hdr_encoding() {
+        return false;
+    }
+    images_pixels_identical(source, distorted)
+}
+
+/// Explicit HDR callers have one effective encoding; absent tags are allowed,
+/// but a present declaration must agree before the pixel identity shortcut.
+pub(crate) fn images_byte_identical_hdr(
+    source: &impl ImageSource,
+    distorted: &impl ImageSource,
+    encoding: HdrEncoding,
+) -> bool {
+    if [source.hdr_encoding(), distorted.hdr_encoding()]
+        .into_iter()
+        .flatten()
+        .any(|e| e != encoding)
+    {
+        return false;
+    }
+    images_pixels_identical(source, distorted)
+}
+
+fn images_pixels_identical(source: &impl ImageSource, distorted: &impl ImageSource) -> bool {
     use crate::source::{AlphaMode, PixelFormat};
 
     let (w, h) = (source.width(), source.height());
@@ -1892,8 +1977,37 @@ pub(crate) fn images_byte_identical(
         return false;
     }
     // Different primaries mean different perceptual colors even with identical bytes.
-    if source.color_primaries() != distorted.color_primaries() {
+    if source.color_primaries() != distorted.color_primaries()
+        || (source.color_primaries() != crate::ColorPrimaries::Srgb
+            && source.gamut_mapping() != distorted.gamut_mapping())
+    {
         return false;
+    }
+    if h > 0 && (source.row_bytes(0).is_empty() || distorted.row_bytes(0).is_empty()) {
+        if source.pixel_format() != PixelFormat::LinearF32Rgba
+            || source.alpha_mode() != AlphaMode::Opaque
+            || distorted.alpha_mode() != AlphaMode::Opaque
+        {
+            return false;
+        }
+        let mut a = vec![[0.0; 3]; w];
+        let mut b = vec![[0.0; 3]; w];
+        let read = |src: &dyn ImageSource, y: usize, out: &mut [[f32; 3]]| {
+            if !src.read_f32_rgb_row(y, out) {
+                let row = crate::source::packed_row::<[f32; 4]>(src.row_bytes(y), w);
+                for (o, p) in out.iter_mut().zip(row.iter()) {
+                    *o = [p[0], p[1], p[2]];
+                }
+            }
+        };
+        for y in 0..h {
+            read(source, y, &mut a);
+            read(distorted, y, &mut b);
+            if bytemuck::cast_slice::<_, u8>(&a) != bytemuck::cast_slice::<_, u8>(&b) {
+                return false;
+            }
+        }
+        return true;
     }
     let fmt = source.pixel_format();
     let bpp = fmt.bytes_per_pixel();
@@ -2014,9 +2128,14 @@ pub(crate) struct OwnedImage {
     format: crate::source::PixelFormat,
     alpha: crate::source::AlphaMode,
     primaries: crate::source::ColorPrimaries,
+    gamut_mapping: crate::GamutMapping,
+    hdr_normalized: bool,
 }
 
 impl ImageSource for OwnedImage {
+    fn hdr_normalized(&self) -> bool {
+        self.hdr_normalized
+    }
     fn width(&self) -> usize {
         self.width
     }
@@ -2031,6 +2150,9 @@ impl ImageSource for OwnedImage {
     }
     fn color_primaries(&self) -> crate::source::ColorPrimaries {
         self.primaries
+    }
+    fn gamut_mapping(&self) -> crate::GamutMapping {
+        self.gamut_mapping
     }
     fn row_bytes(&self, y: usize) -> &[u8] {
         let stride = self.width * self.format.bytes_per_pixel();
@@ -2067,12 +2189,23 @@ pub(crate) fn reflect_pad_to_size(src: &impl ImageSource, min_dim: usize) -> Own
     let bpp = src.pixel_format().bytes_per_pixel();
     let (bw, bh) = (w.max(min_dim), h.max(min_dim));
     let mut data = vec![0u8; bw * bh * bpp];
+    let mut native = vec![[0.0; 3]; w];
     for y in 0..bh {
-        let srow = src.row_bytes(reflect_index(y, h));
-        for x in 0..bw {
-            let sx = reflect_index(x, w) * bpp;
-            let dx = (y * bw + x) * bpp;
-            data[dx..dx + bpp].copy_from_slice(&srow[sx..sx + bpp]);
+        let sy = reflect_index(y, h);
+        if src.read_f32_rgb_row(sy, &mut native) {
+            for x in 0..bw {
+                let [r, g, b] = native[reflect_index(x, w)];
+                let pixel = [r, g, b, 1.0_f32];
+                let dx = (y * bw + x) * bpp;
+                data[dx..dx + bpp].copy_from_slice(bytemuck::bytes_of(&pixel));
+            }
+        } else {
+            let srow = src.row_bytes(sy);
+            for x in 0..bw {
+                let sx = reflect_index(x, w) * bpp;
+                let dx = (y * bw + x) * bpp;
+                data[dx..dx + bpp].copy_from_slice(&srow[sx..sx + bpp]);
+            }
         }
     }
     OwnedImage {
@@ -2082,6 +2215,8 @@ pub(crate) fn reflect_pad_to_size(src: &impl ImageSource, min_dim: usize) -> Own
         format: src.pixel_format(),
         alpha: src.alpha_mode(),
         primaries: src.color_primaries(),
+        gamut_mapping: src.gamut_mapping(),
+        hdr_normalized: src.hdr_normalized(),
     }
 }
 
@@ -3310,5 +3445,55 @@ mod tests {
             "confidence must be finite even when an internal score is NaN, got {}",
             cls.confidence
         );
+    }
+}
+
+#[cfg(test)]
+mod hdr_declaration_identity_tests {
+    use super::*;
+    use crate::{ColorPrimaries, StridedPlanar};
+
+    #[test]
+    fn byte_identity_compares_declared_hdr_and_explicit_effective_encoding() {
+        let data = [0.5; 64];
+        let source = StridedPlanar::new([&data; 3], 8, 8, [8; 3], ColorPrimaries::Srgb).unwrap();
+        let encodings = [
+            None,
+            Some(HdrEncoding::Linear),
+            Some(HdrEncoding::Pq { peak_nits: 1000.0 }),
+            Some(HdrEncoding::Pq { peak_nits: 10000.0 }),
+            Some(HdrEncoding::Hlg {
+                peak_nits: 1000.0,
+                ambient_lux: 5.0,
+            }),
+            Some(HdrEncoding::Hlg {
+                peak_nits: 1000.0,
+                ambient_lux: 50.0,
+            }),
+        ];
+        for left in encodings {
+            for right in encodings {
+                let a = if let Some(e) = left {
+                    source.with_hdr(e).unwrap()
+                } else {
+                    source
+                };
+                let b = if let Some(e) = right {
+                    source.with_hdr(e).unwrap()
+                } else {
+                    source
+                };
+                assert_eq!(
+                    images_byte_identical(&a, &b),
+                    left == right,
+                    "{left:?} vs {right:?}"
+                );
+                for explicit in encodings.into_iter().flatten() {
+                    let agrees =
+                        left.is_none_or(|e| e == explicit) && right.is_none_or(|e| e == explicit);
+                    assert_eq!(images_byte_identical_hdr(&a, &b, explicit), agrees);
+                }
+            }
+        }
     }
 }

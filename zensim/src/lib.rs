@@ -167,9 +167,12 @@
 //! 100 = identical, higher = more similar. How a raw result becomes a
 //! score depends on the profile:
 //!
-//! - [`ZensimProfile::A`] ([`ZensimProfile::latest`] and [`ZensimProfile::codec_target`]): a monotone
+//! - [`ZensimProfile::A`] ([`ZensimProfile::latest`]): a monotone
 //!   MLP over revision-7 features plus a calibrated output spline. Severe
 //!   damage can score below 0 (the spline extrapolates past its knots).
+//! - [`ZensimProfile::B`] ([`ZensimProfile::codec_target`]): ultra-fast
+//!   streaming 2-moment + luma-masked Haar chroma (`RefMoments2`, 288 features)
+//!   monotone MLP plus calibrated PCHIP output spline.
 //! - `PreviewV0_1` / `PreviewV0_2` (requires `legacy-models`)
 //!   (linear profiles): `100 - 18 × d^0.7` where `d` is the per-scale
 //!   weighted feature distance. Calibrated from 0–100 on 344k training
@@ -225,6 +228,7 @@ pub(crate) mod hf_gain_form;
 pub mod mapping;
 mod metric;
 pub(crate) mod mlp;
+pub(crate) mod moments2;
 mod pool;
 pub mod profile;
 pub(crate) mod score_math;
@@ -258,7 +262,8 @@ pub use metric::{
 };
 pub use profile::ZensimProfile;
 pub use source::{
-    AlphaMode, ColorPrimaries, ImageSource, PixelFormat, RgbSlice, RgbaSlice, StridedBytes,
+    AlphaMode, ColorPrimaries, GamutMapping, ImageSource, PixelFormat, RgbSlice, RgbaSlice,
+    StridedBytes, StridedPlanar,
 };
 
 pub use diffmap::{DiffmapOptions, DiffmapResult, DiffmapWeighting};
@@ -288,3 +293,9 @@ pub use zenpixels_compat::ZenpixelsSource;
 /// Number of downscale levels. Each level halves resolution.
 /// 4 scales covers 1x, 2x, 4x, 8x — sufficient for most perceptual effects.
 pub(crate) const NUM_SCALES: usize = 4;
+
+/// Opt-in typed metric and warm-cache adapter for zenpsy-api.
+#[cfg(feature = "zenpsy")]
+pub mod zenpsy;
+
+mod progress;

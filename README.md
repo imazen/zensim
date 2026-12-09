@@ -36,16 +36,31 @@ println!("{:.2}", result.score());
 Encoders that search for a target score use `ZensimProfile::codec_target()` and score many
 candidates against one reference with `precompute_reference` and `compute_with_ref`.
 
+## Zenpixels and prepared regions
+
+Enable `zenpsy` to use Zenpixels 0.6 frames with `zensim::zenpsy::ZenpsyMetric`.
+Select `ZensimProfile::codec_target()` for the Zensim-B scorer used by the
+encoder. The shared API exposes score and map metadata, warm references,
+and B region preparation that borrows the parent reference. Import the
+matching frame and metric types from `zensim::zenpsy::zenpsy_api`.
+
 ## Profiles
 
 | Profile | Name | Use |
 |---|---|---|
-| `A` (`latest()`, `codec_target()`) | `zensim-a` | General purpose, the default: compression, noise, blur, colour and contrast changes |
+| `A` (`latest()`) | `zensim-a` | General purpose, the default: compression, noise, blur, colour and contrast changes |
+| `B` (`codec_target()`) | `zensim-b` | Fast codec-tuning dial: 2-moment luma + `2×2` Haar chroma with cached-reference candidate scoring |
 
 `A` uses a network constrained to be monotone in its multi-scale SSIM, edge,
-detail-loss and high-frequency damage features in XYB. This does not guarantee
-correct ordering of every distorted-image pair. Severe damage can score below 0. Scores are bit-identical across x86 SIMD tiers and thread counts.
-Training data and evaluation details: [docs/PROFILES.md](docs/PROFILES.md). How it works and how it was
+detail-loss and high-frequency damage features in XYB. `B` uses an ultra-fast
+288-input monotone network (`RefMoments2`: 2-moment luma on scales `0..1`,
+full-resolution luma-masked `2×2` Haar chroma on `X, B`, and 3-channel 2-moment
+summaries on scales `2..3`) whose `PrecomputedReference` caches reference
+moments and Haar coefficients so candidate scoring runs `1.484` box blurs per
+pixel (`0`-ULP bit-identical to cold `compute` and across thread counts).
+Neither guarantees correct ordering of every distorted-image pair; severe damage
+can score below 0.
+Training data and evaluation details: [docs/PROFILES.md](docs/PROFILES.md). How `A` works and how it was
 built: [docs/MODEL_A_REPORT.md](docs/MODEL_A_REPORT.md).
 Explore its features, score response and weights in the browser: [imazen.github.io/zensim](https://imazen.github.io/zensim/).
 Evaluations, scatter diagnostics and runtime benchmarks: [imazen.github.io/zensim/evaluations.html](https://imazen.github.io/zensim/evaluations.html).
@@ -80,7 +95,8 @@ KADID TERMINAL failed both registered limits against two research models. CLIC 2
 
 sRGB 8-bit RGB or RGBA (`RgbSlice`, `RgbaSlice`, `imgref`), 16-bit and linear `f32` through
 `StridedBytes`, Display P3 and BT.2020 primaries (clipped to sRGB), and `zenpixels` buffers
-with the `zenpixels` feature. Both images must have the same size; images smaller than 64
+with the `zenpixels` feature. `StridedPlanar` borrows independent F32 RGB plane
+strides and declares SDR linear light or explicit HDR encoding. Both images must have the same size; images smaller than 64
 pixels in either dimension are reflect-padded.
 
 `compute_hdr` decodes declared linear, PQ or HLG input to absolute light and uses
@@ -91,7 +107,9 @@ light without clipping. Details: [HDR input](docs/PROFILES.md#hdr-input).
 
 `avx512`, `threads` and `imgref` are on by default. `training` exposes the linear-model
 internals, `classification` the error-classification API used by `zensim-regress`, and
-`zenpixels` the `ZenpixelsSource` adapter.
+`zenpixels` the `ZenpixelsSource` adapter. `zenpsy` enables typed metric, owned
+warm-reference, borrowed B region, and diagnostic lending adapters; see
+[prepared input and integration](docs/PROFILES.md#strided-planar-and-prepared-hdr-input).
 
 ## License & Support
 **Imazen-Supported:** Tier 1 — Core Production · **API (Semver):** Evolving

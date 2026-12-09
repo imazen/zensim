@@ -6,6 +6,7 @@
 use crate::det_math::DetRoots;
 use crate::error::ZensimError;
 use crate::source::ImageSource;
+use how_far::ProgressExt;
 
 use archmage::incant;
 use archmage::magetypes;
@@ -1269,9 +1270,9 @@ impl Rev5StripJob {
         }
     }
 
-    fn gather<S: ImageSource, D: ImageSource>(
+    fn gather(
         &mut self,
-        producer: &crate::feature_v2_stream::StripPlaneProducer<'_, S, D>,
+        producer: &crate::feature_v2_stream::StripPlaneProducer<'_>,
         info: crate::feature_v2_stream::StripInfo,
         ch: usize,
         borrow_source: bool,
@@ -1716,9 +1717,9 @@ enum BlockWalkMsg {
 
 #[cfg(feature = "threads")]
 #[allow(clippy::too_many_arguments)]
-fn rev5_block_walk<S: ImageSource, D: ImageSource, const ALL_CHANNELS: bool>(
-    source: &S,
-    distorted: &D,
+fn rev5_block_walk<const ALL_CHANNELS: bool>(
+    source: &dyn ImageSource,
+    distorted: &dyn ImageSource,
     dims: &[(usize, usize)],
     compute: &ComputeSet,
     toggles: V2NewFeatureToggles,
@@ -2130,8 +2131,8 @@ fn band_slots_for(band_parallel: bool) -> usize {
 /// consumer (phase B): zero-copy producer slices for interior strips, or
 /// the scratch buffers phase A filled for edge strips. Identical bytes
 /// either way (C1's producer gate).
-fn stream_windows_shared<'w, S: ImageSource, D: ImageSource>(
-    producer: &'w crate::feature_v2_stream::StripPlaneProducer<'_, S, D>,
+fn stream_windows_shared<'w>(
+    producer: &'w crate::feature_v2_stream::StripPlaneProducer<'_>,
     info: &crate::feature_v2_stream::StripInfo,
     ch: usize,
     scr: &'w ScratchV2Strip,
@@ -2148,8 +2149,8 @@ fn stream_windows_shared<'w, S: ImageSource, D: ImageSource>(
 }
 
 #[cfg_attr(not(feature = "threads"), allow(dead_code))]
-fn stream_gather_windows<S: ImageSource, D: ImageSource>(
-    producer: &crate::feature_v2_stream::StripPlaneProducer<'_, S, D>,
+fn stream_gather_windows(
+    producer: &crate::feature_v2_stream::StripPlaneProducer<'_>,
     info: &crate::feature_v2_stream::StripInfo,
     ch: usize,
     scr: &mut ScratchV2Strip,
@@ -2164,8 +2165,8 @@ fn stream_gather_windows<S: ImageSource, D: ImageSource>(
     }
 }
 
-fn stream_phase_a<S: ImageSource, D: ImageSource>(
-    producer: &crate::feature_v2_stream::StripPlaneProducer<'_, S, D>,
+fn stream_phase_a(
+    producer: &crate::feature_v2_stream::StripPlaneProducer<'_>,
     info: &crate::feature_v2_stream::StripInfo,
     ch: usize,
     want_bs2: bool,
@@ -2628,6 +2629,15 @@ pub(crate) fn validate_hdr_pair(
 ) -> Result<(), ZensimError> {
     crate::metric::validate_pair_dims(source, distorted)?;
     crate::metric::check_within_max_pixels(source.width(), source.height(), max_pixels)?;
+    // Untagged packed input uses the explicit encoding. A declared transfer
+    // or display model must never be silently overridden on either side.
+    if [source.hdr_encoding(), distorted.hdr_encoding()]
+        .into_iter()
+        .flatten()
+        .any(|declared| declared != encoding)
+    {
+        return Err(ZensimError::UnsupportedPixelFormat);
+    }
     let HdrFrontEnd::CubeRoot { unit_nits } = front_end;
     if !(unit_nits.is_finite() && unit_nits > 0.0) {
         return Err(ZensimError::UnsupportedPixelFormat);
@@ -2671,7 +2681,7 @@ pub(crate) fn validate_hdr_pair(
 /// admission test, and **the single owner of that predicate**.
 ///
 /// Requires the cache to hold exactly [`crate::NUM_SCALES`] levels whose
-/// dimensions match the fold's own floor-halving recurrence and whose planes
+/// dimensions match the fold's own dyadic recurrence and whose planes
 /// are tightly packed at each level's width. `PrecomputedReference` stops its
 /// pyramid at `w < 8 || h < 8`, so a cache with fewer levels (or built at
 /// different dims) is refused and the caller re-derives from the image
@@ -2680,6 +2690,7 @@ pub(crate) fn cached_ref_feed_usable(
     scales: &[crate::streaming::XybPyramidLevel],
     w: usize,
     h: usize,
+    revision: FormulaRevision,
 ) -> bool {
     if scales.len() != crate::NUM_SCALES {
         return false;
@@ -2692,23 +2703,25 @@ pub(crate) fn cached_ref_feed_usable(
         if planes.iter().any(|p| p.len() != sw * sh) {
             return false;
         }
-        sw /= 2;
-        sh /= 2;
+        sw = revision.pyramid_half(sw);
+        sh = revision.pyramid_half(sh);
     }
     true
 }
 
-pub(crate) fn compute_folded_prefix_with_ref_stoppable(
+type FoldedReferenceFeatures = (Vec<f64>, [f64; 3]);
+
+pub(crate) fn compute_folded_prefix_with_ref_pulse(
     precomputed: &crate::streaming::PrecomputedReference,
     distorted: &impl ImageSource,
     parallel: bool,
     scratch: &mut V2Scratch,
     pool_mode: Option<V1PoolsMode>,
     plan: Option<&crate::feature_plan::Plan>,
-    stop: Option<&dyn enough::Stop>,
-) -> Option<(Vec<f64>, [f64; 3])> {
+    pulse: &dyn how_far::Pulse,
+) -> Result<Option<FoldedReferenceFeatures>, ZensimError> {
     if !ref_feed_admits(precomputed, distorted, plan) {
-        return None;
+        return Ok(None);
     }
     let (cw, ch) = (precomputed.scales[0].1, precomputed.scales[0].2);
     let toggles = plan.map_or(
@@ -2725,21 +2738,37 @@ pub(crate) fn compute_folded_prefix_with_ref_stoppable(
     // the distorted image and let the feed override it. The producer's
     // `ref_planes` branch is taken for EVERY side-0 fill, so no pixel of this
     // argument is ever read for side 0.
-    let res = foldapp_streaming_walk(
-        distorted,
-        distorted,
-        parallel,
-        toggles,
-        crate::feature_v2_stream::FrontEnd::Sdr,
-        scratch,
-        FoldWalkExtras {
-            stop,
-            mean_offset: Some(&mut mo),
-            ref_planes: Some(&precomputed.scales),
-            compute: plan.map(|p| p.compute),
-        },
-    );
-    Some((res.into_features(), mo.finish()))
+    let mut sh = ch;
+    let mut strips = 0;
+    for _ in 0..crate::NUM_SCALES {
+        strips += sh.div_ceil(STRIP_ROWS);
+        sh = toggles.formula_revision.pyramid_half(sh);
+    }
+    crate::progress::stage(pulse, "candidate pyramid strips", strips as u64, |p| {
+        let latched = crate::progress::Latched::new(p);
+        enough::Stop::check(&latched)?;
+        let res = foldapp_streaming_walk(
+            distorted,
+            distorted,
+            parallel,
+            toggles,
+            crate::feature_v2_stream::FrontEnd::Sdr,
+            scratch,
+            FoldWalkExtras {
+                stop: if p.live().is_some() {
+                    Some(&latched)
+                } else {
+                    None
+                },
+                pulse: Some(&latched),
+                mean_offset: Some(&mut mo),
+                ref_planes: Some(&precomputed.scales),
+                compute: plan.map(|p| p.compute),
+            },
+        );
+        enough::Stop::check(&latched)?;
+        Ok(Some((res.into_features(), mo.finish())))
+    })
 }
 
 pub(crate) fn ref_feed_admits(
@@ -2757,7 +2786,7 @@ pub(crate) fn ref_feed_admits(
     };
     distorted.width() == cw
         && distorted.height() == ch
-        && cached_ref_feed_usable(&precomputed.scales, cw, ch)
+        && cached_ref_feed_usable(&precomputed.scales, cw, ch, precomputed.formula_revision)
 }
 
 #[cfg(feature = "threads")]
@@ -2889,6 +2918,7 @@ impl MeanOffsetRows {
 /// byte-for-byte the walk as it was before any of them existed.
 #[derive(Default)]
 pub(crate) struct FoldWalkExtras<'a> {
+    pub(crate) pulse: Option<&'a dyn how_far::Pulse>,
     // A cancelled partial walk is discarded by the named scorer's post-check.
     pub(crate) stop: Option<&'a dyn enough::Stop>,
     /// Resolved extraction plan; raw public extraction keeps all channels.
@@ -2901,9 +2931,9 @@ pub(crate) struct FoldWalkExtras<'a> {
     pub(crate) ref_planes: Option<&'a [crate::streaming::XybPyramidLevel]>,
 }
 
-fn foldapp_streaming_walk<S: ImageSource, D: ImageSource>(
-    source: &S,
-    distorted: &D,
+fn foldapp_streaming_walk(
+    source: &dyn ImageSource,
+    distorted: &dyn ImageSource,
     parallel: bool,
     toggles: V2NewFeatureToggles,
     front_end: crate::feature_v2_stream::FrontEnd,
@@ -2914,12 +2944,12 @@ fn foldapp_streaming_walk<S: ImageSource, D: ImageSource>(
         .compute
         .unwrap_or_else(|| ComputeSet::from_toggles(toggles));
     if compute.full_res_xb && compute.coarse_y_only_scales == 0 {
-        foldapp_streaming_walk_impl::<S, D, true>(
+        foldapp_streaming_walk_impl::<true>(
             source, distorted, parallel, toggles, front_end, scratch, extras,
         )
     } else {
         assert!(compute.allows_full_res_y_subset());
-        foldapp_streaming_walk_impl::<S, D, false>(
+        foldapp_streaming_walk_impl::<false>(
             source, distorted, parallel, toggles, front_end, scratch, extras,
         )
     }
@@ -2930,9 +2960,9 @@ fn foldapp_streaming_walk<S: ImageSource, D: ImageSource>(
 // the higher crossover. Paired instrument: imazen/zensimx f3e19a47.
 const PARALLEL_MIN_PIXELS: usize = 36_864;
 
-fn foldapp_streaming_walk_impl<S: ImageSource, D: ImageSource, const ALL_CHANNELS: bool>(
-    source: &S,
-    distorted: &D,
+fn foldapp_streaming_walk_impl<const ALL_CHANNELS: bool>(
+    source: &dyn ImageSource,
+    distorted: &dyn ImageSource,
     parallel: bool,
     toggles: V2NewFeatureToggles,
     front_end: crate::feature_v2_stream::FrontEnd,
@@ -2940,12 +2970,14 @@ fn foldapp_streaming_walk_impl<S: ImageSource, D: ImageSource, const ALL_CHANNEL
     extras: FoldWalkExtras<'_>,
 ) -> ZensimV2Result {
     let FoldWalkExtras {
+        pulse,
         stop,
         mut mean_offset,
         ref_planes,
         compute,
     } = extras;
     use crate::feature_v2_stream::StripPlaneProducer;
+    let mut pace = how_far::Paced::new(pulse.unwrap_or(&how_far::NoPulse), 1);
     let (w0, h0) = (source.width(), source.height());
     let parallel = parallel && w0 * h0 >= PARALLEL_MIN_PIXELS;
     // ITEM D: one derivation of WHAT this request computes. Every local
@@ -2972,15 +3004,16 @@ fn foldapp_streaming_walk_impl<S: ImageSource, D: ImageSource, const ALL_CHANNEL
     // which constant set is selected, the `BV_DELTA_*` pattern).
     let n_scales = crate::NUM_SCALES;
 
-    // Scale dims: floor-halving, matching both the producer and the
+    // Scale dims use the revision's dyadic geometry, matching both the producer and the
     // materialized walk's `downscale_2x_inplace` returns.
+    let revision = compute.formula_revision;
     let mut dims = Vec::with_capacity(n_scales);
     {
         let (mut w, mut h) = (w0, h0);
         for _ in 0..n_scales {
             dims.push((w, h));
-            w /= 2;
-            h /= 2;
+            w = revision.pyramid_half(w);
+            h = revision.pyramid_half(h);
         }
     }
 
@@ -3099,7 +3132,7 @@ fn foldapp_streaming_walk_impl<S: ImageSource, D: ImageSource, const ALL_CHANNEL
 
     #[cfg(feature = "threads")]
     if block_walk {
-        rev5_block_walk::<S, D, ALL_CHANNELS>(
+        rev5_block_walk::<ALL_CHANNELS>(
             source,
             distorted,
             &dims,
@@ -3139,6 +3172,9 @@ fn foldapp_streaming_walk_impl<S: ImageSource, D: ImageSource, const ALL_CHANNEL
             let Some(info) = next else {
                 break;
             };
+            if pace.step(1).is_err() {
+                break;
+            }
             let scale = info.scale;
             let local = compute.at_scale(scale);
             let v2_blocks = local.v2_blocks;
@@ -3441,6 +3477,9 @@ fn foldapp_streaming_walk_impl<S: ImageSource, D: ImageSource, const ALL_CHANNEL
             let Some(info) = next else {
                 break;
             };
+            if pace.step(1).is_err() {
+                break;
+            }
             let scale = info.scale;
             let local = compute.at_scale(scale);
             let v2_blocks = local.v2_blocks;
@@ -3539,6 +3578,9 @@ fn foldapp_streaming_walk_impl<S: ImageSource, D: ImageSource, const ALL_CHANNEL
         producer.recycle(stream_pool);
     }
 
+    // The pulse-native caller latches and propagates the exact stop reason;
+    // legacy extraction callers continue discarding their partial accumulators.
+    let _finished = pace.finish();
     // --- Finalize: the materialized walk's per-scale epilogue, replayed
     //     on the merged accumulators (identical f64 ops on identical
     //     values ⇒ identical bits). ---

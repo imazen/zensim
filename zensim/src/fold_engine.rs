@@ -122,26 +122,7 @@ pub(crate) fn compute_fold_backed_stoppable(
 /// `feature_v2::cached_ref_feed_usable` owns that predicate — and the caller
 /// falls back to the buffered `*_with_ref` walk rather than scoring a
 /// mismatched pyramid.
-pub(crate) fn compute_fold_backed_with_ref(
-    precomputed: &crate::streaming::PrecomputedReference,
-    distorted: &impl ImageSource,
-    config: &ZensimConfig,
-    weights: &[f64],
-    scratch: &mut V2Scratch,
-    pool_mode: Option<crate::feature_v2::V1PoolsMode>,
-) -> Option<ZensimResult> {
-    compute_fold_backed_with_ref_plan(
-        precomputed,
-        distorted,
-        config,
-        weights,
-        scratch,
-        pool_mode,
-        None,
-    )
-}
-
-pub(crate) fn compute_fold_backed_with_ref_plan(
+pub(crate) fn compute_fold_backed_with_ref_pulse(
     precomputed: &crate::streaming::PrecomputedReference,
     distorted: &impl ImageSource,
     config: &ZensimConfig,
@@ -149,54 +130,38 @@ pub(crate) fn compute_fold_backed_with_ref_plan(
     scratch: &mut V2Scratch,
     pool_mode: Option<crate::feature_v2::V1PoolsMode>,
     plan: Option<&crate::feature_plan::Plan>,
-) -> Option<ZensimResult> {
-    compute_fold_backed_with_ref_stoppable_plan(
-        precomputed,
-        distorted,
-        config,
-        weights,
-        scratch,
-        pool_mode,
-        plan,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn compute_fold_backed_with_ref_stoppable_plan(
-    precomputed: &crate::streaming::PrecomputedReference,
-    distorted: &impl ImageSource,
-    config: &ZensimConfig,
-    weights: &[f64],
-    scratch: &mut V2Scratch,
-    pool_mode: Option<crate::feature_v2::V1PoolsMode>,
-    plan: Option<&crate::feature_plan::Plan>,
-    stop: Option<&dyn enough::Stop>,
-) -> Option<ZensimResult> {
-    let (mut features, mean_offset) = crate::feature_v2::compute_folded_prefix_with_ref_stoppable(
-        precomputed,
-        distorted,
-        config.allow_multithreading,
-        scratch,
-        pool_mode,
-        plan,
-        stop,
-    )?;
+    pulse: &dyn how_far::Pulse,
+) -> Result<Option<ZensimResult>, crate::ZensimError> {
+    let Some((mut features, mean_offset)) =
+        crate::feature_v2::compute_folded_prefix_with_ref_pulse(
+            precomputed,
+            distorted,
+            config.allow_multithreading,
+            scratch,
+            pool_mode,
+            plan,
+            pulse,
+        )?
+    else {
+        return Ok(None);
+    };
     if let Some(plan) = plan {
-        plan.check_emit_covered(features.len()).ok()?;
+        if plan.check_emit_covered(features.len()).is_err() {
+            return Ok(None);
+        }
         features.resize(plan.walk_width().max(v1_feature_width(config)), 0.0);
     } else {
         features.truncate(v1_feature_width(config));
     }
     let (score, raw_distance) =
         crate::metric::score_v1_layout_features(&mut features, weights, config, config.num_scales);
-    Some(ZensimResult::new(
+    Ok(Some(ZensimResult::new(
         score,
         raw_distance,
         features,
         crate::profile::ZensimProfile::codec_target(),
         mean_offset,
-    ))
+    )))
 }
 
 // ============================================================================

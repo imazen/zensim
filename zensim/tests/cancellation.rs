@@ -65,113 +65,127 @@ fn test_pair() -> (Vec<[u8; 3]>, Vec<[u8; 3]>, usize, usize) {
 #[test]
 fn pre_cancelled_token_rejects_compute() {
     let (src, dst, w, h) = test_pair();
-    let z = Zensim::new(ZensimProfile::codec_target()).with_stop(CountingStop::new(0));
-    let err = z
-        .compute(&RgbSlice::new(&src, w, h), &RgbSlice::new(&dst, w, h))
-        .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            ZensimError::Cancelled {
-                reason: StopReason::Cancelled
-            }
-        ),
-        "expected Cancelled, got {err:?}"
-    );
+    for profile in [ZensimProfile::latest(), ZensimProfile::codec_target()] {
+        let z = Zensim::new(profile).with_stop(CountingStop::new(0));
+        let err = z
+            .compute(&RgbSlice::new(&src, w, h), &RgbSlice::new(&dst, w, h))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ZensimError::Cancelled {
+                    reason: StopReason::Cancelled
+                }
+            ),
+            "{profile}: expected Cancelled, got {err:?}"
+        );
+    }
 }
 
 #[test]
 fn cancellation_interrupts_mid_walk() {
     let (src, dst, w, h) = test_pair();
-    // Serial mode so checkpoint counts are deterministic.
-    let baseline_stop = CountingStop::new(usize::MAX);
-    let z = Zensim::new(ZensimProfile::codec_target())
-        .with_parallel(false)
-        .with_stop(baseline_stop.clone());
-    let ok = z.compute(&RgbSlice::new(&src, w, h), &RgbSlice::new(&dst, w, h));
-    assert!(ok.is_ok(), "never-tripping token must not fail: {ok:?}");
-    let full_checks = baseline_stop.checks_seen();
-    // The walk must actually hit multiple checkpoints (pre-flight +
-    // per-scale + per-band + post-walk).
-    assert!(
-        full_checks > 4,
-        "expected several checkpoints on a 256x256 walk, saw {full_checks}"
-    );
+    for profile in [ZensimProfile::latest(), ZensimProfile::codec_target()] {
+        // Serial mode so checkpoint counts are deterministic.
+        let baseline_stop = CountingStop::new(usize::MAX);
+        let z = Zensim::new(profile)
+            .with_parallel(false)
+            .with_stop(baseline_stop.clone());
+        let ok = z.compute(&RgbSlice::new(&src, w, h), &RgbSlice::new(&dst, w, h));
+        assert!(
+            ok.is_ok(),
+            "{profile}: never-tripping token must not fail: {ok:?}"
+        );
+        let full_checks = baseline_stop.checks_seen();
+        assert!(
+            full_checks > 4,
+            "{profile}: expected several checkpoints on a 256x256 walk, saw {full_checks}"
+        );
 
-    // Trip after the first successful check: the walk must abandon the
-    // remaining scales, so strictly fewer checkpoints run than in the
-    // uncancelled walk.
-    let tripping = CountingStop::new(1);
-    let z = Zensim::new(ZensimProfile::codec_target())
-        .with_parallel(false)
-        .with_stop(tripping.clone());
-    let err = z
-        .compute(&RgbSlice::new(&src, w, h), &RgbSlice::new(&dst, w, h))
-        .unwrap_err();
-    assert!(matches!(err, ZensimError::Cancelled { .. }));
-    let cancelled_checks = tripping.checks_seen();
-    assert!(
-        cancelled_checks < full_checks,
-        "cancelled walk must exit early: saw {cancelled_checks} checks vs {full_checks} uncancelled"
-    );
+        let tripping = CountingStop::new(1);
+        let z = Zensim::new(profile)
+            .with_parallel(false)
+            .with_stop(tripping.clone());
+        let err = z
+            .compute(&RgbSlice::new(&src, w, h), &RgbSlice::new(&dst, w, h))
+            .unwrap_err();
+        assert!(matches!(err, ZensimError::Cancelled { .. }));
+        let cancelled_checks = tripping.checks_seen();
+        assert!(
+            cancelled_checks < full_checks,
+            "{profile}: cancelled walk must exit early: saw {cancelled_checks} checks vs {full_checks} uncancelled"
+        );
+    }
 }
 
 #[test]
 fn never_tripping_token_scores_identically() {
     let (src, dst, w, h) = test_pair();
-    let plain = Zensim::new(ZensimProfile::codec_target()).with_parallel(false);
-    let stopped = Zensim::new(ZensimProfile::codec_target())
-        .with_parallel(false)
-        .with_stop(CountingStop::new(usize::MAX));
-    let a = plain
-        .compute(&RgbSlice::new(&src, w, h), &RgbSlice::new(&dst, w, h))
-        .unwrap();
-    let b = stopped
-        .compute(&RgbSlice::new(&src, w, h), &RgbSlice::new(&dst, w, h))
-        .unwrap();
-    assert_eq!(
-        a.score().to_bits(),
-        b.score().to_bits(),
-        "an unfired stop token must not perturb the score"
-    );
+    for profile in [ZensimProfile::latest(), ZensimProfile::codec_target()] {
+        let plain = Zensim::new(profile).with_parallel(false);
+        let stopped = Zensim::new(profile)
+            .with_parallel(false)
+            .with_stop(CountingStop::new(usize::MAX));
+        let a = plain
+            .compute(&RgbSlice::new(&src, w, h), &RgbSlice::new(&dst, w, h))
+            .unwrap();
+        let b = stopped
+            .compute(&RgbSlice::new(&src, w, h), &RgbSlice::new(&dst, w, h))
+            .unwrap();
+        assert_eq!(
+            a.score().to_bits(),
+            b.score().to_bits(),
+            "{profile}: an unfired stop token must not perturb the score"
+        );
+    }
 }
 
 #[test]
 fn unstoppable_is_stored_as_no_op() {
     let (src, dst, w, h) = test_pair();
-    let z = Zensim::new(ZensimProfile::codec_target()).with_stop(Unstoppable);
-    // Must succeed (Unstoppable can never fire; may_stop() == false skips
-    // storage entirely).
-    let r = z.compute(&RgbSlice::new(&src, w, h), &RgbSlice::new(&dst, w, h));
-    assert!(r.is_ok(), "Unstoppable must never cancel: {r:?}");
+    for profile in [ZensimProfile::latest(), ZensimProfile::codec_target()] {
+        let z = Zensim::new(profile).with_stop(Unstoppable);
+        let r = z.compute(&RgbSlice::new(&src, w, h), &RgbSlice::new(&dst, w, h));
+        assert!(r.is_ok(), "{profile}: Unstoppable must never cancel: {r:?}");
+    }
 }
 
 #[test]
 fn with_ref_entry_is_cancellable() {
     let (src, dst, w, h) = test_pair();
-    let z = Zensim::new(ZensimProfile::codec_target());
-    let pre = z.precompute_reference(&RgbSlice::new(&src, w, h)).unwrap();
-    let z = z.with_stop(CountingStop::new(0));
-    let err = z
-        .compute_with_ref(&pre, &RgbSlice::new(&dst, w, h))
-        .unwrap_err();
-    assert!(matches!(err, ZensimError::Cancelled { .. }), "{err:?}");
+    for profile in [ZensimProfile::latest(), ZensimProfile::codec_target()] {
+        let z = Zensim::new(profile);
+        let pre = z.precompute_reference(&RgbSlice::new(&src, w, h)).unwrap();
+        let z = z.with_stop(CountingStop::new(0));
+        let err = z
+            .compute_with_ref(&pre, &RgbSlice::new(&dst, w, h))
+            .unwrap_err();
+        assert!(
+            matches!(err, ZensimError::Cancelled { .. }),
+            "{profile}: {err:?}"
+        );
+    }
 }
 
 #[test]
 fn diffmap_entry_is_cancellable() {
     let (src, dst, w, h) = test_pair();
-    let z = Zensim::new(ZensimProfile::codec_target());
-    let pre = z.precompute_reference(&RgbSlice::new(&src, w, h)).unwrap();
-    let z = z.with_stop(CountingStop::new(0));
-    let r = z.compute_with_ref_and_diffmap(
-        &pre,
-        &RgbSlice::new(&dst, w, h),
-        zensim::DiffmapWeighting::Trained,
-    );
-    match r {
-        Err(err) => assert!(matches!(err, ZensimError::Cancelled { .. }), "{err:?}"),
-        Ok(_) => panic!("pre-cancelled diffmap compute must fail"),
+    for profile in [ZensimProfile::latest(), ZensimProfile::codec_target()] {
+        let z = Zensim::new(profile);
+        let pre = z.precompute_reference(&RgbSlice::new(&src, w, h)).unwrap();
+        let z = z.with_stop(CountingStop::new(0));
+        let r = z.compute_with_ref_and_diffmap(
+            &pre,
+            &RgbSlice::new(&dst, w, h),
+            zensim::DiffmapWeighting::Trained,
+        );
+        match r {
+            Err(err) => assert!(
+                matches!(err, ZensimError::Cancelled { .. }),
+                "{profile}: {err:?}"
+            ),
+            Ok(_) => panic!("{profile}: pre-cancelled diffmap compute must fail"),
+        }
     }
 }
 
@@ -180,31 +194,33 @@ fn cancellation_interrupts_cached_default_mid_walk() {
     let (src, dst, w, h) = test_pair();
     let s = RgbSlice::new(&src, w, h);
     let d = RgbSlice::new(&dst, w, h);
-    let base = Zensim::new(ZensimProfile::codec_target()).with_parallel(false);
-    let reference = base.precompute_reference(&s).unwrap();
-    let baseline = CountingStop::new(usize::MAX);
-    let score = base
-        .clone()
-        .with_stop(baseline.clone())
-        .compute_with_ref(&reference, &d)
-        .unwrap()
-        .score();
-    assert_eq!(
-        score.to_bits(),
-        base.compute_with_ref(&reference, &d)
+    for profile in [ZensimProfile::latest(), ZensimProfile::codec_target()] {
+        let base = Zensim::new(profile).with_parallel(false);
+        let reference = base.precompute_reference(&s).unwrap();
+        let baseline = CountingStop::new(usize::MAX);
+        let score = base
+            .clone()
+            .with_stop(baseline.clone())
+            .compute_with_ref(&reference, &d)
             .unwrap()
-            .score()
-            .to_bits()
-    );
-    assert!(
-        baseline.checks_seen() > 4,
-        "cached walk must check between strips"
-    );
-    let trip = CountingStop::new(1);
-    let error = base
-        .with_stop(trip.clone())
-        .compute_with_ref(&reference, &d)
-        .unwrap_err();
-    assert!(matches!(error, ZensimError::Cancelled { .. }));
-    assert!(trip.checks_seen() < baseline.checks_seen());
+            .score();
+        assert_eq!(
+            score.to_bits(),
+            base.compute_with_ref(&reference, &d)
+                .unwrap()
+                .score()
+                .to_bits()
+        );
+        assert!(
+            baseline.checks_seen() > 4,
+            "{profile}: cached walk must check between strips"
+        );
+        let trip = CountingStop::new(1);
+        let error = base
+            .with_stop(trip.clone())
+            .compute_with_ref(&reference, &d)
+            .unwrap_err();
+        assert!(matches!(error, ZensimError::Cancelled { .. }));
+        assert!(trip.checks_seen() < baseline.checks_seen());
+    }
 }

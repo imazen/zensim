@@ -23,6 +23,32 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all --check
 
+  b-map-sync:
+    name: Zensim B map source sync
+    if: github.repository_owner == 'imazen'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          path: serving
+          persist-credentials: false
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: imazen/zensimx
+          ref: main
+          path: research
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /zensim/src/moments2/mod.rs
+            /zensim/src/moments2/kernels.rs
+            /zensim/src/diffmap.rs
+            /zensim/src/metric.rs
+            /zensim/src/streaming.rs
+      - run: bash serving/scripts/check_b_map_sync.sh research
+
   clippy:
     name: Clippy (${{ matrix.models.name }})
     strategy:

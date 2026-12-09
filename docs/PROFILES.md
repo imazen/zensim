@@ -8,7 +8,8 @@ the record for the revision-7 models is
 
 | Public profile | Research / development name | Status |
 |---|---|---|
-| `A` (`zensim-a`) | research `F`, `mixF3` (zensimx adoption record, 2026-11-04) | Adopted general model; `latest()` and `codec_target()` |
+| `A` (`zensim-a`) | research `F`, `mixF3` (zensimx adoption record, 2026-11-04) | Adopted general model; `latest()` |
+| `B` (`zensim-b`) | `RefMoments2` / `ultrafast-D1` (2026-11-28) | Adopted fast codec-target model; `codec_target()` |
 
 The published 0.2.7 API had only `PreviewV0_1` and `PreviewV0_2`; neither is renamed.
 Research names stay unchanged.
@@ -16,6 +17,7 @@ Research names stay unchanged.
 | Profile | Bake | SHA-256 | Features |
 |---|---|---|---|
 | `A` | `weights/rev7_mix_h128_2026-11-03.bin` | `d5e2a56db35c32620d9f9d9c19ba3bc78bd8fea2b8cd933cde8447428d85e62a` | 492 revision-7 damage features (with full-resolution chroma) + 492 fragility products |
+| `B` | `weights/zensim_b_d1_2026-11-28.bin` | `f3af0b7bc11a8e10773a32ff8de553ea8495398f94ef4c50ca4b2acde8369af6` | 144 `RefMoments2` damage features + 144 scale-fragility products (`288` `fx2` inputs) |
 
 The revision-7 research models `E` and `ECodec` stay in [imazen/zensimx](https://github.com/imazen/zensimx) and are not published.
 
@@ -66,6 +68,36 @@ against its 0.70 bar; the JPEG XL loop shows no byte cost from it.
 **Bake preparation.** The shipped file is the evaluated seed-0 artifact (packed bake SHA-256
 `185f43f7…`) with the training-provenance and sampler-statistics entries removed; SHA-256 `d5e2a56d…`. The stripped
 copy scored identically on all 1,386 surface and pair rows of the split parity run of 2026-11-04.
+
+## The fast codec-target model (`B`)
+
+**What it is.** `B` (`zensim-b`, returned by `ZensimProfile::codec_target()`) pairs the 4-scale
+streaming `RefMoments2` (`UltraFastRefUnifiedS4`) extractor with an `8.1 KB` (`8,293 B`)
+certified-monotone ZNPR v3 MLP and a 21-knot PCHIP output calibration spline anchored to exact
+`100.0` identity (`fx2` layout: `144` base damage features + `144` scale-fragility products =
+`288` inputs). On scales `0..1`, `B` runs a luma-only (`Y`) 2-moment `[ac, bc]` `11×11`
+reflect-101 box ring (`0` second-moment `x²` blurs, `0` `sqrt`) plus a zero-ring cross-channel
+luma-masked (`k_y = 2.0`) `2×2` Walsh-Hadamard / Haar `(HV, D)` chroma extractor on `X, B` fused
+into the `2×2` downsample; on coarse scales `2..3`, it runs a 3-channel `X, Y, B` 2-moment box
+ring. It was trained on the `mixF3` multi-corpus recipe (SafeSyn + CID22 teacher + BAPPS +
+TID2013/MDID human legs + codec rehearsal) without reading any held-out benchmark split.
+
+**Cached-reference encoder loops.** `Zensim::precompute_reference` (and
+`precompute_reference_linear_planar`) builds a dedicated `WarmRefMoments2` cache storing
+reference `[ac]` means, `sa_proxy`, and scales `0..1` Haar `(ha, va, da, ymask)` planes without
+allocating `A`'s pyramid planes. Subsequent `compute_with_ref` / `compute_with_ref_into` calls run
+only `1.484` `bc` blurs per pixel (`0`-ULP bit-identical to cold `compute` and across thread
+counts), reusing `ZensimScratch` across candidate iterations with zero steady-state heap
+allocations. Multi-scale steering maps (`compute_with_diffmap`, `compute_with_ref_and_diffmap`,
+`compute_with_ref_and_diffmap_linear_planar`) and anchored `203 cd/m²` cube-root `compute_hdr`
+are supported across all hardware SIMD tiers (`v4x`/`v4` AVX-512, `v3` AVX2, `neon` ARM64,
+`wasm128`, and `scalar`).
+
+**Codec-dial verification.** Across multi-codec quality ladders (`JPEG`, `WebP`, `JPEG XL`,
+`AVIF`), `B` achieves `2.45%` rate-ladder inversions (vs `2.56%` for `A`), `144 / 144` (`100%`)
+monotone near-identity step probes (`q90→q95→q98→q100`), and `0.43` / `0.30` `SSIMULACRA2` error
+in 3-step secant quality-targeting loops on `JPEG XL` / `AVIF` (vs `0.46` / `0.32` for `A`), at a
+fraction of `A`'s latency and working-set memory (`benchmarks/zensim_b_speed_2026-11-28.md`).
 
 ## SDR color scope
 
@@ -135,6 +167,51 @@ scores whose research reference used a process-wide revision pin; their feature
 hashes match. The exception list and golden data were unchanged by this audit.
 `tests/profiles.rs` retains profile score goldens.
 
+### Zensim B map sync
+
+The stock B map path shares its bake, blend, and covered numerical contract with
+the research crate. Use paired PRs for changes to shared map behavior and link
+the corresponding commits. Keep research variants under their research features.
+
+Run `just profile-b-map-sync ../zensimx` against current branch checkouts before
+merging a shared map change. The manually dispatched CI runs the same check
+against research `main` before release. It compares the stock blend and dispatch
+exactly and checks the reviewed blob pairs in [the source ledger](b-map-sync.tsv).
+Changes to any of the five files require a review even when their shared
+blend is identical. The ledger check uses content IDs so rebases and squashes
+preserve the review when the file contents agree.
+
+For a ledger update, review the two source diffs and run bit-for-bit comparisons
+on the same host with the same feature and thread settings. Include an odd,
+strided image with clipped coarse cells and compare the score and every map
+pixel. Record the two revisions, witness dimensions, and exact results in the
+serving PR. Then regenerate the reviewed ledger.
+
+```sh
+bash scripts/check_b_map_sync.sh ../zensimx --print > docs/b-map-sync.tsv
+```
+
+The initial review compares the public B branch with research
+[`c5c8f1f76`](https://github.com/imazen/zensimx/commit/c5c8f1f7607189e773b99ebf91f3b1cba724ff0b).
+Both use the same B bake, stock blend, strided planar input contract, serial
+scratch policy and kernel feature gates. The signed linear and score-sensitivity
+maps remain available through the research features.
+
+## Pyramid edges and SDR gamut
+
+Profiles A and B downscale each axis to its ceiling half, pairing a final odd
+sample with a replica of that sample. For example, 257×193 becomes 129×97, then 65×49,
+then 33×25. Profile A's score and map can change when an intermediate scale is
+odd. Its small-image reflection step retains the existing input-size policy.
+The research A comparison predates this geometry change, so the serving goldens
+record the affected SDR cases and the HDR edge overrides separately.
+
+Wide-gamut SDR conversion defaults to `GamutMapping::Clip`. Use
+`StridedBytes::with_gamut_mapping(GamutMapping::Preserve)` to retain out-of-range
+linear RGB after converting Display P3 or BT.2020 primaries. Scores for this
+opt-in path can expose clipping introduced by a codec. The numerical calibration
+of the shipped models used clipped SDR input.
+
 ### Historical public-name rename parity (2026-11-04)
 
 Before the research-only profiles were withdrawn, on the Ryzen 9 9950X3D all 70 profile/pair score values were bit-identical before
@@ -186,3 +263,68 @@ recorded separately.
 
 [Per-case SDR comparison](../benchmarks/profile_a_phase3_parity_2026-11-04.tsv),
 [validation, removal counts and artifact pointer](../benchmarks/profile_a_phase3_2026-11-04.pointer.md).
+
+## Strided planar and prepared HDR input
+
+`StridedPlanar::new([red, green, blue], width, height, [r_stride, g_stride,
+b_stride], primaries)` borrows three F32 planes. Strides count samples and can
+vary independently; the final row needs only its active samples. Padding is
+never converted. The regular `precompute_reference`, `compute_with_ref_into`,
+and `compute_with_ref_and_diffmap` methods accept this `ImageSource` directly.
+B reads the planes through its native row front end without an RGBA packing
+buffer. SDR values are linear light; `.with_hdr(HdrEncoding::...)` explicitly
+selects absolute linear nits, PQ, or HLG and the associated display conditions.
+Automatic pairs must have matching HDR declarations, including display
+parameters; mixed SDR/HDR pairs are refused in either order. Explicit
+`compute_hdr` continues to accept untagged packed inputs, but any declared tag
+must match its supplied encoding.
+Both A and B preserve the established packed front-end arithmetic, including
+HDR light above SDR white. Existing packed sources continue to work.
+
+## Borrowed B regions
+
+`compute_region_with_ref_into(&parent, (x, y, width, height), &candidate,
+&mut scratch)` evaluates a region from a B `PrecomputedReference`. Origins must
+be divisible by eight. Extents must also be divisible by eight unless they
+reach a parent edge; both dimensions must be at least eight. Invalid phase,
+overflow, bounds, and candidate dimensions return errors.
+
+A region borrows the parent luma pixels, box means, susceptibility proxies,
+coarse RGB planes, and Haar coefficients at each dyadic origin. It performs
+zero reference preparation and allocates no persistent crop reference planes.
+Each caller owns its candidate scratch; independent calls can share an
+immutable parent across threads. Source pixels may be changed or dropped as
+soon as preparation completes.
+
+Reference neighborhoods and fragility normalization retain parent context.
+Reference color totals come from a small parent-owned summed-area table on the
+8×8 lattice, so mean offsets use the actual region. Candidate neighborhoods
+reflect at region edges. These
+semantics deliberately differ from preparing a fresh crop, particularly near
+boundaries and when the crop's texture differs from the whole reference.
+A does not expose this B-specific parent-moment region operation.
+
+## zenpsy-api integration
+
+The opt-in `zenpsy` feature implements `Metric` and `PrepareReference` on
+`Zensim` for SDR input. `zenpsy::ZenpsyMetric` defaults to B and also supports A;
+its `.with_hdr(encoding)` configures explicit HDR display conditions. It accepts
+sRGB RGB8 and native F32 RGB packed or planar input in sRGB, Display P3, or
+BT.2020 primaries. HDR transfer tags must match that explicit configuration.
+Linear HDR samples are absolute nits: relative diffuse-white metadata is
+refused. HLG input must be scene code values, since the configured display
+model performs the rendering. Unsupported layouts, non-finite active samples,
+alpha, range, matrix, and pending orientation are refused.
+
+Prepared references own their caches and retain no caller pixels or controls.
+`PrepareRegion` borrows B's parent-cache views, without caller crop pixels;
+A returns `UnsupportedRequest` for regions. The adapter runs serially, honoring
+any `max_threads` ceiling, and checks operation-local cancellation and pixel
+limits. Scalar key `zensim` retains the native score (higher is better, perfect
+100); diagnostic key `zensim.diffmap` retains default native diffmap units
+(lower is better, perfect zero). Maps are off by default. B's `with_evaluation`
+lends its actual retained `WarmBScratch` map; requesting an owned result copies
+the requested map. `release_scratch` frees candidate buffers while retaining
+the reference cache. Factory memory estimates include owned cache storage;
+`ZenpsyReference::persistent_bytes` reports actual allocation sizes. Candidate
+scratch estimates are unknown. B regions add zero persistent reference bytes.
