@@ -2594,6 +2594,52 @@ fn cached_bake_metadata(
 /// matched codec's `(alpha, beta)` affine is applied AFTER the
 /// PCHIP spline; otherwise the score is returned identical to the
 /// hint-less path.
+/// Score a Zensim-B 288-feature row using a reusable caller-owned
+/// [`BakeScorer`] backed by a statically interned Zensim-B model.
+///
+/// After the first call initializes the scorer, steady-state scoring
+/// performs zero heap allocations and zero global lock acquisitions.
+pub(crate) fn score_b_features_with_scorer(
+    scorer: &mut Option<BakeScorer<'static>>,
+    features: &[f64],
+    width: u32,
+    height: u32,
+) -> Result<(f64, f64), ZensimError> {
+    let params = ZensimProfile::B.params();
+    let Some(loader) = params.mlp_bytes else {
+        return Ok((0.0, 100.0));
+    };
+    let s = match scorer {
+        Some(s) => s,
+        None => {
+            let (model, bundle) = cached_static_b_model(loader())?;
+            scorer.insert(BakeScorer::with_metadata(
+                model,
+                std::sync::Arc::clone(bundle),
+            )?)
+        }
+    };
+    let raw = s.score_features(features, width, height)?;
+    let score = dispose_mlp_raw(raw, params);
+    Ok((raw, score))
+}
+
+fn cached_static_b_model(
+    bytes: &'static [u8],
+) -> Result<&'static (crate::mlp::Model, std::sync::Arc<ScoreMetadata>), ZensimError> {
+    use std::sync::{Arc, OnceLock};
+    static B_MODEL: OnceLock<(crate::mlp::Model, Arc<ScoreMetadata>)> = OnceLock::new();
+    if let Some(entry) = B_MODEL.get() {
+        return Ok(entry);
+    }
+    let model = crate::mlp::Model::from_bytes(bytes).map_err(|_| ZensimError::ModelLoadFailed {
+        reason: "Model::from_bytes failed to parse the bake header or layer table",
+    })?;
+    let bundle = Arc::new(parse_bake_metadata(&model)?);
+    let _ = B_MODEL.set((model, bundle));
+    Ok(B_MODEL.get().expect("B_MODEL initialized above"))
+}
+
 fn forward_one_bake_with_codec(
     bytes: &'static [u8],
     features: &[f64],
@@ -2691,9 +2737,8 @@ fn prep_bake_input_f32(
         out.extend(features.iter().map(|&v| v as f32));
         Ok(())
     } else if n_inputs == features.len() + 4 {
-        let mut augmented = features.to_vec();
-        append_mlp_size_axes(&mut augmented, width, height);
-        out.extend(augmented.iter().map(|&v| v as f32));
+        out.extend(features.iter().map(|&v| v as f32));
+        out.extend(mlp_size_axes(width, height).into_iter().map(|v| v as f32));
         Ok(())
     } else if n_inputs < features.len() {
         out.extend(features[..n_inputs].iter().map(|&v| v as f32));
@@ -2745,10 +2790,9 @@ fn bake_dispatch_one(
 
 /// Extend features with log2 pixel count, minimum dimension, maximum dimension,
 /// and signed aspect ratio, in the order expected by the model.
-fn append_mlp_size_axes(features: &mut Vec<f64>, width: u32, height: u32) {
+fn mlp_size_axes(width: u32, height: u32) -> [f64; 4] {
     if width == 0 || height == 0 {
-        features.extend_from_slice(&[0.0, 0.0, 0.0, 0.0]);
-        return;
+        return [0.0, 0.0, 0.0, 0.0];
     }
     let w = width as f64;
     let h = height as f64;
@@ -2762,7 +2806,7 @@ fn append_mlp_size_axes(features: &mut Vec<f64>, width: u32, height: u32) {
     let log2_min = min_dim.det_log2(form);
     let log2_max = max_dim.det_log2(form);
     let log_aspect_signed = (max_dim / min_dim).det_log2(form) * if w >= h { 1.0 } else { -1.0 };
-    features.extend_from_slice(&[log2_pixels, log2_min, log2_max, log_aspect_signed]);
+    [log2_pixels, log2_min, log2_max, log_aspect_signed]
 }
 
 /// Features per channel per scale: 19 features always emitted.

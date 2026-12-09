@@ -87,7 +87,7 @@ pub struct ZenpsyEvaluation {
     size: (u32, u32),
 }
 struct BorrowedEvaluation<'a> {
-    result: &'a ZensimResult,
+    score: f64,
     map: &'a [f32],
     size: (u32, u32),
 }
@@ -106,7 +106,7 @@ impl Evaluation for ZenpsyEvaluation {
 }
 impl Evaluation for BorrowedEvaluation<'_> {
     fn scores(&self) -> impl Iterator<Item = Score<'_>> {
-        core::iter::once(Score::new(&SCORE, self.result.score()))
+        core::iter::once(Score::new(&SCORE, self.score))
     }
     fn maps(&self) -> impl Iterator<Item = MapView<'_>> {
         maps(self.map, self.size)
@@ -202,7 +202,7 @@ impl<'a, 'p> Source<'a, 'p> {
         let agrees = match hdr {
             None => {
                 if srgb {
-                    *transfer == zp::Transfer::Srgb
+                    *transfer == zp::Transfer::Srgb && diffuse_white.is_none()
                 } else {
                     *transfer == zp::Transfer::Linear && diffuse_white.is_none()
                 }
@@ -237,20 +237,67 @@ impl<'a, 'p> Source<'a, 'p> {
             .map_err(native)?;
         }
         if !srgb {
-            // Reject invalid active samples; padding is deliberately not read.
-            let mut row = api::helpers::reserved(w as usize)?;
-            row.resize(w as usize, [0.0; 3]);
-            for y in 0..h {
-                opts.checkpoint()?;
-                source.read_f32_rgb_row(y as usize, &mut row);
-                if row.iter().flatten().any(|v| !v.is_finite()) {
-                    return Err(error(ErrorKind::InvalidInput));
+            // Reject invalid active samples without allocating; padding is not read.
+            match frame {
+                FrameView::Packed(p) => {
+                    let row_samples = w as usize * 3;
+                    for y in 0..h {
+                        opts.checkpoint()?;
+                        if p.row(y)
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .take(row_samples)
+                            .any(|b| !f32::from_ne_bytes(*b).is_finite())
+                        {
+                            return Err(error(ErrorKind::InvalidInput));
+                        }
+                    }
                 }
+                FrameView::Planar(p) => {
+                    let w_usize = w as usize;
+                    for plane in p.planes() {
+                        for y in 0..h {
+                            opts.checkpoint()?;
+                            let nonfinite = if let Ok(samples) = plane.row_as::<f32>(y) {
+                                !all_finite(&samples[..w_usize])
+                            } else {
+                                plane
+                                    .row(y)
+                                    .as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .take(w_usize)
+                                    .any(|b| !f32::from_ne_bytes(*b).is_finite())
+                            };
+                            if nonfinite {
+                                return Err(error(ErrorKind::InvalidInput));
+                            }
+                        }
+                    }
+                }
+                _ => unreachable!("admitted frame"),
             }
         }
         Ok(source)
     }
 }
+#[inline]
+fn all_finite(slice: &[f32]) -> bool {
+    const EXP_MASK: u32 = 0x7f80_0000;
+    let (chunks, rem) = slice.as_chunks::<64>();
+    for chunk in chunks {
+        let mut non_finite = 0u32;
+        for &v in chunk {
+            non_finite |= u32::from((v.to_bits() & EXP_MASK) == EXP_MASK);
+        }
+        if non_finite != 0 {
+            return false;
+        }
+    }
+    rem.iter().all(|v| v.is_finite())
+}
+
 impl ImageSource for Source<'_, '_> {
     fn width(&self) -> usize {
         self.frame.size().0 as usize
@@ -502,6 +549,27 @@ impl ZenpsyReference {
         opts.checkpoint()?;
         Ok(result)
     }
+    fn run_score(&mut self, candidate: &FrameView<'_>, opts: EvalOpts<'_>) -> MetricResult<f64> {
+        let z = self.factory.configured(opts)?;
+        let source = Source::new(candidate, self.factory.hdr, opts)?;
+        crate::metric::validate_ref_match(&self.reference, &source).map_err(native)?;
+        crate::metric::check_within_max_pixels(source.width(), source.height(), z.max_pixels())
+            .map_err(native)?;
+        if let Some(warm) = self.reference.b_ref.as_deref() {
+            let score = crate::moments2::compute_b_retained_score_into(
+                &z,
+                warm,
+                &source,
+                &mut self.scratch.b_scratch,
+                opts.diagnostics(),
+                opts.pulse(),
+            )
+            .map_err(native)?;
+            opts.checkpoint()?;
+            return Ok(score);
+        }
+        Ok(self.run(candidate, opts)?.score())
+    }
     fn map(&self, opts: EvalOpts<'_>) -> &[f32] {
         if !opts.diagnostics() {
             &[]
@@ -539,9 +607,9 @@ impl WarmReference for ZenpsyReference {
         opts: EvalOpts<'_>,
         consumer: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
     ) -> MetricResult<()> {
-        let result = self.run(candidate, opts)?;
+        let score = self.run_score(candidate, opts)?;
         consumer(&EvaluationRef::new(&BorrowedEvaluation {
-            result: &result,
+            score,
             map: self.map(opts),
             size: candidate.size(),
         }))
@@ -611,6 +679,23 @@ impl ZenpsyRegion<'_> {
         opts.checkpoint()?;
         Ok(result)
     }
+    fn run_score(&mut self, candidate: &FrameView<'_>, opts: EvalOpts<'_>) -> MetricResult<f64> {
+        let z = self.factory.configured(opts)?;
+        let source = Source::new(candidate, self.factory.hdr, opts)?;
+        crate::metric::check_within_max_pixels(source.width(), source.height(), z.max_pixels())
+            .map_err(native)?;
+        let score = crate::moments2::compute_b_view_score_pulse(
+            &z,
+            &self.view,
+            &source,
+            &mut self.scratch.b_scratch,
+            opts.diagnostics(),
+            opts.pulse(),
+        )
+        .map_err(native)?;
+        opts.checkpoint()?;
+        Ok(score)
+    }
     fn map(&self, opts: EvalOpts<'_>) -> &[f32] {
         if opts.diagnostics() {
             &self.scratch.b_scratch.diffmap
@@ -645,9 +730,9 @@ impl WarmReference for ZenpsyRegion<'_> {
         opts: EvalOpts<'_>,
         consumer: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
     ) -> MetricResult<()> {
-        let result = self.run(candidate, opts)?;
+        let score = self.run_score(candidate, opts)?;
         consumer(&EvaluationRef::new(&BorrowedEvaluation {
-            result: &result,
+            score,
             map: self.map(opts),
             size: candidate.size(),
         }))
@@ -1084,5 +1169,135 @@ mod tests {
                 assert_eq!(job.join().unwrap(), expected);
             }
         });
+    }
+
+    #[test]
+    fn warm_b_and_region_steady_state_allocate_zero() {
+        let (w, h) = (128u32, 96u32);
+        let a: Vec<_> = (0..(w * h) as usize)
+            .map(|i| [(i % 251) as u8, (i * 7 % 253) as u8, (i * 19 % 255) as u8])
+            .collect();
+        let b: Vec<_> = a
+            .iter()
+            .map(|p| [p[0] & !3, p[1].saturating_add(2), p[2]])
+            .collect();
+        let ref_rgb = rgb(&a, w, h);
+        let cand_rgb = rgb(&b, w, h);
+
+        let metric = ZenpsyMetric::new(ZensimProfile::B);
+        let mut warm = metric.warm_reference(&ref_rgb, EvalOpts::new()).unwrap();
+        let score_opts = EvalOpts::new();
+        let map_opts = EvalOpts::new().with_map(MAP_KEY);
+
+        // Warm up scratch buffers (score-only and map).
+        warm.with_evaluation(&cand_rgb, map_opts, &mut |_| Ok(()))
+            .unwrap();
+
+        let score_only = allocation_counter::measure(|| {
+            warm.with_evaluation(&cand_rgb, score_opts, &mut |ev| {
+                assert!(ev.primary_score().unwrap().value.is_finite());
+                assert!(ev.map(MAP_KEY).is_none());
+                Ok(())
+            })
+            .unwrap();
+        });
+        assert_eq!(
+            score_only.count_total, 0,
+            "warm Zensim-B RGB8 score-only allocated {:?}",
+            score_only
+        );
+
+        let with_map = allocation_counter::measure(|| {
+            warm.with_evaluation(&cand_rgb, map_opts, &mut |ev| {
+                let m = ev.map(MAP_KEY).unwrap();
+                assert_eq!(m.f32_row(0).unwrap().len(), w as usize);
+                Ok(())
+            })
+            .unwrap();
+        });
+        assert_eq!(
+            with_map.count_total, 0,
+            "warm Zensim-B RGB8 with_evaluation(diffmap) allocated {:?}",
+            with_map
+        );
+
+        // Borrowed parent region (64x64 aligned at 8,8) score-only + diffmap.
+        let sub_b: Vec<_> = (0..64 * 64)
+            .map(|i| [(i % 241) as u8, (i * 5 % 251) as u8, (i * 11 % 253) as u8])
+            .collect();
+        let cand_sub = rgb(&sub_b, 64, 64);
+        let mut region = warm
+            .warm_region(zp::PixelRect::new(8, 8, 64, 64), EvalOpts::new())
+            .unwrap();
+        region
+            .with_evaluation(&cand_sub, map_opts, &mut |_| Ok(()))
+            .unwrap();
+
+        let region_score = allocation_counter::measure(|| {
+            region
+                .with_evaluation(&cand_sub, score_opts, &mut |ev| {
+                    assert!(ev.primary_score().unwrap().value.is_finite());
+                    Ok(())
+                })
+                .unwrap();
+        });
+        assert_eq!(
+            region_score.count_total, 0,
+            "warm Zensim-B region score-only allocated {:?}",
+            region_score
+        );
+
+        let region_map = allocation_counter::measure(|| {
+            region
+                .with_evaluation(&cand_sub, map_opts, &mut |ev| {
+                    assert_eq!(ev.map(MAP_KEY).unwrap().f32_row(0).unwrap().len(), 64);
+                    Ok(())
+                })
+                .unwrap();
+        });
+        assert_eq!(
+            region_map.count_total, 0,
+            "warm Zensim-B region with_evaluation(diffmap) allocated {:?}",
+            region_map
+        );
+
+        // Independently-strided planar F32 with NaN padding.
+        let strides = [w as usize + 3, w as usize + 9, w as usize + 17];
+        let make_planes = |src: &[[u8; 3]]| -> [Vec<f32>; 3] {
+            core::array::from_fn(|c| {
+                let mut out = vec![f32::NAN; (h as usize - 1) * strides[c] + w as usize];
+                for y in 0..h as usize {
+                    for x in 0..w as usize {
+                        out[y * strides[c] + x] = src[y * w as usize + x][c] as f32 / 255.0;
+                    }
+                }
+                out
+            })
+        };
+        let pa = make_planes(&a);
+        let pb = make_planes(&b);
+        let ref_planar = planar(&pa, strides, w, h, zp::ColorSpace::LINEAR_SRGB);
+        let cand_planar = planar(&pb, strides, w, h, zp::ColorSpace::LINEAR_SRGB);
+        let mut warm_planar = metric.warm_reference(&ref_planar, EvalOpts::new()).unwrap();
+        warm_planar
+            .with_evaluation(&cand_planar, map_opts, &mut |_| Ok(()))
+            .unwrap();
+
+        let planar_map = allocation_counter::measure(|| {
+            warm_planar
+                .with_evaluation(&cand_planar, map_opts, &mut |ev| {
+                    assert_eq!(
+                        ev.map(MAP_KEY).unwrap().f32_row(0).unwrap().len(),
+                        w as usize
+                    );
+                    Ok(())
+                })
+                .unwrap();
+        });
+        assert_eq!(
+            planar_map.count_total, 0,
+            "warm Zensim-B planar strided with_evaluation(diffmap) allocated {:?}",
+            planar_map
+        );
     }
 }

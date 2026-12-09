@@ -36,10 +36,10 @@ training = ["legacy-models"]
 classification = []
 ## Enable ImageSource impls for imgref::ImgRef<Rgb<u8>> and ImgRef<Rgba<u8>>.
 imgref = ["dep:imgref", "dep:rgb"]
-## Enable ImageSource adapter for zenpixels PixelSlice/PixelBuffer types.
-## Automatically maps PixelDescriptor to correct format, alpha mode, and
+## Enable ImageSource adapter for zenpixels PixelView/PixelBuf types.
+## Automatically maps PixelFormat to correct format, alpha mode, and
 ## color primaries. Handles RGBX/BGRX (automatic opaque) and premultiplied
-## alpha (un-premultiplied on the fly).
+## alpha (un-premultiplied in one pass).
 zenpixels = ["dep:zenpixels"]
 ## Zenpixels 0.6 frame views and ZenPsyAPI scoring, warm references and B regions.
 zenpsy = ["dep:zenpsy-api"]
@@ -64,6 +64,7 @@ how-far = { version = "0.1.0", default-features = false }
 zenpsy-api = { version = "0.1.0", default-features = false, features = ["implementer-helpers"], optional = true }
 
 [dev-dependencies]
+allocation-counter = "0.8.1"
 zenpsy-testkit = "0.1.0"
 zenbench = { workspace = true }
 image = { workspace = true }
