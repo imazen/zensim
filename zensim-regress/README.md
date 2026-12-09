@@ -10,7 +10,7 @@ Add the dependency:
 
 ```toml
 [dev-dependencies]
-zensim-regress = "0.3"
+zensim-regress = "0.4"
 ```
 
 Write a test that checks pixel output against a known-good baseline:
@@ -151,7 +151,7 @@ For crates using archmage (`#[arcane]`, `#[autoversion]`, `#[rite]`), SIMD consi
 
 ```toml
 [dev-dependencies]
-zensim-regress = { version = "0.3", features = ["archmage"] }
+zensim-regress = { version = "0.4", features = ["archmage"] }
 ```
 
 ```rust

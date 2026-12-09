@@ -17,10 +17,6 @@
   </picture>
 </a>
 
-> **Repository history.** This repository continues the published `zensim` crate from 0.2.7.
-> The research, training and evaluation history written after 0.2.7 lives in
-> [imazen/zensimx](https://github.com/imazen/zensimx).
-
 A fast perceptual image similarity metric: 100 means identical, lower means more visible
 damage. Use it to compare an image against a reference, or to steer an encoder to a target
 quality.
@@ -110,6 +106,12 @@ internals, `classification` the error-classification API used by `zensim-regress
 `zenpixels` the `ZenpixelsSource` adapter. `zenpsy` enables typed metric, owned
 warm-reference, borrowed B region, and diagnostic lending adapters; see
 [prepared input and integration](docs/PROFILES.md#strided-planar-and-prepared-hdr-input).
+
+## Repository history
+
+This repository continues the published `zensim` crate from 0.2.7. The
+research, training and evaluation history written after 0.2.7 lives in
+[imazen/zensimx](https://github.com/imazen/zensimx).
 
 ## License & Support
 **Imazen-Supported:** Tier 1 — Core Production · **API (Semver):** Evolving
