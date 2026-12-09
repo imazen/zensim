@@ -27,7 +27,7 @@ rgb = { version = "0.8", default-features = false, features = ["bytemuck"] }
 linear-srgb = { version = "0.6.7", default-features = false, features = ["std"] }
 enough = { version = "0.4.2", default-features = false, features = ["std"] }
 zenpredict = "0.2.0"
-zenpixels = { version = ">=0.2.10, <0.4.0", default-features = false }
+zenpixels = { version = ">=0.2.10, <0.6.0", default-features = false }
 codec-corpus = "1.0.3"
 zenbench = { version = "0.1.12", default-features = false }
 zenresize = { version = "0.3.1", default-features = false, features = ["std"] }

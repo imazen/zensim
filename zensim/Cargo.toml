@@ -54,7 +54,7 @@ thiserror = { workspace = true }
 linear-srgb = { workspace = true }
 imgref = { workspace = true, optional = true }
 rgb = { workspace = true, optional = true }
-zenpixels = { version = ">=0.2.11, <0.4.0", default-features = false, features = ["std"], optional = true }
+zenpixels = { version = ">=0.2.11, <0.6.0", default-features = false, features = ["std"], optional = true }
 # MLP runtime for the trained profiles (ZNPR v3 bakes).
 zenpredict = { workspace = true }
 # Cooperative cancellation: `Zensim::with_stop`, `ZensimError::Cancelled`.
