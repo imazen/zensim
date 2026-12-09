@@ -1,7 +1,7 @@
 //! Adapter for zenpixels pixel types.
 //!
 //! Provides [`ZenpixelsSource`], a validated wrapper that implements
-//! [`ImageSource`] for any zenpixels [`PixelSlice`] or [`PixelBuffer`].
+//! [`ImageSource`] for any zenpixels [`PixelView`] or [`PixelBuf`].
 //!
 //! # Supported formats
 //!
@@ -29,7 +29,10 @@
 
 use std::borrow::Cow;
 
-use zenpixels::{AlphaMode as ZpAlpha, PixelBuffer, PixelDescriptor, PixelSlice, TransferFunction};
+use zenpixels::{
+    AlphaMode as ZpAlpha, PixelBuf, PixelFormat as ZpFormat, PixelView, Primaries, SampleLayout,
+    SignalRange, Transfer,
+};
 
 use crate::error::UnsupportedFormat;
 use crate::source::{AlphaMode, ColorPrimaries, ImageSource, PixelFormat};
@@ -54,25 +57,31 @@ pub struct ZenpixelsSource<'a> {
 }
 
 impl<'a> ZenpixelsSource<'a> {
-    /// Create from a borrowed [`PixelSlice`].
+    /// Create from a borrowed [`PixelView`].
     ///
     /// Validates the pixel descriptor and rejects unsupported formats.
     /// For premultiplied alpha, allocates and un-premultiplies the data.
-    pub fn try_from_slice(slice: &'a PixelSlice<'a>) -> Result<Self, UnsupportedFormat> {
-        let desc = slice.descriptor();
-        let (pixel_format, alpha_mode, color_primaries) = map_descriptor(&desc)?;
-
-        let width = slice.width() as usize;
-        let height = slice.rows() as usize;
-        let stride = slice.stride();
-        let raw = slice.as_strided_bytes();
-
-        let data = if matches!(desc.alpha, Some(ZpAlpha::Premultiplied)) {
-            Cow::Owned(unpremultiply(raw, width, height, stride, &desc))
+    pub fn try_from_view(view: &PixelView<'a>) -> Result<Self, UnsupportedFormat> {
+        if view.orientation() != zenpixels::Orientation::Identity {
+            return Err(UnsupportedFormat("apply orientation before scoring"));
+        }
+        if view.hdr_ref().is_some_and(|hdr| !hdr.is_empty()) {
+            return Err(UnsupportedFormat(
+                "HDR metadata is unsupported by the SDR pipeline",
+            ));
+        }
+        let format = view.format();
+        let (pixel_format, alpha_mode, color_primaries) = map_format(format)?;
+        let width = view.width() as usize;
+        let height = view.height() as usize;
+        let (data, stride) = view
+            .to_strided_bytes()
+            .map_err(|_| UnsupportedFormat("unable to pack pixel bands"))?;
+        let data = if format.alpha() == ZpAlpha::Premultiplied {
+            Cow::Owned(unpremultiply(&data, width, height, stride, format))
         } else {
-            Cow::Borrowed(raw)
+            data
         };
-
         Ok(Self {
             data,
             width,
@@ -84,41 +93,10 @@ impl<'a> ZenpixelsSource<'a> {
         })
     }
 
-    /// Create from an owned [`PixelBuffer`].
-    ///
-    /// Same validation as [`try_from_slice`](Self::try_from_slice).
-    /// The buffer's backing memory is borrowed for the lifetime of the source.
-    pub fn try_from_buffer(buf: &'a PixelBuffer) -> Result<Self, UnsupportedFormat> {
-        let desc = buf.descriptor();
-        let (pixel_format, alpha_mode, color_primaries) = map_descriptor(&desc)?;
-
-        let width = buf.width() as usize;
-        let height = buf.height() as usize;
-        let stride = buf.stride();
-
-        // PixelBuffer may have internal offset; get contiguous or strided bytes.
-        let raw = match buf.as_contiguous_bytes() {
-            Some(bytes) => bytes,
-            None => {
-                return Err(UnsupportedFormat("non-contiguous PixelBuffer layout"));
-            }
-        };
-
-        let data = if matches!(desc.alpha, Some(ZpAlpha::Premultiplied)) {
-            Cow::Owned(unpremultiply(raw, width, height, stride, &desc))
-        } else {
-            Cow::Borrowed(raw)
-        };
-
-        Ok(Self {
-            data,
-            width,
-            height,
-            stride,
-            pixel_format,
-            alpha_mode,
-            color_primaries,
-        })
+    /// Borrow an owned Zenpixels buffer using the same validation as
+    /// [`try_from_view`](Self::try_from_view).
+    pub fn try_from_buf(buf: &'a PixelBuf) -> Result<Self, UnsupportedFormat> {
+        Self::try_from_view(&buf.as_view())
     }
 }
 
@@ -151,21 +129,19 @@ impl ImageSource for ZenpixelsSource<'_> {
     }
 }
 
-/// Map a zenpixels [`PixelDescriptor`] to zensim types.
-fn map_descriptor(
-    desc: &PixelDescriptor,
+/// Map a zenpixels [`PixelFormat`] to zensim types.
+fn map_format(
+    desc: &ZpFormat,
 ) -> Result<(PixelFormat, AlphaMode, ColorPrimaries), UnsupportedFormat> {
-    use zenpixels::{ColorPrimaries as ZpPrimaries, PixelFormat as ZpFormat, SignalRange};
-
     // Reject unsupported transfers
-    match desc.transfer {
-        TransferFunction::Srgb | TransferFunction::Bt709 => {}
-        TransferFunction::Linear => {
-            if !matches!(desc.format, ZpFormat::RgbaF32) {
+    match desc.transfer().unwrap_or(Transfer::Unknown) {
+        Transfer::Srgb | Transfer::Bt709 => {}
+        Transfer::Linear => {
+            if !matches!(desc.layout(), SampleLayout::RGBAF32) {
                 return Err(UnsupportedFormat("linear transfer requires RgbaF32 format"));
             }
         }
-        TransferFunction::Pq | TransferFunction::Hlg => {
+        Transfer::Pq | Transfer::Hlg(_) => {
             return Err(UnsupportedFormat(
                 "HDR transfers (PQ, HLG) are not supported by the SDR ImageSource pipeline — \
                  decode to absolute-luminance linear RGB and use Zensim::compute_pu_linear",
@@ -179,25 +155,25 @@ fn map_descriptor(
     }
 
     // Reject narrow signal range
-    if desc.signal_range != SignalRange::Full {
+    if desc.range().unwrap_or(SignalRange::Full) != SignalRange::Full {
         return Err(UnsupportedFormat(
             "narrow/limited signal range not supported — expand to full range first",
         ));
     }
 
     // Map pixel format
-    let pixel_format = match desc.format {
-        ZpFormat::Rgb8 => PixelFormat::Srgb8Rgb,
-        ZpFormat::Rgba8 | ZpFormat::Rgbx8 => PixelFormat::Srgb8Rgba,
-        ZpFormat::Bgra8 | ZpFormat::Bgrx8 => PixelFormat::Srgb8Bgra,
-        ZpFormat::Rgba16 => PixelFormat::Srgb16Rgba,
-        ZpFormat::RgbaF32 => PixelFormat::LinearF32Rgba,
-        ZpFormat::Gray8
-        | ZpFormat::Gray16
-        | ZpFormat::GrayF32
-        | ZpFormat::GrayA8
-        | ZpFormat::GrayA16
-        | ZpFormat::GrayAF32 => {
+    let pixel_format = match desc.layout() {
+        SampleLayout::RGB8 => PixelFormat::Srgb8Rgb,
+        SampleLayout::RGBA8 | SampleLayout::RGBX8 => PixelFormat::Srgb8Rgba,
+        SampleLayout::BGRA8 | SampleLayout::BGRX8 => PixelFormat::Srgb8Bgra,
+        SampleLayout::RGBA16 => PixelFormat::Srgb16Rgba,
+        SampleLayout::RGBAF32 => PixelFormat::LinearF32Rgba,
+        SampleLayout::GRAY8
+        | SampleLayout::GRAY16
+        | SampleLayout::GRAYF32
+        | SampleLayout::GRAYA8
+        | SampleLayout::GRAYA16
+        | SampleLayout::GRAYAF32 => {
             return Err(UnsupportedFormat("grayscale formats not supported"));
         }
         _ => {
@@ -206,21 +182,17 @@ fn map_descriptor(
     };
 
     // Map alpha mode
-    let alpha_mode = match desc.alpha {
-        None => AlphaMode::Opaque,
-        Some(ZpAlpha::Undefined) => AlphaMode::Opaque,
-        Some(ZpAlpha::Opaque) => AlphaMode::Opaque,
-        Some(ZpAlpha::Straight) => AlphaMode::Straight,
-        Some(ZpAlpha::Premultiplied) => AlphaMode::Straight, // un-premultiplied by adapter
-        _ => AlphaMode::Straight,                            // future variants → treat as straight
+    let alpha_mode = match desc.alpha() {
+        ZpAlpha::Straight | ZpAlpha::Premultiplied => AlphaMode::Straight,
+        _ => AlphaMode::Opaque,
     };
 
     // Map color primaries
-    let color_primaries = match desc.primaries {
-        ZpPrimaries::Bt709 => ColorPrimaries::Srgb,
-        ZpPrimaries::DisplayP3 => ColorPrimaries::DisplayP3,
-        ZpPrimaries::Bt2020 => ColorPrimaries::Bt2020,
-        _ => ColorPrimaries::Srgb,
+    let color_primaries = match desc.primaries().unwrap_or(Primaries::Unknown) {
+        Primaries::Bt709 => ColorPrimaries::Srgb,
+        Primaries::DisplayP3 => ColorPrimaries::DisplayP3,
+        Primaries::Bt2020 => ColorPrimaries::Bt2020,
+        _ => return Err(UnsupportedFormat("unsupported RGB primaries")),
     };
 
     Ok((pixel_format, alpha_mode, color_primaries))
@@ -235,14 +207,12 @@ fn unpremultiply(
     width: usize,
     height: usize,
     stride: usize,
-    desc: &PixelDescriptor,
+    desc: &ZpFormat,
 ) -> Vec<u8> {
-    use zenpixels::PixelFormat as ZpFormat;
-
     let mut out = data.to_vec();
 
-    match desc.format {
-        ZpFormat::Rgba8 | ZpFormat::Rgbx8 | ZpFormat::Bgra8 | ZpFormat::Bgrx8 => {
+    match desc.layout() {
+        SampleLayout::RGBA8 | SampleLayout::RGBX8 | SampleLayout::BGRA8 | SampleLayout::BGRX8 => {
             for y in 0..height {
                 let row_start = y * stride;
                 for x in 0..width {
@@ -265,7 +235,7 @@ fn unpremultiply(
                 }
             }
         }
-        ZpFormat::Rgba16 => {
+        SampleLayout::RGBA16 => {
             for y in 0..height {
                 let row_start = y * stride;
                 for x in 0..width {
@@ -285,7 +255,7 @@ fn unpremultiply(
                 }
             }
         }
-        ZpFormat::RgbaF32 => {
+        SampleLayout::RGBAF32 => {
             for y in 0..height {
                 let row_start = y * stride;
                 for x in 0..width {
@@ -326,50 +296,58 @@ mod tests {
 
     #[test]
     fn rgbx_maps_to_opaque() {
-        let desc = PixelDescriptor::RGBX8_SRGB;
-        let (fmt, alpha, _) = map_descriptor(&desc).unwrap();
+        let desc = ZpFormat::RGBX8_SRGB;
+        let (fmt, alpha, _) = map_format(&desc).unwrap();
         assert_eq!(fmt, PixelFormat::Srgb8Rgba);
         assert_eq!(alpha, AlphaMode::Opaque);
     }
 
     #[test]
     fn bgrx_maps_to_opaque() {
-        let desc = PixelDescriptor::BGRX8_SRGB;
-        let (fmt, alpha, _) = map_descriptor(&desc).unwrap();
+        let desc = ZpFormat::new(
+            SampleLayout::BGRX8,
+            zenpixels::ColorSpace::SRGB.with_alpha(ZpAlpha::Undefined),
+        )
+        .unwrap();
+        let (fmt, alpha, _) = map_format(&desc).unwrap();
         assert_eq!(fmt, PixelFormat::Srgb8Bgra);
         assert_eq!(alpha, AlphaMode::Opaque);
     }
 
     #[test]
     fn rgba_straight_maps_correctly() {
-        let desc = PixelDescriptor::RGBA8_SRGB;
-        let (fmt, alpha, _) = map_descriptor(&desc).unwrap();
+        let desc = ZpFormat::RGBA8_SRGB;
+        let (fmt, alpha, _) = map_format(&desc).unwrap();
         assert_eq!(fmt, PixelFormat::Srgb8Rgba);
         assert_eq!(alpha, AlphaMode::Straight);
     }
 
     #[test]
     fn hdr_rejected() {
-        let desc = PixelDescriptor::RGBA8_SRGB.with_transfer(TransferFunction::Pq);
-        assert!(map_descriptor(&desc).is_err());
+        let desc = ZpFormat::RGBA8_SRGB.with_transfer(Transfer::Pq).unwrap();
+        assert!(map_format(&desc).is_err());
     }
 
     #[test]
     fn unknown_transfer_rejected() {
-        let desc = PixelDescriptor::RGBA8_SRGB.with_transfer(TransferFunction::Unknown);
-        assert!(map_descriptor(&desc).is_err());
+        let desc = ZpFormat::RGBA8_SRGB
+            .with_transfer(Transfer::Unknown)
+            .unwrap();
+        assert!(map_format(&desc).is_err());
     }
 
     #[test]
     fn grayscale_rejected() {
-        let desc = PixelDescriptor::GRAY8_SRGB;
-        assert!(map_descriptor(&desc).is_err());
+        let desc = ZpFormat::GRAY8_SRGB;
+        assert!(map_format(&desc).is_err());
     }
 
     #[test]
     fn p3_primaries_mapped() {
-        let desc = PixelDescriptor::RGBA8_SRGB.with_primaries(zenpixels::ColorPrimaries::DisplayP3);
-        let (_, _, primaries) = map_descriptor(&desc).unwrap();
+        let desc = ZpFormat::RGBA8_SRGB
+            .with_primaries(Primaries::DisplayP3)
+            .unwrap();
+        let (_, _, primaries) = map_format(&desc).unwrap();
         assert_eq!(primaries, ColorPrimaries::DisplayP3);
     }
 
@@ -377,7 +355,7 @@ mod tests {
     fn unpremultiply_u8_roundtrip() {
         // Premultiplied: R=100 means straight R = 100 * 255/200 ≈ 127
         let data = vec![100u8, 50, 25, 200];
-        let result = unpremultiply(&data, 1, 1, 4, &PixelDescriptor::RGBA8_SRGB);
+        let result = unpremultiply(&data, 1, 1, 4, &ZpFormat::RGBA8_SRGB);
         assert_eq!(result[3], 200); // alpha unchanged
         assert_eq!(result[0], 128); // 100 * 255/200 = 127.5 → 128 (round-to-nearest)
         assert_eq!(result[1], 64); // 50 * 255/200 = 63.75 → 64 (round-to-nearest)
@@ -386,7 +364,7 @@ mod tests {
     #[test]
     fn unpremultiply_a0_clears_rgb() {
         let data = vec![255u8, 128, 64, 0];
-        let result = unpremultiply(&data, 1, 1, 4, &PixelDescriptor::RGBA8_SRGB);
+        let result = unpremultiply(&data, 1, 1, 4, &ZpFormat::RGBA8_SRGB);
         assert_eq!(result, [0, 0, 0, 0]);
     }
 }

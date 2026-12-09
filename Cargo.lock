@@ -2210,7 +2210,7 @@ dependencies = [
  "thiserror 2.0.21",
  "zenbench",
  "zenhash 0.1.0 (git+https://github.com/imazen/zenhash?rev=ce2bbdf669b90513d30d8dd86ad764ee3de68c6e)",
- "zenpixels 0.2.16",
+ "zenpixels 0.6.0",
  "zenpredict 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "zenpredict-bake",
  "zenpsy-api",

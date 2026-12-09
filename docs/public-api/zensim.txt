@@ -512,8 +512,8 @@ pub fn zensim::source::StridedPlanar<'_>::width(&self) -> usize
 pub struct zensim::UnsupportedFormat(pub &'static str)
 pub struct zensim::ZenpixelsSource<'a>
 impl<'a> zensim::ZenpixelsSource<'a>
-pub fn zensim::ZenpixelsSource<'a>::try_from_buffer(&'a zenpixels::buffer::PixelBuffer) -> core::result::Result<Self, zensim::UnsupportedFormat>
-pub fn zensim::ZenpixelsSource<'a>::try_from_slice(&'a zenpixels::buffer::PixelSlice<'a>) -> core::result::Result<Self, zensim::UnsupportedFormat>
+pub fn zensim::ZenpixelsSource<'a>::try_from_buf(&'a zenpixels::pixel::buf::PixelBuf) -> core::result::Result<Self, zensim::UnsupportedFormat>
+pub fn zensim::ZenpixelsSource<'a>::try_from_view(&zenpixels::pixel::view::PixelView<'a>) -> core::result::Result<Self, zensim::UnsupportedFormat>
 impl zensim::source::ImageSource for zensim::ZenpixelsSource<'_>
 pub fn zensim::ZenpixelsSource<'_>::alpha_mode(&self) -> zensim::source::AlphaMode
 pub fn zensim::ZenpixelsSource<'_>::color_primaries(&self) -> zensim::source::ColorPrimaries
