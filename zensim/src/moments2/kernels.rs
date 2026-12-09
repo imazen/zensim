@@ -1,6 +1,7 @@
 //! SIMD row kernels (`v4x`/`v4` AVX-512, `v3` AVX2, `neon` ARM64, `wasm128`, `scalar`)
 //! for `ZensimProfile::B` (`RefMoments2` / `UltraFastRefUnifiedS4`, 288 features).
 
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
 use std::sync::OnceLock;
 
 #[cfg(target_arch = "aarch64")]
@@ -49,6 +50,7 @@ pub(super) const OFFSETS: [f32; 3] = [0.42, 0.45, 0.55];
 const C2: f32 = 0.000_9;
 const MEAN: f32 = 1.0 / (TAPS * TAPS) as f32;
 
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
 #[inline(always)]
 fn srgb_lut() -> &'static [f32; 256] {
     static LUT: OnceLock<[f32; 256]> = OnceLock::new();
