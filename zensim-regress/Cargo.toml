@@ -26,7 +26,7 @@ zenresize = { workspace = true, optional = true }
 seahash = "4.1.0"
 image = { workspace = true }
 thiserror = { workspace = true }
-base64 = "0.22.1"
+base64 = "0.23.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 fs2 = "0.4.3"
