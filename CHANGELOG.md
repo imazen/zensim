@@ -6,6 +6,7 @@
 
 ### QUEUED BREAKING CHANGES
 - Profile A replicates the final pixel of odd rows and the final row of odd-height planes before each 2× downscale. Scores and maps can change when any pyramid level has an odd dimension. Profile B already uses this edge policy.
+- zensim 0.3.0: the optional `zenpixels` feature now uses Zenpixels 0.6. Use `ZenpixelsSource::try_from_view` and `try_from_buf` with `PixelView` and `PixelBuf`.
 - zensim 0.3.0: the preview profiles require `legacy-models`, off by default; their scores are unchanged (`aab05bd1`).
 - zensim 0.3.0: remove the development-only `LegacyA` profile and its revision-1 372-feature MLP serving path (`7c2bf29c`, `788918cd`).
 - zensim 0.3.0: `compute_hdr` feeds the cube-root front end at 203 cd/m²; HDR scores change (`0b596aa0`).
@@ -24,6 +25,8 @@
 
 #### zensim
 
+- Borrow packed, strided, and banded Zenpixels 0.6 views (including `RGBF32_LINEAR`) zero-copy in `ZenpixelsSource`; explicitly reject custom CIE primaries, non-RGB color spaces, nonlinear `f32` layouts, and custom SDR `diffuse_white`.
+- Eliminate per-call heap allocations in steady-state Zensim-B warm reference and borrowed-region `zenpsy::WarmReference::with_evaluation` (reusing a cached `BakeScorer` inside `ZensimScratch`, zero-alloc strip iteration, and zero-alloc `Source::new` finite scanning).
 - Skip progress phase allocation for non-reporting callers while preserving stop checks; retain parallel A row conversion and reference downsampling.
 - Report scoped row/strip/scale progress through `how-far` in native preparation and prepared scoring, including B parent-cache regions; preserve cancellation and timeout reasons.
 - Adopt the pinned `zenpsy-testkit` contract and exhaustive progress/cancellation checks for the adapter.

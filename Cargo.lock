@@ -39,6 +39,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "allocation-counter"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "beb9e990c0a33699f1984d85a6abead615ccc72dd8130bf3e15dcabe2ca149c9"
+
+[[package]]
 name = "anyhow"
 version = "1.0.102"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2195,6 +2201,7 @@ dependencies = [
 name = "zensim"
 version = "0.3.0"
 dependencies = [
+ "allocation-counter",
  "archmage",
  "bytemuck",
  "enough",
@@ -2210,7 +2217,7 @@ dependencies = [
  "thiserror 2.0.21",
  "zenbench",
  "zenhash 0.1.0 (git+https://github.com/imazen/zenhash?rev=ce2bbdf669b90513d30d8dd86ad764ee3de68c6e)",
- "zenpixels 0.2.16",
+ "zenpixels 0.6.0",
  "zenpredict 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "zenpredict-bake",
  "zenpsy-api",

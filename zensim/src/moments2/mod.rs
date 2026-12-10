@@ -126,17 +126,20 @@ fn geometry_4(width: usize, height: usize) -> [Geometry; 4] {
 }
 
 #[inline]
-fn strip_ranges(width: usize, height: usize) -> Vec<Range<usize>> {
+fn strip_range_iter(width: usize, height: usize) -> impl ExactSizeIterator<Item = Range<usize>> {
     let use_strips = width * height >= PARALLEL_PIXELS;
     let step = if use_strips {
         height.div_ceil(20).next_multiple_of(32).max(32)
     } else {
-        height
+        height.max(1)
     };
     (0..height)
         .step_by(step)
-        .map(|start| start..(start + step).min(height))
-        .collect()
+        .map(move |start| start..(start + step).min(height))
+}
+
+fn strip_ranges(width: usize, height: usize) -> Vec<Range<usize>> {
+    strip_range_iter(width, height).collect()
 }
 
 #[inline(always)]
@@ -527,8 +530,12 @@ fn pack_288_cold(acc: &StripAcc, g: &[Geometry; 4]) -> Vec<f64> {
     out
 }
 
-fn pack_288_warm(acc: &StripAcc, g: &[Geometry; 4], scale_frag: &[[f64; 3]; 4]) -> Vec<f64> {
-    let mut out = vec![0.0_f64; 288];
+fn pack_288_warm_into(
+    acc: &StripAcc,
+    g: &[Geometry; 4],
+    scale_frag: &[[f64; 3]; 4],
+    out: &mut [f64; 288],
+) {
     let mut idx = 0usize;
     for (s, &shape) in g.iter().enumerate() {
         let chans: &[usize] = if s <= 1 { &[1] } else { &[0, 1, 2] };
@@ -554,7 +561,12 @@ fn pack_288_warm(acc: &StripAcc, g: &[Geometry; 4], scale_frag: &[[f64; 3]; 4]) 
         }
     }
     debug_assert_eq!(idx, 144);
-    out
+}
+
+fn pack_288_warm(acc: &StripAcc, g: &[Geometry; 4], scale_frag: &[[f64; 3]; 4]) -> Vec<f64> {
+    let mut out = [0.0_f64; 288];
+    pack_288_warm_into(acc, g, scale_frag, &mut out);
+    out.to_vec()
 }
 
 // ---------------------------------------------------------------------------
@@ -2128,6 +2140,7 @@ pub(crate) struct WarmBScratch {
     strips: Vec<WarmCompareStrip>,
     pub(crate) diffmap: Vec<f32>,
     local_dm: [Vec<f32>; 4],
+    b_scorer: Option<crate::metric::BakeScorer<'static>>,
 }
 
 impl WarmBScratch {
@@ -2221,68 +2234,85 @@ impl WarmDiffmapWeights {
     }
 }
 
-fn run_warm_walk<K: Moments2Kernels, D: ImageSource + Sync>(
+fn run_warm_walk_into<K: Moments2Kernels, D: ImageSource + Sync>(
     math: K,
     warm: &WarmRefView<'_>,
     dst: RowFeed<'_, D>,
     scratch: &mut WarmBScratch,
     parallel: bool,
     pulse: &dyn Pulse,
-) -> Result<(Vec<f64>, [f64; 3]), ZensimError> {
+) -> Result<([f64; 288], [f64; 3]), ZensimError> {
     let g = warm.geometry;
-    let ranges = strip_ranges(g[0].width, g[0].height);
-    let strip_slots = if cfg!(feature = "threads") && parallel {
-        ranges.len()
-    } else {
-        1
-    };
+    let ranges_iter = strip_range_iter(g[0].width, g[0].height);
+    let n_strips = ranges_iter.len();
+    let use_parallel = cfg!(feature = "threads") && parallel && n_strips > 1;
+    let strip_slots = if use_parallel { n_strips } else { 1 };
     scratch.ensure_strips(&g, strip_slots);
     let dummy_cfg = WarmDiffmapWeights::default();
 
+    let mut total = StripAcc::default();
     #[cfg(feature = "threads")]
-    let strip_results: Result<Vec<StripAcc>, ZensimError> = if parallel && ranges.len() > 1 {
-        scratch.strips[..ranges.len()]
+    if use_parallel {
+        let ranges: Vec<Range<usize>> = ranges_iter.collect();
+        let strip_results: Result<Vec<StripAcc>, ZensimError> = scratch.strips[..ranges.len()]
             .par_iter_mut()
             .zip(ranges.into_par_iter())
             .map(|(strip, r)| {
                 let mut empty: [&mut [f32]; 4] = [&mut [], &mut [], &mut [], &mut []];
                 strip.scan::<K, D, false>(math, warm, dst, r, pulse, &mut empty, &dummy_cfg)
             })
-            .collect()
+            .collect();
+        for s in &strip_results? {
+            total.merge(s);
+        }
     } else {
         let s0 = &mut scratch.strips[0];
-        ranges
-            .into_iter()
-            .map(|r| {
-                let mut empty: [&mut [f32]; 4] = [&mut [], &mut [], &mut [], &mut []];
-                s0.scan::<K, D, false>(math, warm, dst, r, pulse, &mut empty, &dummy_cfg)
-            })
-            .collect()
-    };
-    #[cfg(not(feature = "threads"))]
-    let strip_results: Result<Vec<StripAcc>, ZensimError> = {
-        let _ = parallel;
-        let s0 = &mut scratch.strips[0];
-        ranges
-            .into_iter()
-            .map(|r| {
-                let mut empty: [&mut [f32]; 4] = [&mut [], &mut [], &mut [], &mut []];
-                s0.scan::<K, D, false>(math, warm, dst, r, pulse, &mut empty, &dummy_cfg)
-            })
-            .collect()
-    };
-
-    let mut total = StripAcc::default();
-    for s in &strip_results? {
-        total.merge(s);
+        for r in ranges_iter {
+            let mut empty: [&mut [f32]; 4] = [&mut [], &mut [], &mut [], &mut []];
+            let acc = s0.scan::<K, D, false>(math, warm, dst, r, pulse, &mut empty, &dummy_cfg)?;
+            total.merge(&acc);
+        }
     }
+    #[cfg(not(feature = "threads"))]
+    {
+        let _ = (parallel, use_parallel);
+        let s0 = &mut scratch.strips[0];
+        for r in ranges_iter {
+            let mut empty: [&mut [f32]; 4] = [&mut [], &mut [], &mut [], &mut []];
+            let acc = s0.scan::<K, D, false>(math, warm, dst, r, pulse, &mut empty, &dummy_cfg)?;
+            total.merge(&acc);
+        }
+    }
+
     let inv_n = 1.0 / (g[0].width * g[0].height) as f64;
     let mean_offset =
         core::array::from_fn(|c| (warm.ref_xyb_sums[c] - total.dst_xyb_sum[c]) * inv_n);
-    Ok((
-        pack_288_warm(&total, &g, &warm.scale_fragility),
-        mean_offset,
-    ))
+    let mut features = [0.0_f64; 288];
+    pack_288_warm_into(&total, &g, &warm.scale_fragility, &mut features);
+    Ok((features, mean_offset))
+}
+
+fn finish_b_result_with_scorer(
+    scorer: &mut Option<crate::metric::BakeScorer<'static>>,
+    features: Vec<f64>,
+    mean_offset: [f64; 3],
+    width: usize,
+    height: usize,
+    force_identical: bool,
+) -> Result<ZensimResult, ZensimError> {
+    let all_zero = force_identical || features.iter().all(|&v| v == 0.0);
+    let mut result = ZensimResult::new(100.0, 0.0, features, ZensimProfile::B, mean_offset);
+    if all_zero {
+        return Ok(result.mark_identical());
+    }
+    let (raw, score) = crate::metric::score_b_features_with_scorer(
+        scorer,
+        result.features(),
+        width as u32,
+        height as u32,
+    )?;
+    result.set_mlp_score(raw, score);
+    Ok(result.with_profile(ZensimProfile::B))
 }
 
 fn apply_b_contrast_masking(diffmap: &mut [f32], ref_y: &YView<'_>, strength: f32) {
@@ -2862,14 +2892,14 @@ pub(crate) fn compute_b_with_ref_into_pulse(
         parallel: bool,
         pulse: &'a dyn Pulse,
     }
-    impl<D: ImageSource + Sync> KernelCall<Result<(Vec<f64>, [f64; 3]), ZensimError>>
+    impl<D: ImageSource + Sync> KernelCall<Result<([f64; 288], [f64; 3]), ZensimError>>
         for WarmCall<'_, D>
     {
         fn call<K: Moments2Kernels>(
             &mut self,
             math: K,
-        ) -> Result<(Vec<f64>, [f64; 3]), ZensimError> {
-            run_warm_walk(
+        ) -> Result<([f64; 288], [f64; 3]), ZensimError> {
+            run_warm_walk_into(
                 math,
                 &self.warm.view(),
                 self.dst,
@@ -2898,8 +2928,9 @@ pub(crate) fn compute_b_with_ref_into_pulse(
     if warm.encoding != distorted.hdr_encoding() {
         return Err(ZensimError::UnsupportedPixelFormat);
     }
-    finish_b_result(
-        features,
+    finish_b_result_with_scorer(
+        &mut scratch.b_scorer,
+        features.to_vec(),
         mean_offset,
         distorted.width(),
         distorted.height(),
@@ -3036,14 +3067,14 @@ pub(crate) fn compute_b_view_into(
         compute_b_view_pulse(z, view, dst, scratch, maps, pulse)
     })
 }
-pub(crate) fn compute_b_view_pulse(
+fn run_b_view_features_pulse(
     z: &Zensim,
     view: &WarmRefView<'_>,
     dst: &impl ImageSource,
     scratch: &mut WarmBScratch,
     maps: bool,
     pulse: &dyn Pulse,
-) -> Result<ZensimResult, ZensimError> {
+) -> Result<([f64; 288], [f64; 3]), ZensimError> {
     if dst.width() != view.geometry[0].width || dst.height() != view.geometry[0].height {
         return Err(ZensimError::DimensionMismatch);
     }
@@ -3058,13 +3089,13 @@ pub(crate) fn compute_b_view_pulse(
         maps: bool,
         pulse: &'a dyn Pulse,
     }
-    impl<D: ImageSource> KernelCall<Result<(Vec<f64>, [f64; 3]), ZensimError>> for Call<'_, '_, D> {
+    impl<D: ImageSource> KernelCall<Result<([f64; 288], [f64; 3]), ZensimError>> for Call<'_, '_, D> {
         fn call<K: Moments2Kernels>(
             &mut self,
             math: K,
-        ) -> Result<(Vec<f64>, [f64; 3]), ZensimError> {
+        ) -> Result<([f64; 288], [f64; 3]), ZensimError> {
             if !self.maps {
-                return run_warm_walk(
+                return run_warm_walk_into(
                     math,
                     self.view,
                     native_feed(self.dst),
@@ -3082,7 +3113,7 @@ pub(crate) fn compute_b_view_pulse(
             let options = DiffmapOptions::default();
             let cfg = WarmDiffmapWeights::from_options(options);
             let mut total = StripAcc::default();
-            for r in strip_ranges(w, h) {
+            for r in strip_range_iter(w, h) {
                 let start = r.start * w;
                 let end = r.end * w;
                 total.merge(&process_warm_diffmap_strip(
@@ -3099,25 +3130,68 @@ pub(crate) fn compute_b_view_pulse(
                 )?);
             }
             let inv = 1.0 / (w * h) as f64;
+            let mut features = [0.0_f64; 288];
+            pack_288_warm_into(&total, &g, &self.view.scale_fragility, &mut features);
             Ok((
-                pack_288_warm(&total, &g, &self.view.scale_fragility),
+                features,
                 core::array::from_fn(|c| (self.view.ref_xyb_sums[c] - total.dst_xyb_sum[c]) * inv),
             ))
         }
     }
-    let (features, offset) =
-        crate::progress::stage(pulse, "candidate rows", dst.height() as u64, |pulse| {
-            dispatch_with_kernels(Call {
-                view,
-                dst,
-                scratch,
-                maps,
-                pulse,
-            })
-        })?;
+    let out = crate::progress::stage(pulse, "candidate rows", dst.height() as u64, |pulse| {
+        dispatch_with_kernels(Call {
+            view,
+            dst,
+            scratch,
+            maps,
+            pulse,
+        })
+    })?;
     z.check_stop()?;
-    finish_b_result(features, offset, dst.width(), dst.height(), false)
+    Ok(out)
 }
+
+pub(crate) fn compute_b_view_pulse(
+    z: &Zensim,
+    view: &WarmRefView<'_>,
+    dst: &impl ImageSource,
+    scratch: &mut WarmBScratch,
+    maps: bool,
+    pulse: &dyn Pulse,
+) -> Result<ZensimResult, ZensimError> {
+    let (features, offset) = run_b_view_features_pulse(z, view, dst, scratch, maps, pulse)?;
+    finish_b_result_with_scorer(
+        &mut scratch.b_scorer,
+        features.to_vec(),
+        offset,
+        dst.width(),
+        dst.height(),
+        false,
+    )
+}
+
+#[cfg(feature = "zenpsy")]
+pub(crate) fn compute_b_view_score_pulse(
+    z: &Zensim,
+    view: &WarmRefView<'_>,
+    dst: &impl ImageSource,
+    scratch: &mut WarmBScratch,
+    maps: bool,
+    pulse: &dyn Pulse,
+) -> Result<f64, ZensimError> {
+    let (features, _) = run_b_view_features_pulse(z, view, dst, scratch, maps, pulse)?;
+    if features.iter().all(|&v| v == 0.0) {
+        return Ok(100.0);
+    }
+    let (_, score) = crate::metric::score_b_features_with_scorer(
+        &mut scratch.b_scorer,
+        &features,
+        dst.width() as u32,
+        dst.height() as u32,
+    )?;
+    Ok(score)
+}
+
 #[cfg(feature = "zenpsy")]
 pub(crate) fn compute_b_retained_into(
     z: &Zensim,
@@ -3128,6 +3202,18 @@ pub(crate) fn compute_b_retained_into(
     pulse: &dyn Pulse,
 ) -> Result<ZensimResult, ZensimError> {
     compute_b_view_pulse(z, &warm.view(), dst, scratch, maps, pulse)
+}
+
+#[cfg(feature = "zenpsy")]
+pub(crate) fn compute_b_retained_score_into(
+    z: &Zensim,
+    warm: &WarmRefMoments2,
+    dst: &impl ImageSource,
+    scratch: &mut WarmBScratch,
+    maps: bool,
+    pulse: &dyn Pulse,
+) -> Result<f64, ZensimError> {
+    compute_b_view_score_pulse(z, &warm.view(), dst, scratch, maps, pulse)
 }
 
 #[cfg(test)]
