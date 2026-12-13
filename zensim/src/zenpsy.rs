@@ -63,15 +63,37 @@ impl ZenpsyMetric {
         self.hdr = Some(encoding);
         self
     }
+    fn effective_parallel(&self, opts: EvalOpts<'_>) -> bool {
+        if !self.metric.parallel() {
+            return false;
+        }
+        match opts.max_threads() {
+            None => true,
+            Some(n) => {
+                #[cfg(feature = "threads")]
+                {
+                    n.get() > 1 && rayon::current_num_threads() <= n.get()
+                }
+                #[cfg(not(feature = "threads"))]
+                {
+                    let _ = n;
+                    false
+                }
+            }
+        }
+    }
     fn configured(&self, opts: EvalOpts<'_>) -> MetricResult<Zensim> {
         opts.checkpoint()?;
         if !matches!(self.metric.profile(), ZensimProfile::A | ZensimProfile::B) {
             return Err(error(ErrorKind::UnsupportedRequest));
         }
         validate_map_request(opts, [MAP_KEY])?;
-        // Serial execution satisfies every advisory worker ceiling without
-        // creating a pool or retaining caller execution controls.
-        let mut z = self.metric.clone().with_parallel(false);
+        // Honor Zensim::parallel() and EvalOpts::max_threads() as an advisory
+        // ceiling without creating a thread pool or retaining caller controls.
+        let mut z = self
+            .metric
+            .clone()
+            .with_parallel(self.effective_parallel(opts));
         if let Some(n) = opts.max_pixels() {
             let n = usize::try_from(n).unwrap_or(usize::MAX);
             z = z.with_max_pixels(self.metric.max_pixels().unwrap_or(usize::MAX).min(n));
@@ -386,8 +408,9 @@ pub struct ZenpsyRegion<'a> {
 const PROFILE_B_COST: MetricCostProfile =
     MetricCostProfile::new(ScaleLayout::new(4, 0, 0, 16), (1, 1))
         .with_max_dim(1 << 24)
+        .with_threading(if cfg!(feature = "threads") { 16 } else { 1 }, true)
         .with_context_init(MemoryFootprint::host_only(MemoryAmount::bounded(
-            311_296, 532_480,
+            524_288, 851_968,
         )))
         .with_host_formulas(
             MemoryFormula::ZERO
@@ -406,6 +429,17 @@ const PROFILE_B_COST: MetricCostProfile =
                 .with_strip(64, 0, 412, 0)
                 .with_bound(14, 65_536),
         )
+        .with_cold_eval(
+            MemoryFormula::ZERO
+                .with_fixed(14_536)
+                .with_linear(329, 49)
+                .with_strip(64, 0, 1_031, 0)
+                .with_worker_scaling(10_790, 0, 201, 108)
+                .with_worker_limits(36_864, 0)
+                .with_bound(69, 65_536),
+            MemoryFormula::ZERO,
+            13,
+        )
         .with_layout_deltas(
             MemoryFormula::ZERO,
             MemoryFormula::ZERO.with_linear(12, 0).with_bound(10, 0),
@@ -413,24 +447,27 @@ const PROFILE_B_COST: MetricCostProfile =
         )
         .with_map_deltas(
             MemoryFormula::ZERO
-                .with_linear(376, 0)
-                .with_all_scales_q8(661)
-                .with_bound(37, 32_768),
+                .with_linear(334, 19)
+                .with_all_scales_q8(693)
+                .with_bound(39, 32_768),
             MemoryFormula::ZERO,
             1024,
         )
-        .with_wall_ns_per_px(8, 9);
+        .with_wall_ns_per_px(7, 8);
 
 const PROFILE_A_COST: MetricCostProfile =
     MetricCostProfile::new(ScaleLayout::new(4, 0, 64, 16), (1, 1))
         .with_max_dim(1 << 24)
+        .with_threading(if cfg!(feature = "threads") { 8 } else { 1 }, true)
         .with_context_init(MemoryFootprint::host_only(MemoryAmount::bounded(
-            802_816, 1_269_760,
+            999_424, 1_564_672,
         )))
         .with_host_formulas(
             MemoryFormula::ZERO
                 .with_linear(1_020, 0)
                 .with_scales_q8([1_096, 0, 0, 173_669])
+                .with_worker_scaling(0, 0, 0, 269)
+                .with_worker_limits(36_864, 268_435_456)
                 .with_bound(56, 65_536),
             MemoryFormula::ZERO
                 .with_scale0_q8(4_089)
@@ -438,17 +475,30 @@ const PROFILE_A_COST: MetricCostProfile =
             MemoryFormula::ZERO
                 .with_linear(29_203, 0)
                 .with_scales_q8([0, 0, 0, 177_888])
-                .with_bound(22, 65_536),
+                .with_worker_scaling(221_821, 0, 0, 2_340)
+                .with_worker_limits(36_864, 268_435_456)
+                .with_bound(31, 65_536),
+        )
+        .with_cold_eval(
+            MemoryFormula::ZERO
+                .with_linear(29_284, 536)
+                .with_scales_q8([0, 0, 0, 175_956])
+                .with_worker_scaling(149_328, 0, 0, 1_918)
+                .with_worker_limits(36_864, 268_435_456)
+                .with_bound(30, 65_536),
+            MemoryFormula::ZERO,
+            37,
         )
         .with_map_deltas(
             MemoryFormula::ZERO
-                .with_fixed(16_651)
-                .with_all_scales_q8(711)
-                .with_bound(20, 201_922),
+                .with_fixed(1_914)
+                .with_linear(4, 0)
+                .with_all_scales_q8(769)
+                .with_bound(13, 32_768),
             MemoryFormula::ZERO,
             1024,
         )
-        .with_wall_ns_per_px(4, 44);
+        .with_wall_ns_per_px(3, 33);
 
 fn cost_profile_for(profile: ZensimProfile) -> MetricResult<&'static MetricCostProfile> {
     match profile {
@@ -546,6 +596,9 @@ fn plan_zensim(
         validate_zensim_spec(cand, metric.hdr)?;
     }
     let mut eff_q = query.clone();
+    if !metric.metric.parallel() {
+        eff_q = eff_q.with_max_threads(core::num::NonZeroUsize::new(1).unwrap());
+    }
     if let Some(cap) = metric.metric.max_pixels() {
         let lim = query.max_pixels().map_or(cap as u64, |q| q.min(cap as u64));
         eff_q = eff_q.with_max_pixels(lim);
@@ -583,6 +636,25 @@ impl Metric for ZenpsyMetric {
         candidate: &FrameView<'_>,
         opts: EvalOpts<'_>,
     ) -> MetricResult<Self::Output> {
+        if !opts.diagnostics() {
+            let z = self.configured(opts)?;
+            let src = Source::new(reference, self.hdr, opts)?;
+            let dst = Source::new(candidate, self.hdr, opts)?;
+            if src.frame.size() != dst.frame.size() {
+                return Err(error(ErrorKind::DimensionMismatch));
+            }
+            if let Some(result) = z
+                .compute_cold_pulse(&src, &dst, opts.pulse())
+                .map_err(native)?
+            {
+                opts.checkpoint()?;
+                return Ok(ZenpsyEvaluation {
+                    result,
+                    map: Vec::new(),
+                    size: src.frame.size(),
+                });
+            }
+        }
         use how_far::{Complete, PhaseSpec, Total};
         let mut stages = Stages::new(
             opts.pulse(),

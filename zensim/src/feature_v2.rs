@@ -2566,6 +2566,98 @@ pub(crate) fn compute_folded_prefix_streaming_stoppable(
     Ok((res.into_features(), mo.finish()))
 }
 
+pub(crate) fn compute_folded_prefix_streaming_pulse(
+    source: &impl ImageSource,
+    distorted: &impl ImageSource,
+    max_pixels: Option<usize>,
+    parallel: bool,
+    scratch: &mut V2Scratch,
+    plan: Option<&crate::feature_plan::Plan>,
+    pulse: &dyn how_far::Pulse,
+) -> Result<(Vec<f64>, [f64; 3]), ZensimError> {
+    pulse.check()?;
+    crate::metric::validate_pair_dims(source, distorted)?;
+    crate::metric::check_within_max_pixels(source.width(), source.height(), max_pixels)?;
+    let toggles = match plan {
+        Some(p) => p.toggles(),
+        None => V2NewFeatureToggles {
+            v1_pools: V1PoolsMode::Peaks,
+            v1_only: true,
+            ..V2NewFeatureToggles::default()
+        },
+    };
+    let padded = source.width() < crate::metric::MIN_PYRAMID_DIM
+        || source.height() < crate::metric::MIN_PYRAMID_DIM;
+    let ch = if padded {
+        source.height().max(crate::metric::MIN_PYRAMID_DIM)
+    } else {
+        source.height()
+    };
+    let mut sh = ch;
+    let mut strips = 0usize;
+    for _ in 0..crate::NUM_SCALES {
+        strips += sh.div_ceil(STRIP_ROWS);
+        sh = toggles.formula_revision.pyramid_half(sh);
+    }
+    crate::progress::stage(pulse, "pyramid strips", strips as u64, |p| {
+        let latched = crate::progress::Latched::new(p);
+        enough::Stop::check(&latched)?;
+        if padded {
+            let padded_src = crate::metric::reflect_pad_to_min(source);
+            let padded_dst = crate::metric::reflect_pad_to_min(distorted);
+            let mut mo = MeanOffsetRows::at_revision(
+                padded_src.width(),
+                padded_src.height(),
+                toggles.formula_revision,
+            );
+            let res = foldapp_streaming_walk(
+                &padded_src,
+                &padded_dst,
+                parallel,
+                toggles,
+                crate::feature_v2_stream::FrontEnd::Sdr,
+                scratch,
+                FoldWalkExtras {
+                    stop: if p.live().is_some() {
+                        Some(&latched)
+                    } else {
+                        None
+                    },
+                    pulse: Some(&latched),
+                    compute: plan.map(|p| p.compute),
+                    mean_offset: Some(&mut mo),
+                    ref_planes: None,
+                },
+            );
+            enough::Stop::check(&latched)?;
+            return Ok((res.into_features(), mo.finish()));
+        }
+        let mut mo =
+            MeanOffsetRows::at_revision(source.width(), source.height(), toggles.formula_revision);
+        let res = foldapp_streaming_walk(
+            source,
+            distorted,
+            parallel,
+            toggles,
+            crate::feature_v2_stream::FrontEnd::Sdr,
+            scratch,
+            FoldWalkExtras {
+                stop: if p.live().is_some() {
+                    Some(&latched)
+                } else {
+                    None
+                },
+                pulse: Some(&latched),
+                compute: plan.map(|p| p.compute),
+                mean_offset: Some(&mut mo),
+                ref_planes: None,
+            },
+        );
+        enough::Stop::check(&latched)?;
+        Ok((res.into_features(), mo.finish()))
+    })
+}
+
 /// Declared-HDR form of [`compute_folded_prefix_streaming_stoppable`]
 /// (HDR_PLAN chunk 2): pixel values map to absolute display light per
 /// `encoding` (PQ / HLG display model, or already-linear cd/m²), then

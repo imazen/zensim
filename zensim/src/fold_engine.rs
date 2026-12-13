@@ -110,6 +110,49 @@ pub(crate) fn compute_fold_backed_stoppable(
     ))
 }
 
+pub(crate) fn compute_fold_backed_pulse(
+    source: &impl ImageSource,
+    distorted: &impl ImageSource,
+    config: &ZensimConfig,
+    weights: &[f64],
+    scratch: &mut V2Scratch,
+    plan: Option<&crate::feature_plan::Plan>,
+    pulse: &dyn how_far::Pulse,
+) -> Result<ZensimResult, ZensimError> {
+    let (mut features, mean_offset) = crate::feature_v2::compute_folded_prefix_streaming_pulse(
+        source,
+        distorted,
+        None,
+        config.allow_multithreading,
+        scratch,
+        plan,
+        pulse,
+    )?;
+    if let Some(p) = plan {
+        p.check_emit_covered(features.len())
+            .map_err(|_| crate::ZensimError::ModelLoadFailed {
+                reason: "bake plan emits features the fold walk did not materialize",
+            })?;
+    } else if features.len() < v1_feature_width(config) {
+        return Err(crate::ZensimError::ModelForwardFailed {
+            reason: "fold walk emitted fewer features than the config's v1 width",
+        });
+    }
+    let keep = plan
+        .map_or(0, |p| p.walk_width())
+        .max(v1_feature_width(config));
+    features.resize(keep, 0.0);
+    let (score, raw_distance) =
+        crate::metric::score_v1_layout_features(&mut features, weights, config, config.num_scales);
+    Ok(ZensimResult::new(
+        score,
+        raw_distance,
+        features,
+        crate::profile::ZensimProfile::codec_target(),
+        mean_offset,
+    ))
+}
+
 /// Fold-backed replacement for
 /// [`crate::streaming::compute_zensim_streaming_with_ref`] — the M1
 /// precompute-once / compare-many shape, on the fold.

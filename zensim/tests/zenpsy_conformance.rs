@@ -6,7 +6,7 @@ use zenpsy_testkit::{
     pulse,
 };
 use zensim::{
-    ZensimProfile,
+    Zensim, ZensimProfile,
     zenpsy::{MAP_KEY, SCORE_KEY, ZenpsyMetric},
 };
 fn profile() -> MetricProfile {
@@ -90,13 +90,95 @@ fn zensim_resource_plan_distinguishes_profiles_maps_and_hdr() {
     // HDR metric refuses SDR RGB8 pre-allocation.
     let hdr = ZenpsyMetric::new(ZensimProfile::B).with_hdr(zensim::HdrEncoding::Linear);
     assert_eq!(
-        plan_prepare(&hdr, &ResourceQuery::new(spec))
+        plan_prepare(&hdr, &ResourceQuery::new(spec.clone()))
             .err()
             .unwrap()
             .error()
             .kind(),
         ErrorKind::UnsupportedInput
     );
+
+    // Cold score-only B streams without building the warm reference pyramid.
+    let b_serial = ZenpsyMetric::from(Zensim::new(ZensimProfile::B).with_parallel(false));
+    let b_cold_ser = plan_score(&b_serial, &ResourceQuery::new(spec.clone())).unwrap();
+    let b_prep_ser = plan_prepare(&b_serial, &ResourceQuery::new(spec.clone())).unwrap();
+    assert!(
+        b_cold_ser.eval_scratch().host().estimate_bytes().unwrap()
+            < b_prep_ser.retained().host().estimate_bytes().unwrap(),
+        "serial cold B streaming should predict less scratch than full retained reference pyramid"
+    );
+
+    // Parallel factory predicts higher working memory above PARALLEL_MIN_PIXELS than serial.
+    #[cfg(feature = "threads")]
+    {
+        let big = FrameSpec::packed(512, 384, formats::RGB8_SRGB.clone());
+        let a_par = ZenpsyMetric::new(ZensimProfile::A);
+        let a_ser = ZenpsyMetric::from(Zensim::new(ZensimProfile::A).with_parallel(false));
+        let p_par = plan_score(&a_par, &ResourceQuery::new(big.clone())).unwrap();
+        let p_ser = plan_score(&a_ser, &ResourceQuery::new(big)).unwrap();
+        assert!(
+            p_par.eval_scratch().host().upper_bound_bytes().unwrap()
+                > p_ser.eval_scratch().host().upper_bound_bytes().unwrap(),
+            "parallel Profile A above threshold should bound higher scratch than serial"
+        );
+    }
+}
+
+#[test]
+fn cold_warm_and_serial_parallel_scores_are_bit_exact() {
+    use zenpsy_api::{EvalOpts, Metric, PrepareReference, WarmReference};
+    use zenpsy_testkit::fixtures;
+
+    // 256x256 = 65_536 px > PARALLEL_MIN_PIXELS (36_864), exercising both
+    // native cold streaming and parallel Rayon strip/fold paths.
+    let r = fixtures::rgb8(256, 256, 7, false).unwrap();
+    let d = fixtures::rgb8(256, 256, 7, true).unwrap();
+
+    for profile in [ZensimProfile::B, ZensimProfile::A] {
+        let mut ser = ZenpsyMetric::from(Zensim::new(profile).with_parallel(false));
+        let mut par = ZenpsyMetric::new(profile);
+
+        let cold_ser = ser
+            .evaluate(&r.view(), &d.view(), EvalOpts::new())
+            .unwrap()
+            .result
+            .score();
+        let cold_par = par
+            .evaluate(&r.view(), &d.view(), EvalOpts::new())
+            .unwrap()
+            .result
+            .score();
+        let warm_ser = ser
+            .warm_reference(&r.view(), EvalOpts::new())
+            .unwrap()
+            .evaluate(&d.view(), EvalOpts::new())
+            .unwrap()
+            .result
+            .score();
+        let warm_par = par
+            .warm_reference(&r.view(), EvalOpts::new())
+            .unwrap()
+            .evaluate(&d.view(), EvalOpts::new())
+            .unwrap()
+            .result
+            .score();
+
+        assert_eq!(
+            cold_ser.to_bits(),
+            cold_par.to_bits(),
+            "{profile:?}: cold serial vs cold parallel score drifted ({cold_ser} vs {cold_par})"
+        );
+        assert_eq!(
+            cold_ser.to_bits(),
+            warm_ser.to_bits(),
+            "{profile:?}: cold serial vs warm serial score drifted ({cold_ser} vs {warm_ser})"
+        );
+        assert_eq!(
+            cold_ser.to_bits(),
+            warm_par.to_bits(),
+            "{profile:?}: cold serial vs warm parallel score drifted ({cold_ser} vs {warm_par})"
+        );
+    }
 }
 #[test]
 fn b_pulse_all_checkpoints_preserve_both_stop_reasons() {
