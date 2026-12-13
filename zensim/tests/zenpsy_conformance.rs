@@ -35,18 +35,26 @@ fn b_metric_prepared_regions_contract() {
         &metric,
         &p.clone().with_min_size((8, 8)),
     ));
-    assert_conformance(check_erased_resource_plan(metric, &p));
+    assert_conformance(check_erased_resource_plan(
+        &zenpsy_api::Erased::new(metric),
+        &p,
+    ));
 
     let metric_a = ZenpsyMetric::new(ZensimProfile::A);
     assert_conformance(check_resource_plan(&metric_a, &p));
     assert_conformance(check_prepared_resource_plan(&metric_a, &p));
-    assert_conformance(check_erased_resource_plan(metric_a, &p));
+    assert_conformance(check_erased_resource_plan(
+        &zenpsy_api::Erased::new(metric_a),
+        &p,
+    ));
 }
 
 #[test]
 fn zensim_resource_plan_distinguishes_profiles_maps_and_hdr() {
     use zenpsy_api::zenpixels::formats;
-    use zenpsy_api::{ErrorKind, FrameSpec, ResourceQuery, plan_prepare, plan_score};
+    use zenpsy_api::{
+        ErrorKind, FrameSpec, OutputDelivery, ResourceQuery, plan_prepare, plan_score,
+    };
 
     let spec = FrameSpec::packed(256, 192, formats::RGB8_SRGB.clone());
     let a = ZenpsyMetric::new(ZensimProfile::A);
@@ -55,8 +63,12 @@ fn zensim_resource_plan_distinguishes_profiles_maps_and_hdr() {
     let pa = plan_score(&a, &ResourceQuery::new(spec.clone())).unwrap();
     let pb = plan_score(&b, &ResourceQuery::new(spec.clone())).unwrap();
     assert!(
-        pa.operation_peak().host().estimate_bytes().unwrap()
-            > pb.operation_peak().host().estimate_bytes().unwrap(),
+        pa.total_host_bytes_for_concurrency(1)
+            .estimate_bytes()
+            .unwrap()
+            > pb.total_host_bytes_for_concurrency(1)
+                .estimate_bytes()
+                .unwrap(),
         "Profile A should predict a larger working footprint than lightweight Profile B"
     );
 
@@ -65,7 +77,7 @@ fn zensim_resource_plan_distinguishes_profiles_maps_and_hdr() {
         &b,
         &ResourceQuery::new(spec.clone())
             .with_map(MAP_KEY)
-            .with_lending(),
+            .with_delivery(OutputDelivery::Lending),
     )
     .unwrap();
     assert!(
