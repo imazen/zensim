@@ -1,7 +1,9 @@
 #![cfg(feature = "zenpsy")]
 use zenpsy_api::zenpixels::PixelRect;
 use zenpsy_testkit::{
-    MetricProfile, assert_conformance, check_metric, check_prepared, check_regions, pulse,
+    MetricProfile, assert_conformance, check_erased_resource_plan, check_metric, check_prepared,
+    check_prepared_resource_plan, check_region_resource_plan, check_regions, check_resource_plan,
+    pulse,
 };
 use zensim::{
     ZensimProfile,
@@ -23,7 +25,66 @@ fn b_metric_prepared_regions_contract() {
     assert_conformance(check_metric(&mut metric, &p));
     assert_conformance(check_prepared(&mut metric, &p));
     // The full-frame B minimum is one pixel; parent-cache regions require 8x8.
-    assert_conformance(check_regions(&metric, &p.with_min_size((8, 8))));
+    assert_conformance(check_regions(&metric, &p.clone().with_min_size((8, 8))));
+
+    // Resource planning conformance for Profile B (cold, prepared, region, erased)
+    // and Profile A (cold, prepared, erased).
+    assert_conformance(check_resource_plan(&metric, &p));
+    assert_conformance(check_prepared_resource_plan(&metric, &p));
+    assert_conformance(check_region_resource_plan(
+        &metric,
+        &p.clone().with_min_size((8, 8)),
+    ));
+    assert_conformance(check_erased_resource_plan(metric, &p));
+
+    let metric_a = ZenpsyMetric::new(ZensimProfile::A);
+    assert_conformance(check_resource_plan(&metric_a, &p));
+    assert_conformance(check_prepared_resource_plan(&metric_a, &p));
+    assert_conformance(check_erased_resource_plan(metric_a, &p));
+}
+
+#[test]
+fn zensim_resource_plan_distinguishes_profiles_maps_and_hdr() {
+    use zenpsy_api::zenpixels::formats;
+    use zenpsy_api::{ErrorKind, FrameSpec, ResourceQuery, plan_prepare, plan_score};
+
+    let spec = FrameSpec::packed(256, 192, formats::RGB8_SRGB.clone());
+    let a = ZenpsyMetric::new(ZensimProfile::A);
+    let b = ZenpsyMetric::new(ZensimProfile::B);
+
+    let pa = plan_score(&a, &ResourceQuery::new(spec.clone())).unwrap();
+    let pb = plan_score(&b, &ResourceQuery::new(spec.clone())).unwrap();
+    assert!(
+        pa.operation_peak().host().estimate_bytes().unwrap()
+            > pb.operation_peak().host().estimate_bytes().unwrap(),
+        "Profile A should predict a larger working footprint than lightweight Profile B"
+    );
+
+    let pb_map = plan_score(&b, &ResourceQuery::new(spec.clone()).with_map(MAP_KEY)).unwrap();
+    let pb_lend = plan_score(
+        &b,
+        &ResourceQuery::new(spec.clone())
+            .with_map(MAP_KEY)
+            .with_lending(),
+    )
+    .unwrap();
+    assert!(
+        pb_map.eval_scratch().host().estimate_bytes().unwrap()
+            > pb.eval_scratch().host().estimate_bytes().unwrap()
+    );
+    assert_eq!(pb_map.output().host().estimate_bytes(), Some(256 * 192 * 4));
+    assert_eq!(pb_lend.output().host().estimate_bytes(), Some(0));
+
+    // HDR metric refuses SDR RGB8 pre-allocation.
+    let hdr = ZenpsyMetric::new(ZensimProfile::B).with_hdr(zensim::HdrEncoding::Linear);
+    assert_eq!(
+        plan_prepare(&hdr, &ResourceQuery::new(spec))
+            .err()
+            .unwrap()
+            .error()
+            .kind(),
+        ErrorKind::UnsupportedInput
+    );
 }
 #[test]
 fn b_pulse_all_checkpoints_preserve_both_stop_reasons() {
