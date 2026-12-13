@@ -110,6 +110,7 @@ pub(crate) fn compute_fold_backed_stoppable(
     ))
 }
 
+#[cfg(feature = "zenpsy")]
 pub(crate) fn compute_fold_backed_pulse(
     source: &impl ImageSource,
     distorted: &impl ImageSource,

@@ -1107,6 +1107,7 @@ impl Zensim {
     /// Cold one-shot streaming score with `how_far::Pulse` progress/cancellation.
     /// Returns `Ok(None)` when the caller should fall back to warm preparation
     /// (e.g., HDR Profile A).
+    #[cfg(feature = "zenpsy")]
     pub(crate) fn compute_cold_pulse(
         &self,
         source: &impl ImageSource,

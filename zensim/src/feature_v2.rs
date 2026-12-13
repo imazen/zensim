@@ -2566,6 +2566,7 @@ pub(crate) fn compute_folded_prefix_streaming_stoppable(
     Ok((res.into_features(), mo.finish()))
 }
 
+#[cfg(feature = "zenpsy")]
 pub(crate) fn compute_folded_prefix_streaming_pulse(
     source: &impl ImageSource,
     distorted: &impl ImageSource,
