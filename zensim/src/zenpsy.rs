@@ -454,6 +454,8 @@ fn cost_profile_for(profile: ZensimProfile) -> MetricResult<&'static MetricCostP
     match profile {
         ZensimProfile::B => Ok(&PROFILE_B_COST),
         ZensimProfile::A => Ok(&PROFILE_A_COST),
+        #[allow(unreachable_patterns)]
+        _ => Err(error(ErrorKind::UnsupportedRequest)),
     }
 }
 
