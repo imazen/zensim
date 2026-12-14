@@ -15,6 +15,7 @@ concurrency:
 jobs:
   fmt:
     name: Format
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -51,6 +52,7 @@ jobs:
 
   clippy:
     name: Clippy (${{ matrix.models.name }})
+    if: github.repository_owner == 'imazen'
     strategy:
       matrix:
         models:
@@ -68,6 +70,7 @@ jobs:
 
   fixtures:
     name: Classification fixtures
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -83,6 +86,7 @@ jobs:
 
   test:
     name: Test (${{ matrix.os }}, ${{ matrix.models.name }})
+    if: github.repository_owner == 'imazen'
     needs: fixtures
     runs-on: ${{ matrix.os }}
     strategy:
@@ -111,6 +115,7 @@ jobs:
 
   test-all-features:
     name: Test all features
+    if: github.repository_owner == 'imazen'
     needs: fixtures
     runs-on: ubuntu-latest
     steps:
@@ -125,6 +130,7 @@ jobs:
 
   i686:
     name: Test (i686-unknown-linux-gnu)
+    if: github.repository_owner == 'imazen'
     needs: fixtures
     runs-on: ubuntu-latest
     steps:
@@ -144,6 +150,7 @@ jobs:
 
   feature-matrix:
     name: Feature permutations
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -187,6 +194,7 @@ jobs:
 
   corpus-tests:
     name: Corpus ICC tests
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     env:
       REGRESS_REFERENCE_URL: https://imageflow-resources.s3.amazonaws.com/test_inputs
@@ -198,6 +206,7 @@ jobs:
 
   wasm:
     name: WASM SIMD128 (profile golden scores)
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -214,6 +223,7 @@ jobs:
 
   msrv:
     name: MSRV
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

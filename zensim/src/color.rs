@@ -18,12 +18,14 @@ use archmage::magetypes;
 #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
 use core::arch::x86_64::{__m512, __m512i};
 use magetypes::simd::backends::F32x8Convert;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use magetypes::simd::backends::F32x16Convert;
 #[cfg(target_arch = "x86_64")]
 use magetypes::simd::f32x8;
 use magetypes::simd::generic::f32x8 as GenericF32x8;
 #[cfg(target_arch = "x86_64")]
 use magetypes::simd::generic::f32x16;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use magetypes::simd::generic::f32x16 as GenericF32x16;
 
 // Opsin absorbance matrix (from jpegli/ssimulacra2).
@@ -394,6 +396,7 @@ fn linear_xyb_canon_body<const CLAMP: bool>(
 /// definition every fused tier runs — on v3 and NEON `f32x16` decomposes
 /// into two/four fused-FMA ops per lane, which is per-lane identical to one
 /// fused `mul_add` each. Only x86_64 builds one: i686, wasm32 and aarch64 NEON run the scalar canonical body.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 struct CanonChunk<T: F32x16Convert> {
     token: T,
     /// Revision 7's cube root ([`crate::det_math::cbrt_newton_x16`]).
@@ -410,6 +413,7 @@ struct CanonChunk<T: F32x16Convert> {
     b_bias: GenericF32x16<T>,
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 impl<T: F32x16Convert> CanonChunk<T> {
     /// `cbrt7` selects revision 7's cube root in [`Self::opsin_positive`].
     #[inline(always)]

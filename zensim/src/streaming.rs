@@ -28,7 +28,7 @@ use how_far::ProgressExt;
 #[cfg(feature = "threads")]
 use rayon::prelude::*;
 #[cfg(all(feature = "threads", not(target_arch = "wasm32")))]
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 /// Inner strip height: rows of useful output per strip (must be even for 2x downscale).
 ///
@@ -411,14 +411,23 @@ fn dealloc_planes(p1: [Vec<f32>; 3], p2: Option<[Vec<f32>; 3]>) {
         drop(p2);
         return;
     }
-    let mut guard = DEALLOC_THREAD.lock().unwrap();
+    spawn_dealloc_thread(&DEALLOC_THREAD, move || {
+        drop(p1);
+        drop(p2);
+    });
+}
+
+#[cfg(all(feature = "threads", not(target_arch = "wasm32")))]
+fn spawn_dealloc_thread(
+    thread: &Mutex<Option<std::thread::JoinHandle<()>>>,
+    dealloc: impl FnOnce() + Send + 'static,
+) {
+    // A spawn panic leaves an empty slot after the previous worker was joined.
+    let mut guard = thread.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(prev) = guard.take() {
         let _ = prev.join();
     }
-    *guard = Some(std::thread::spawn(move || {
-        drop(p1);
-        drop(p2);
-    }));
+    *guard = Some(std::thread::spawn(dealloc));
 }
 
 // Browser Rayon workers execute compute kernels, but std::thread::spawn is
@@ -3743,6 +3752,28 @@ mod tests {
                 assert_ne!(thread0, thread1);
             });
         }
+    }
+
+    #[cfg(all(feature = "threads", not(target_arch = "wasm32")))]
+    #[test]
+    fn dealloc_thread_recovers_after_unwind() {
+        let thread = Mutex::new(None);
+        let panic = std::panic::catch_unwind(|| {
+            let _guard = thread.lock().unwrap();
+            panic!("simulated deallocation thread spawn failure");
+        });
+        assert!(panic.is_err());
+        assert!(thread.is_poisoned());
+
+        let (send, receive) = std::sync::mpsc::channel();
+        spawn_dealloc_thread(&thread, move || send.send(()).unwrap());
+        thread
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(receive.try_recv(), Ok(()));
     }
 
     #[test]
