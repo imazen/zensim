@@ -18,8 +18,14 @@ use zenpsy_api::{self as api, *};
 pub const SCORE_KEY: &str = "zensim";
 /// Native blended per-pixel error, with the default diffmap options.
 pub const MAP_KEY: &str = "zensim.diffmap";
-static SCORE: ScoreSpec = ScoreSpec::new(SCORE_KEY, Direction::Higher).with_perfect(100.0);
-static MAP: ScoreSpec = ScoreSpec::new(MAP_KEY, Direction::Lower).with_perfect(0.0);
+static SCORE: ScoreSpec = ScoreSpec::new(SCORE_KEY, Direction::Higher)
+    .with_perfect(100.0)
+    .with_scale(ScoreScale::Psychophysical);
+static MAP: ScoreSpec = ScoreSpec::new(MAP_KEY, Direction::Lower)
+    .with_perfect(0.0)
+    .with_scale(ScoreScale::LinearEnergy)
+    .with_map_normalization(MapNormalization::Density)
+    .with_spatial_pooling(SpatialPooling::Mean);
 
 fn error(kind: ErrorKind) -> api::whereat::At<MetricError> {
     api::whereat::at(MetricError::new(kind).with_metric("zensim"))
@@ -1528,6 +1534,12 @@ impl ZenpsyReference {
 }
 impl WarmReference for ZenpsyReference {
     type Output = ZenpsyEvaluation;
+    fn score_specs(&self) -> &[ScoreSpec] {
+        core::slice::from_ref(&SCORE)
+    }
+    fn map_specs(&self) -> &[ScoreSpec] {
+        core::slice::from_ref(&MAP)
+    }
     fn is_deterministic(&self) -> bool {
         true
     }
@@ -1698,6 +1710,12 @@ impl ZenpsyRegion<'_> {
 }
 impl WarmReference for ZenpsyRegion<'_> {
     type Output = ZenpsyEvaluation;
+    fn score_specs(&self) -> &[ScoreSpec] {
+        core::slice::from_ref(&SCORE)
+    }
+    fn map_specs(&self) -> &[ScoreSpec] {
+        core::slice::from_ref(&MAP)
+    }
     fn is_deterministic(&self) -> bool {
         true
     }

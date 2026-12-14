@@ -1,9 +1,9 @@
 #![cfg(feature = "zenpsy")]
 use zenpsy_api::zenpixels::PixelRect;
 use zenpsy_testkit::{
-    MetricProfile, assert_conformance, check_erased_resource_plan, check_metric, check_prepared,
-    check_prepared_resource_plan, check_region_resource_plan, check_regions, check_resource_plan,
-    pulse,
+    MetricProfile, assert_conformance, check_erased_resource_plan, check_map_semantics,
+    check_metric, check_prepared, check_prepared_resource_plan, check_region_resource_plan,
+    check_regions, check_resource_plan, pulse,
 };
 use zensim::{
     Zensim, ZensimProfile,
@@ -23,6 +23,7 @@ fn b_metric_prepared_regions_contract() {
     let mut metric = ZenpsyMetric::new(ZensimProfile::B);
     let p = profile();
     assert_conformance(check_metric(&mut metric, &p));
+    assert_conformance(check_map_semantics(&mut metric, &p));
     assert_conformance(check_prepared(&mut metric, &p));
     // The full-frame B minimum is one pixel; parent-cache regions require 8x8.
     assert_conformance(check_regions(&metric, &p.clone().with_min_size((8, 8))));
@@ -40,7 +41,8 @@ fn b_metric_prepared_regions_contract() {
         &p,
     ));
 
-    let metric_a = ZenpsyMetric::new(ZensimProfile::A);
+    let mut metric_a = ZenpsyMetric::new(ZensimProfile::A);
+    assert_conformance(check_map_semantics(&mut metric_a, &p));
     assert_conformance(check_resource_plan(&metric_a, &p));
     assert_conformance(check_prepared_resource_plan(&metric_a, &p));
     assert_conformance(check_erased_resource_plan(
@@ -408,4 +410,72 @@ fn nonreporting_pulses_never_plan_and_keep_one_shot_stop_reasons() {
             }
         }
     }
+}
+
+#[test]
+fn zensim_declares_score_scale_and_density_map_semantics() {
+    use zenpsy_api::{
+        Direction, EvalOpts, Evaluation, MapNormalization, Metric, ScoreScale, SpatialPooling,
+        prepare_reference,
+    };
+    use zenpsy_testkit::fixtures;
+
+    for profile in [ZensimProfile::B, ZensimProfile::A] {
+        let m = ZenpsyMetric::new(profile);
+        let scores = m.score_specs();
+        assert_eq!(scores.len(), 1);
+        assert_eq!(scores[0].key(), SCORE_KEY);
+        assert_eq!(scores[0].direction(), Direction::Higher);
+        assert_eq!(scores[0].perfect(), Some(100.0));
+        assert_eq!(scores[0].scale(), ScoreScale::Psychophysical);
+
+        let maps = m.map_specs();
+        assert_eq!(maps.len(), 1);
+        assert_eq!(maps[0].key(), MAP_KEY);
+        assert_eq!(maps[0].direction(), Direction::Lower);
+        assert_eq!(maps[0].perfect(), Some(0.0));
+        assert_eq!(maps[0].scale(), ScoreScale::LinearEnergy);
+        assert_eq!(maps[0].map_normalization(), MapNormalization::Density);
+        assert_eq!(maps[0].spatial_pooling(), SpatialPooling::Mean);
+        assert_eq!(m.primary_map_key(), Some(MAP_KEY));
+        assert_eq!(m.min_size(), Some((1, 1)));
+
+        let r = fixtures::rgb8(32, 32, 0, false).unwrap();
+        let d = fixtures::rgb8(32, 32, 0, true).unwrap();
+        let mut prepared = prepare_reference(&m, &r.view(), EvalOpts::new()).unwrap();
+        assert_eq!(prepared.score_specs(), scores);
+        assert_eq!(prepared.map_specs(), maps);
+
+        if profile == ZensimProfile::B {
+            let reg = prepared
+                .prepare_region(PixelRect::new(0, 0, 16, 16), EvalOpts::new())
+                .unwrap();
+            assert_eq!(reg.score_specs(), scores);
+            assert_eq!(reg.map_specs(), maps);
+        }
+
+        let eval = prepared
+            .score(&d.view(), EvalOpts::new().with_map(MAP_KEY))
+            .unwrap();
+        let map = eval.map(MAP_KEY).expect("zensim.diffmap");
+        let full = PixelRect::new(0, 0, 32, 32);
+        let mean_density = map.mean_rect_density(full).unwrap();
+        let raw_mean: f64 = (0..32u32)
+            .flat_map(|y| map.f32_row(y).unwrap().iter().copied())
+            .map(f64::from)
+            .sum::<f64>()
+            / (32.0 * 32.0);
+        let rel = (mean_density - raw_mean).abs() / raw_mean.abs().max(1e-6);
+        assert!(
+            rel < 1e-6,
+            "Density full-frame mean_rect_density {mean_density} vs raw mean {raw_mean}"
+        );
+    }
+
+    let sdr = Zensim::new(ZensimProfile::B);
+    assert_eq!(sdr.score_specs()[0].scale(), ScoreScale::Psychophysical);
+    assert_eq!(
+        sdr.map_specs()[0].map_normalization(),
+        MapNormalization::Density
+    );
 }
