@@ -357,6 +357,7 @@ pub(crate) fn cbrt_newton_f32(x: f32) -> f32 {
 /// after its `max(0)`): `|x|` is `x` and the sign bit is clear, so the absolute
 /// value and the sign restore are dropped and every lane has
 /// [`cbrt_newton_x16`]'s bits; `+0` still returns itself.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
 #[inline(always)]
 pub(crate) fn cbrt_newton_nonneg_x16<T: magetypes::simd::backends::F32x16Convert>(
     token: T,
