@@ -105,7 +105,7 @@ pub(crate) fn compute_fold_backed_stoppable(
         features,
         // Placeholder profile tag, matching `combine_scores` — every
         // `Zensim::compute*` caller overrides it via `with_profile`.
-        crate::profile::ZensimProfile::codec_target(),
+        crate::profile::ZensimProfile::A,
         mean_offset,
     ))
 }
@@ -149,7 +149,7 @@ pub(crate) fn compute_fold_backed_pulse(
         score,
         raw_distance,
         features,
-        crate::profile::ZensimProfile::codec_target(),
+        crate::profile::ZensimProfile::A,
         mean_offset,
     ))
 }
@@ -203,7 +203,7 @@ pub(crate) fn compute_fold_backed_with_ref_pulse(
         score,
         raw_distance,
         features,
-        crate::profile::ZensimProfile::codec_target(),
+        crate::profile::ZensimProfile::A,
         mean_offset,
     )))
 }

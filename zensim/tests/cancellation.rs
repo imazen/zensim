@@ -65,7 +65,8 @@ fn test_pair() -> (Vec<[u8; 3]>, Vec<[u8; 3]>, usize, usize) {
 #[test]
 fn pre_cancelled_token_rejects_compute() {
     let (src, dst, w, h) = test_pair();
-    for profile in [ZensimProfile::latest(), ZensimProfile::codec_target()] {
+    {
+        let profile = ZensimProfile::latest();
         let z = Zensim::new(profile).with_stop(CountingStop::new(0));
         let err = z
             .compute(&RgbSlice::new(&src, w, h), &RgbSlice::new(&dst, w, h))
@@ -85,7 +86,8 @@ fn pre_cancelled_token_rejects_compute() {
 #[test]
 fn cancellation_interrupts_mid_walk() {
     let (src, dst, w, h) = test_pair();
-    for profile in [ZensimProfile::latest(), ZensimProfile::codec_target()] {
+    {
+        let profile = ZensimProfile::latest();
         // Serial mode so checkpoint counts are deterministic.
         let baseline_stop = CountingStop::new(usize::MAX);
         let z = Zensim::new(profile)
@@ -121,7 +123,8 @@ fn cancellation_interrupts_mid_walk() {
 #[test]
 fn never_tripping_token_scores_identically() {
     let (src, dst, w, h) = test_pair();
-    for profile in [ZensimProfile::latest(), ZensimProfile::codec_target()] {
+    {
+        let profile = ZensimProfile::latest();
         let plain = Zensim::new(profile).with_parallel(false);
         let stopped = Zensim::new(profile)
             .with_parallel(false)
@@ -143,7 +146,8 @@ fn never_tripping_token_scores_identically() {
 #[test]
 fn unstoppable_is_stored_as_no_op() {
     let (src, dst, w, h) = test_pair();
-    for profile in [ZensimProfile::latest(), ZensimProfile::codec_target()] {
+    {
+        let profile = ZensimProfile::latest();
         let z = Zensim::new(profile).with_stop(Unstoppable);
         let r = z.compute(&RgbSlice::new(&src, w, h), &RgbSlice::new(&dst, w, h));
         assert!(r.is_ok(), "{profile}: Unstoppable must never cancel: {r:?}");
@@ -153,7 +157,8 @@ fn unstoppable_is_stored_as_no_op() {
 #[test]
 fn with_ref_entry_is_cancellable() {
     let (src, dst, w, h) = test_pair();
-    for profile in [ZensimProfile::latest(), ZensimProfile::codec_target()] {
+    {
+        let profile = ZensimProfile::latest();
         let z = Zensim::new(profile);
         let pre = z.precompute_reference(&RgbSlice::new(&src, w, h)).unwrap();
         let z = z.with_stop(CountingStop::new(0));
@@ -170,7 +175,8 @@ fn with_ref_entry_is_cancellable() {
 #[test]
 fn diffmap_entry_is_cancellable() {
     let (src, dst, w, h) = test_pair();
-    for profile in [ZensimProfile::latest(), ZensimProfile::codec_target()] {
+    {
+        let profile = ZensimProfile::latest();
         let z = Zensim::new(profile);
         let pre = z.precompute_reference(&RgbSlice::new(&src, w, h)).unwrap();
         let z = z.with_stop(CountingStop::new(0));
@@ -194,7 +200,8 @@ fn cancellation_interrupts_cached_default_mid_walk() {
     let (src, dst, w, h) = test_pair();
     let s = RgbSlice::new(&src, w, h);
     let d = RgbSlice::new(&dst, w, h);
-    for profile in [ZensimProfile::latest(), ZensimProfile::codec_target()] {
+    {
+        let profile = ZensimProfile::latest();
         let base = Zensim::new(profile).with_parallel(false);
         let reference = base.precompute_reference(&s).unwrap();
         let baseline = CountingStop::new(usize::MAX);

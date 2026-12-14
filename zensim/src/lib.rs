@@ -117,7 +117,7 @@
 //! ```
 //! use zensim::{Zensim, ZensimProfile, RgbaSlice};
 //! # let (src_rgba, dst_rgba) = (vec![[0u8; 4]; 64], vec![[0u8; 4]; 64]);
-//! let z = Zensim::new(ZensimProfile::codec_target());
+//! let z = Zensim::new(ZensimProfile::latest());
 //! let source = RgbaSlice::new(&src_rgba, 8, 8);
 //! let distorted = RgbaSlice::new(&dst_rgba, 8, 8);
 //! let result = z.compute(&source, &distorted)?;
@@ -134,7 +134,7 @@
 //!
 //! let source = ZenpixelsSource::try_from_view(&pixel_slice)?;
 //! let distorted = ZenpixelsSource::try_from_view(&other_slice)?;
-//! let result = Zensim::new(ZensimProfile::codec_target()).compute(&source, &distorted)?;
+//! let result = Zensim::new(ZensimProfile::latest()).compute(&source, &distorted)?;
 //! ```
 //!
 //! Supported: Rgb8, Rgba8, Bgra8, Rgbx8, Bgrx8, Rgba16, RgbaF32 (sRGB/BT.709/linear).
@@ -170,9 +170,6 @@
 //! - [`ZensimProfile::A`] ([`ZensimProfile::latest`]): a monotone
 //!   MLP over revision-7 features plus a calibrated output spline. Severe
 //!   damage can score below 0 (the spline extrapolates past its knots).
-//! - [`ZensimProfile::B`] ([`ZensimProfile::codec_target`]): ultra-fast
-//!   streaming 2-moment + luma-masked Haar chroma (`RefMoments2`, 288 features)
-//!   monotone MLP plus calibrated PCHIP output spline.
 //! - `PreviewV0_1` / `PreviewV0_2` (requires `legacy-models`)
 //!   (linear profiles): `100 - 18 × d^0.7` where `d` is the per-scale
 //!   weighted feature distance. Calibrated from 0–100 on 344k training
@@ -226,7 +223,6 @@ pub(crate) mod hf_gain_form;
 pub mod mapping;
 mod metric;
 pub(crate) mod mlp;
-pub(crate) mod moments2;
 mod pool;
 pub mod profile;
 pub(crate) mod score_math;

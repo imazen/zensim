@@ -1,7 +1,6 @@
-//! Paired interleaved `zenbench` speed comparison of `ZensimProfile::A` (`latest()`)
-//! vs `ZensimProfile::B` (`codec_target()`) across cold `compute`, warm
-//! `compute_with_ref_into` (`ZensimScratch` reuse), and warm
-//! `compute_with_ref_and_diffmap_linear_planar`.
+//! `zenbench` speed benchmarks for `ZensimProfile::A` (`latest()`)
+//! across cold `compute`, warm `compute_with_ref_into` (`ZensimScratch` reuse),
+//! and warm `compute_with_ref_and_diffmap_linear_planar`.
 
 use std::hint::black_box;
 use zensim::{DiffmapOptions, RgbSlice, Zensim, ZensimProfile, ZensimScratch};
@@ -65,20 +64,16 @@ fn bench_cold_compute(suite: &mut zenbench::Suite) {
         for &(tlabel, parallel) in &[("1T", false), ("MT", true)] {
             let gname = format!("cold_compute_{slabel}_{tlabel}");
             suite.group(&gname, |group| {
-                for &(pname, profile) in &[
-                    ("zensim-a", ZensimProfile::A),
-                    ("zensim-b", ZensimProfile::B),
-                ] {
-                    let (src, dst) = make_pair(w, h);
-                    let z = Zensim::new(profile).with_parallel(parallel);
-                    group.bench(pname, move |b| {
-                        b.iter(|| {
-                            let s = RgbSlice::new(black_box(&src), w, h);
-                            let d = RgbSlice::new(black_box(&dst), w, h);
-                            black_box(z.compute(&s, &d).unwrap().score())
-                        })
-                    });
-                }
+                let (pname, profile) = ("zensim-a", ZensimProfile::A);
+                let (src, dst) = make_pair(w, h);
+                let z = Zensim::new(profile).with_parallel(parallel);
+                group.bench(pname, move |b| {
+                    b.iter(|| {
+                        let s = RgbSlice::new(black_box(&src), w, h);
+                        let d = RgbSlice::new(black_box(&dst), w, h);
+                        black_box(z.compute(&s, &d).unwrap().score())
+                    })
+                });
             });
         }
     }
@@ -89,27 +84,23 @@ fn bench_warm_ref_into(suite: &mut zenbench::Suite) {
         for &(tlabel, parallel) in &[("1T", false), ("MT", true)] {
             let gname = format!("warm_ref_into_{slabel}_{tlabel}");
             suite.group(&gname, |group| {
-                for &(pname, profile) in &[
-                    ("zensim-a", ZensimProfile::A),
-                    ("zensim-b", ZensimProfile::B),
-                ] {
-                    let (src, dst) = make_pair(w, h);
-                    let z = Zensim::new(profile).with_parallel(parallel);
-                    let pre = z.precompute_reference(&RgbSlice::new(&src, w, h)).unwrap();
-                    let mut scratch = ZensimScratch::new();
-                    z.compute_with_ref_into(&pre, &RgbSlice::new(&dst, w, h), &mut scratch)
-                        .unwrap();
-                    group.bench(pname, move |b| {
-                        b.iter(|| {
-                            let d = RgbSlice::new(black_box(&dst), w, h);
-                            black_box(
-                                z.compute_with_ref_into(&pre, &d, &mut scratch)
-                                    .unwrap()
-                                    .score(),
-                            )
-                        })
-                    });
-                }
+                let (pname, profile) = ("zensim-a", ZensimProfile::A);
+                let (src, dst) = make_pair(w, h);
+                let z = Zensim::new(profile).with_parallel(parallel);
+                let pre = z.precompute_reference(&RgbSlice::new(&src, w, h)).unwrap();
+                let mut scratch = ZensimScratch::new();
+                z.compute_with_ref_into(&pre, &RgbSlice::new(&dst, w, h), &mut scratch)
+                    .unwrap();
+                group.bench(pname, move |b| {
+                    b.iter(|| {
+                        let d = RgbSlice::new(black_box(&dst), w, h);
+                        black_box(
+                            z.compute_with_ref_into(&pre, &d, &mut scratch)
+                                .unwrap()
+                                .score(),
+                        )
+                    })
+                });
             });
         }
     }
@@ -124,42 +115,38 @@ fn bench_warm_diffmap_planar(suite: &mut zenbench::Suite) {
         for &(tlabel, parallel) in &[("1T", false), ("MT", true)] {
             let gname = format!("warm_diffmap_planar_{slabel}_{tlabel}");
             suite.group(&gname, |group| {
-                for &(pname, profile) in &[
-                    ("zensim-a", ZensimProfile::A),
-                    ("zensim-b", ZensimProfile::B),
-                ] {
-                    let (src, dst) = make_pair(w, h);
-                    let src_pl = make_planar(&src);
-                    let dst_pl = make_planar(&dst);
-                    let z = Zensim::new(profile).with_parallel(parallel);
-                    let pre = z
-                        .precompute_reference_linear_planar(
-                            [&src_pl[0], &src_pl[1], &src_pl[2]],
-                            w,
-                            h,
-                            w,
-                        )
-                        .unwrap();
-                    group.bench(pname, move |b| {
-                        b.iter(|| {
-                            let r = z
-                                .compute_with_ref_and_diffmap_linear_planar(
-                                    &pre,
-                                    [
-                                        black_box(&dst_pl[0]),
-                                        black_box(&dst_pl[1]),
-                                        black_box(&dst_pl[2]),
-                                    ],
-                                    w,
-                                    h,
-                                    w,
-                                    DiffmapOptions::default(),
-                                )
-                                .unwrap();
-                            black_box(r.score())
-                        })
-                    });
-                }
+                let (pname, profile) = ("zensim-a", ZensimProfile::A);
+                let (src, dst) = make_pair(w, h);
+                let src_pl = make_planar(&src);
+                let dst_pl = make_planar(&dst);
+                let z = Zensim::new(profile).with_parallel(parallel);
+                let pre = z
+                    .precompute_reference_linear_planar(
+                        [&src_pl[0], &src_pl[1], &src_pl[2]],
+                        w,
+                        h,
+                        w,
+                    )
+                    .unwrap();
+                group.bench(pname, move |b| {
+                    b.iter(|| {
+                        let r = z
+                            .compute_with_ref_and_diffmap_linear_planar(
+                                &pre,
+                                [
+                                    black_box(&dst_pl[0]),
+                                    black_box(&dst_pl[1]),
+                                    black_box(&dst_pl[2]),
+                                ],
+                                w,
+                                h,
+                                w,
+                                DiffmapOptions::default(),
+                            )
+                            .unwrap();
+                        black_box(r.score())
+                    })
+                });
             });
         }
     }

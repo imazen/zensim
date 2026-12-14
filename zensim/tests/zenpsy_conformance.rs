@@ -2,8 +2,7 @@
 use zenpsy_api::zenpixels::PixelRect;
 use zenpsy_testkit::{
     MetricProfile, assert_conformance, check_erased_resource_plan, check_map_semantics,
-    check_metric, check_prepared, check_prepared_resource_plan, check_region_resource_plan,
-    check_regions, check_resource_plan, pulse,
+    check_metric, check_prepared, check_prepared_resource_plan, check_resource_plan, pulse,
 };
 use zensim::{
     Zensim, ZensimProfile,
@@ -16,33 +15,14 @@ fn profile() -> MetricProfile {
         .with_primary_map(Some(MAP_KEY))
         .with_scalar_keys(&[SCORE_KEY])
         .with_max_threads(Some(true))
-        .with_regions(vec![PixelRect::new(56, 56, 8, 8)])
 }
 #[test]
-fn b_metric_prepared_regions_contract() {
-    let mut metric = ZenpsyMetric::new(ZensimProfile::B);
-    let p = profile();
-    assert_conformance(check_metric(&mut metric, &p));
-    assert_conformance(check_map_semantics(&mut metric, &p));
-    assert_conformance(check_prepared(&mut metric, &p));
-    // The full-frame B minimum is one pixel; parent-cache regions require 8x8.
-    assert_conformance(check_regions(&metric, &p.clone().with_min_size((8, 8))));
-
-    // Resource planning conformance for Profile B (cold, prepared, region, erased)
-    // and Profile A (cold, prepared, erased).
-    assert_conformance(check_resource_plan(&metric, &p));
-    assert_conformance(check_prepared_resource_plan(&metric, &p));
-    assert_conformance(check_region_resource_plan(
-        &metric,
-        &p.clone().with_min_size((8, 8)),
-    ));
-    assert_conformance(check_erased_resource_plan(
-        &zenpsy_api::Erased::new(metric),
-        &p,
-    ));
-
+fn a_metric_prepared_and_resource_plan_contract() {
     let mut metric_a = ZenpsyMetric::new(ZensimProfile::A);
+    let p = profile();
+    assert_conformance(check_metric(&mut metric_a, &p));
     assert_conformance(check_map_semantics(&mut metric_a, &p));
+    assert_conformance(check_prepared(&mut metric_a, &p));
     assert_conformance(check_resource_plan(&metric_a, &p));
     assert_conformance(check_prepared_resource_plan(&metric_a, &p));
     assert_conformance(check_erased_resource_plan(
@@ -52,7 +32,7 @@ fn b_metric_prepared_regions_contract() {
 }
 
 #[test]
-fn zensim_resource_plan_distinguishes_profiles_maps_and_hdr() {
+fn zensim_resource_plan_distinguishes_maps_delivery_and_hdr() {
     use zenpsy_api::zenpixels::formats;
     use zenpsy_api::{
         ErrorKind, FrameSpec, OutputDelivery, ResourceQuery, plan_prepare, plan_score,
@@ -60,42 +40,29 @@ fn zensim_resource_plan_distinguishes_profiles_maps_and_hdr() {
 
     let spec = FrameSpec::packed(256, 192, formats::RGB8_SRGB.clone());
     let a = ZenpsyMetric::new(ZensimProfile::A);
-    let b = ZenpsyMetric::new(ZensimProfile::B);
 
     let pa = plan_score(&a, &ResourceQuery::new(spec.clone())).unwrap();
-    let pb = plan_score(&b, &ResourceQuery::new(spec.clone())).unwrap();
-    assert!(
-        pa.total_host_bytes_for_concurrency(1)
-            .estimate_bytes()
-            .unwrap()
-            > pb.total_host_bytes_for_concurrency(1)
-                .estimate_bytes()
-                .unwrap(),
-        "Profile A should predict a larger working footprint than lightweight Profile B"
-    );
-
-    let pb_map = plan_score(&b, &ResourceQuery::new(spec.clone()).with_map(MAP_KEY)).unwrap();
-    let pb_lend = plan_score(
-        &b,
+    let pa_map = plan_score(&a, &ResourceQuery::new(spec.clone()).with_map(MAP_KEY)).unwrap();
+    let pa_lend = plan_score(
+        &a,
         &ResourceQuery::new(spec.clone())
             .with_map(MAP_KEY)
             .with_delivery(OutputDelivery::Lending),
     )
     .unwrap();
     assert!(
-        pb_map.eval_scratch().host().estimate_bytes().unwrap()
-            > pb.eval_scratch().host().estimate_bytes().unwrap()
+        pa_map.eval_scratch().host().estimate_bytes().unwrap()
+            > pa.eval_scratch().host().estimate_bytes().unwrap()
     );
     assert_eq!(
-        pb_map.output().host(),
-        zenpsy_api::MemoryAmount::exact(256 * 192 * 4 + 288 * 8)
+        pa_map.output().host(),
+        zenpsy_api::MemoryAmount::exact(256 * 192 * 4 + 720 * 8)
     );
-    assert_eq!(pb.output().host(), zenpsy_api::MemoryAmount::exact(288 * 8));
     assert_eq!(pa.output().host(), zenpsy_api::MemoryAmount::exact(720 * 8));
-    assert_eq!(pb_lend.output().host(), zenpsy_api::MemoryAmount::ZERO);
+    assert_eq!(pa_lend.output().host(), zenpsy_api::MemoryAmount::ZERO);
 
     // HDR metric refuses SDR RGB8 pre-allocation.
-    let hdr = ZenpsyMetric::new(ZensimProfile::B).with_hdr(zensim::HdrEncoding::Linear);
+    let hdr = ZenpsyMetric::new(ZensimProfile::A).with_hdr(zensim::HdrEncoding::Linear);
     assert_eq!(
         plan_prepare(&hdr, &ResourceQuery::new(spec.clone()))
             .err()
@@ -103,16 +70,6 @@ fn zensim_resource_plan_distinguishes_profiles_maps_and_hdr() {
             .error()
             .kind(),
         ErrorKind::UnsupportedInput
-    );
-
-    // Cold score-only B streams without building the warm reference pyramid.
-    let b_serial = ZenpsyMetric::from(Zensim::new(ZensimProfile::B).with_parallel(false));
-    let b_cold_ser = plan_score(&b_serial, &ResourceQuery::new(spec.clone())).unwrap();
-    let b_prep_ser = plan_prepare(&b_serial, &ResourceQuery::new(spec.clone())).unwrap();
-    assert!(
-        b_cold_ser.eval_scratch().host().estimate_bytes().unwrap()
-            < b_prep_ser.retained().host().estimate_bytes().unwrap(),
-        "serial cold B streaming should predict less scratch than full retained reference pyramid"
     );
 
     // Parallel factory predicts higher working memory above PARALLEL_MIN_PIXELS than serial.
@@ -141,7 +98,8 @@ fn cold_warm_and_serial_parallel_scores_are_bit_exact() {
     let r = fixtures::rgb8(256, 256, 7, false).unwrap();
     let d = fixtures::rgb8(256, 256, 7, true).unwrap();
 
-    for profile in [ZensimProfile::B, ZensimProfile::A] {
+    {
+        let profile = ZensimProfile::A;
         let mut ser = ZenpsyMetric::from(Zensim::new(profile).with_parallel(false));
         let mut par = ZenpsyMetric::new(profile);
 
@@ -188,21 +146,16 @@ fn cold_warm_and_serial_parallel_scores_are_bit_exact() {
     }
 }
 #[test]
-fn b_pulse_all_checkpoints_preserve_both_stop_reasons() {
+fn a_pulse_all_checkpoints_preserve_both_stop_reasons() {
     let p = profile();
     let limits = pulse::Limits::new(512, 4096).with_require_progress(true);
     assert_conformance(pulse::check_metric_pulse(
-        || ZenpsyMetric::new(ZensimProfile::B),
+        || ZenpsyMetric::new(ZensimProfile::A),
         &p,
         limits,
     ));
     assert_conformance(pulse::check_prepare_and_score_pulse(
-        || ZenpsyMetric::new(ZensimProfile::B),
-        &p,
-        limits,
-    ));
-    assert_conformance(pulse::check_region_pulse(
-        || ZenpsyMetric::new(ZensimProfile::B),
+        || ZenpsyMetric::new(ZensimProfile::A),
         &p,
         limits,
     ));
@@ -251,8 +204,8 @@ fn a_native_pulse_paths_and_maps_preserve_stop_reasons() {
 }
 
 #[test]
-fn discover_native_preparation_score_and_region_checkpoints() {
-    use zenpsy_api::{EvalOpts, PrepareReference, PrepareRegion, WarmReference};
+fn discover_native_preparation_and_score_checkpoints() {
+    use zenpsy_api::{EvalOpts, PrepareReference, WarmReference};
     use zenpsy_testkit::fixtures;
     fn discover(name: &str, run: impl FnMut(&dyn how_far::Pulse) -> zenpsy_api::MetricResult<()>) {
         let discovered = std::cell::Cell::new(0);
@@ -272,35 +225,16 @@ fn discover_native_preparation_score_and_region_checkpoints() {
     }
     let r = fixtures::rgb8(64, 64, 0, false).unwrap();
     let d = fixtures::rgb8(64, 64, 0, true).unwrap();
-    let metric = ZenpsyMetric::new(ZensimProfile::B);
-    discover("B reference preparation", |p| {
+    let metric = ZenpsyMetric::new(ZensimProfile::A);
+    discover("A reference preparation", |p| {
         metric
             .warm_reference(&r.view(), EvalOpts::new().with_pulse(p))
             .map(|_| ())
     });
-    discover("B full score", |p| {
+    discover("A full score", |p| {
         let mut prepared = metric.warm_reference(&r.view(), EvalOpts::new())?;
         prepared
             .evaluate(&d.view(), EvalOpts::new().with_pulse(p))
-            .map(|_| ())
-    });
-    discover("B region score", |p| {
-        let prepared = metric.warm_reference(&r.view(), EvalOpts::new())?;
-        let rect = PixelRect::new(56, 56, 8, 8);
-        let mut region = prepared.warm_region(rect, EvalOpts::new())?;
-        region
-            .evaluate(&d.crop(rect).unwrap(), EvalOpts::new().with_pulse(p))
-            .map(|_| ())
-    });
-    discover("B region maps", |p| {
-        let prepared = metric.warm_reference(&r.view(), EvalOpts::new())?;
-        let rect = PixelRect::new(56, 56, 8, 8);
-        let mut region = prepared.warm_region(rect, EvalOpts::new())?;
-        region
-            .evaluate(
-                &d.crop(rect).unwrap(),
-                EvalOpts::new().with_native_map().with_pulse(p),
-            )
             .map(|_| ())
     });
 }
@@ -311,7 +245,7 @@ fn discover_native_preparation_score_and_region_checkpoints() {
 fn nonreporting_pulses_never_plan_and_keep_one_shot_stop_reasons() {
     use how_far::{Child, Execution, PhaseSpec, PlanError, Pulse, Report, Stop, StopReason};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use zenpsy_api::{EvalOpts, Metric, PrepareReference, PrepareRegion, WarmReference};
+    use zenpsy_api::{EvalOpts, Metric, PrepareReference, WarmReference};
     use zenpsy_testkit::fixtures;
     struct NoPlan {
         checks: AtomicUsize,
@@ -365,7 +299,8 @@ fn nonreporting_pulses_never_plan_and_keep_one_shot_stop_reasons() {
             }
         }
     }
-    for profile in [ZensimProfile::A, ZensimProfile::B] {
+    {
+        let profile = ZensimProfile::A;
         for (w, h) in [(64, 64), (65, 63)] {
             let r = fixtures::rgb8(w, h, 0, false).unwrap();
             let d = fixtures::rgb8(w, h, 0, true).unwrap();
@@ -393,20 +328,6 @@ fn nonreporting_pulses_never_plan_and_keep_one_shot_stop_reasons() {
                         .evaluate(&d.view(), opts.with_pulse(p))
                         .map(|_| ())
                 });
-                if profile == ZensimProfile::B {
-                    let rect = PixelRect::new(56, 48, 8, 8);
-                    sweep(|p| {
-                        let prepared = factory.warm_reference(&r.view(), EvalOpts::new())?;
-                        prepared.warm_region(rect, opts.with_pulse(p)).map(|_| ())
-                    });
-                    sweep(|p| {
-                        let prepared = factory.warm_reference(&r.view(), EvalOpts::new())?;
-                        let mut region = prepared.warm_region(rect, EvalOpts::new())?;
-                        region
-                            .evaluate(&d.crop(rect).unwrap(), opts.with_pulse(p))
-                            .map(|_| ())
-                    });
-                }
             }
         }
     }
@@ -420,7 +341,8 @@ fn zensim_declares_score_scale_and_density_map_semantics() {
     };
     use zenpsy_testkit::fixtures;
 
-    for profile in [ZensimProfile::B, ZensimProfile::A] {
+    let profile = ZensimProfile::A;
+    {
         let m = ZenpsyMetric::new(profile);
         let scores = m.score_specs();
         assert_eq!(scores.len(), 1);
@@ -430,7 +352,7 @@ fn zensim_declares_score_scale_and_density_map_semantics() {
         assert_eq!(scores[0].scale(), ScoreScale::Psychophysical);
 
         let maps = m.map_specs();
-        assert_eq!(maps.len(), if profile == ZensimProfile::A { 3 } else { 1 });
+        assert_eq!(maps.len(), 3);
         assert_eq!(maps[0].key(), MAP_KEY);
         assert_eq!(maps[0].direction(), Direction::Lower);
         assert_eq!(maps[0].perfect(), Some(0.0));
@@ -445,14 +367,6 @@ fn zensim_declares_score_scale_and_density_map_semantics() {
         let mut prepared = prepare_reference(&m, &r.view(), EvalOpts::new()).unwrap();
         assert_eq!(prepared.score_specs(), scores);
         assert_eq!(prepared.map_specs(), maps);
-
-        if profile == ZensimProfile::B {
-            let reg = prepared
-                .prepare_region(PixelRect::new(0, 0, 16, 16), EvalOpts::new())
-                .unwrap();
-            assert_eq!(reg.score_specs(), scores);
-            assert_eq!(reg.map_specs(), maps);
-        }
 
         let eval = prepared
             .score(&d.view(), EvalOpts::new().with_map(MAP_KEY))
@@ -472,7 +386,7 @@ fn zensim_declares_score_scale_and_density_map_semantics() {
         );
     }
 
-    let sdr = Zensim::new(ZensimProfile::B);
+    let sdr = Zensim::new(ZensimProfile::A);
     assert_eq!(sdr.score_specs()[0].scale(), ScoreScale::Psychophysical);
     assert_eq!(
         sdr.map_specs()[0].map_normalization(),

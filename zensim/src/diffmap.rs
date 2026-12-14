@@ -588,20 +588,6 @@ pub struct DiffmapResult {
 }
 
 impl DiffmapResult {
-    pub(crate) fn from_parts_internal(
-        result: ZensimResult,
-        diffmap: Vec<f32>,
-        width: usize,
-        height: usize,
-    ) -> Self {
-        Self {
-            result,
-            diffmap,
-            width,
-            height,
-        }
-    }
-
     /// The full zensim comparison result (score, features, etc.).
     pub fn result(&self) -> &ZensimResult {
         &self.result
@@ -793,7 +779,7 @@ impl crate::metric::Zensim {
         pulse.check()?;
         crate::metric::validate_ref_match(precomputed, distorted)?;
         crate::metric::validate_declared_hdr(distorted, self.max_pixels())?;
-        if self.profile() != crate::ZensimProfile::B && distorted.hdr_encoding().is_some() {
+        if distorted.hdr_encoding().is_some() {
             return self.compute_with_ref_maps_pulse(
                 precomputed,
                 &crate::source::HdrNormalized(distorted),
@@ -816,29 +802,6 @@ impl crate::metric::Zensim {
 
         let width = distorted.width();
         let height = distorted.height();
-        if self.profile() == crate::ZensimProfile::B {
-            let warm = precomputed
-                .b_ref
-                .as_deref()
-                .ok_or(ZensimError::ModelLoadFailed {
-                    reason: "reference cache pyramid family differs from scorer; precompute with this profile",
-                })?;
-            let (r, dm, _, _) = crate::moments2::compute_b_with_ref_and_diffmap_pulse(
-                self,
-                warm,
-                distorted,
-                options,
-                self.parallel(),
-                pulse,
-            )?
-            .into_parts();
-            return Ok((r, [dm, Vec::new(), Vec::new()]));
-        }
-        if precomputed.b_ref.is_some() {
-            return Err(ZensimError::ModelLoadFailed {
-                reason: "reference cache pyramid family differs from scorer; precompute with this profile",
-            });
-        }
         self.check_stop()?;
         let config = config_from_params(params, self.parallel());
         crate::metric::validate_cached_revision(precomputed, config.revision())?;
@@ -963,29 +926,6 @@ impl crate::metric::Zensim {
         }
         crate::metric::check_within_max_pixels(width, height, self.max_pixels())?;
         crate::metric::check_linear_planar_rows(planes, width, height, stride)?;
-        if self.profile() == crate::ZensimProfile::B {
-            let warm = precomputed
-                .b_ref
-                .as_deref()
-                .ok_or(ZensimError::ModelLoadFailed {
-                    reason: "reference cache pyramid family differs from scorer; precompute with this profile",
-                })?;
-            return crate::moments2::compute_b_with_ref_and_diffmap_linear_planar(
-                self,
-                warm,
-                planes,
-                width,
-                height,
-                stride,
-                options,
-                self.parallel(),
-            );
-        }
-        if precomputed.b_ref.is_some() {
-            return Err(ZensimError::ModelLoadFailed {
-                reason: "reference cache pyramid family differs from scorer; precompute with this profile",
-            });
-        }
 
         self.check_stop()?;
         let config = config_from_params(params, self.parallel());

@@ -507,7 +507,8 @@ mod tests {
         let sa4 = ZenpixelsSource::try_from_view(&va4).unwrap();
         let sb4 = ZenpixelsSource::try_from_view(&vb4).unwrap();
 
-        for profile in [crate::ZensimProfile::A, crate::ZensimProfile::B] {
+        {
+            let profile = crate::ZensimProfile::A;
             let z = crate::Zensim::new(profile).with_parallel(false);
             assert_eq!(
                 z.compute(&sa, &sb).unwrap().score().to_bits(),
@@ -570,7 +571,8 @@ mod tests {
             assert_eq!(src_b.row_bytes(y).as_ptr(), bv_s.row(y as u32).as_ptr());
         }
 
-        for profile in [crate::ZensimProfile::A, crate::ZensimProfile::B] {
+        {
+            let profile = crate::ZensimProfile::A;
             let z = crate::Zensim::new(profile).with_parallel(false);
             assert_eq!(
                 z.compute(&src_b, &dst_b).unwrap().score().to_bits(),

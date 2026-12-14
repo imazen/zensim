@@ -2085,7 +2085,6 @@ pub struct ZensimScratch {
     /// `fold_ref_scratch_reuse_is_bit_identical` pins by comparing a reused
     /// scratch against a fresh one across a run of compares.
     pub(crate) v2: crate::feature_v2::V2Scratch,
-    pub(crate) b_scratch: crate::moments2::WarmBScratch,
 }
 
 impl ZensimScratch {
@@ -2121,7 +2120,6 @@ pub struct PrecomputedReference {
     pub(crate) hdr: Option<crate::HdrEncoding>,
     pub(crate) formula_revision: crate::feature_defs::FormulaRevision,
     pub(crate) scales: Vec<([Vec<f32>; 3], usize, usize)>,
-    pub(crate) b_ref: Option<Box<crate::moments2::WarmRefMoments2>>,
     // INVARIANT: scales[i].0[0..3].len() == scales[i].1 * scales[i].2
     // (padded_width × height per plane). Enforced at construction.
     // Both PrecomputedReference and PrecomputedReferenceView rely on this.
@@ -2236,7 +2234,6 @@ impl PrecomputedReference {
                 hdr: None,
                 formula_revision: revision,
                 scales,
-                b_ref: None,
                 ref_width: width,
                 ref_height: height,
             })
@@ -2321,25 +2318,8 @@ impl PrecomputedReference {
             hdr: None,
             formula_revision: revision,
             scales,
-            b_ref: None,
             ref_width: 0,
             ref_height: 0,
-        }
-    }
-
-    pub(crate) fn from_b_ref(
-        warm: crate::moments2::WarmRefMoments2,
-        width: usize,
-        height: usize,
-        revision: crate::feature_defs::FormulaRevision,
-    ) -> Self {
-        Self {
-            hdr: warm.encoding(),
-            formula_revision: revision,
-            scales: Vec::new(),
-            b_ref: Some(Box::new(warm)),
-            ref_width: width,
-            ref_height: height,
         }
     }
 

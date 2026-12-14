@@ -28,33 +28,31 @@
 ### [0.3.0] - Unreleased
 
 #### Breaking Changes & Migration
-- **New default model (`ZensimProfile::A`):** `ZensimProfile::latest()` now returns `A` (`zensim-a`), and `ZensimProfile::codec_target()` returns `B` (`zensim-b`, `RefMoments2`). Default scores change vs `0.2.7` (`38b16050`).
+- **New default model (`ZensimProfile::A`):** `ZensimProfile::latest()` now returns `A` (`zensim-a`). Default scores change vs `0.2.7` (`38b16050`).
 - **Legacy profiles gated:** The 0.1/0.2 linear preview profiles now require the opt-in `legacy-models` feature (off by default); their scores shift by up to ~1.5e-2 from kernel fusion/summation order and reflect-padding below 64 px (`aab05bd1`). Development profiles `LegacyA`, `E`, and `ECodec` are removed (`7c2bf29c`, `788918cd`).
-- **Removed `ZensimResult::{approx_ssim2, approx_dssim, approx_butteraugli}`:** These power-law helpers assumed `PreviewV0_2`'s linear distance in `raw_distance()` and produced inverted values on bake-scored profiles `A` and `B` (`#4`). Use `zensim::mapping::{zensim_to_ssim2, zensim_to_dssim, zensim_to_butteraugli}` on `result.score()` instead.
+- **Removed `ZensimResult::{approx_ssim2, approx_dssim, approx_butteraugli}`:** These power-law helpers assumed `PreviewV0_2`'s linear distance in `raw_distance()` and produced inverted values on bake-scored profile `A` (`#4`). Use `zensim::mapping::{zensim_to_ssim2, zensim_to_dssim, zensim_to_butteraugli}` on `result.score()` instead.
 - **Zenpixels 0.6 migration:** The optional `zenpixels` feature now targets `zenpixels 0.6`. Migrate to `ZenpixelsSource::try_from_view` and `try_from_buf` with `PixelView` and `PixelBuf`.
 - **Non-exhaustive API types:** `ZensimError` and `profile::ProfileParams` are now `#[non_exhaustive]`; `ZensimError` adds structured variants (`ImageTooLarge`, `Cancelled`, `ModelLoadFailed`, `ModelForwardFailed`, `UnsupportedPixelFormat`, `FeatureWeightsLengthMismatch`).
-- **Pyramid edges & HDR front end:** Profile A replicates the final pixel/row on odd-dimension 2× downscales (matching Profile B), inputs smaller than 64 px in either dimension are reflect-padded instead of rejecting `<8×8` (only empty images error), and `compute_hdr` uses the anchored 203 cd/m² cube-root front end (`0b596aa0`).
+- **Pyramid edges & HDR front end:** Profile A replicates the final pixel/row on odd-dimension 2× downscales, inputs smaller than 64 px in either dimension are reflect-padded instead of rejecting `<8×8` (only empty images error), and `compute_hdr` uses the anchored 203 cd/m² cube-root front end (`0b596aa0`).
 - **`training` feature:** Removed `extended_features` and `extended_masking_strength` fields from `ZensimConfig`.
 - **MSRV:** Minimum supported Rust version is now **1.93.0**.
 
 #### Added
 - `ZensimProfile::A` (`zensim-a`, `latest()`): general-purpose monotone MLP model (`weights/rev7_mix_h128_2026-11-03.bin`, `docs/PROFILES.md`, `docs/MODEL_A_REPORT.md` `588e38a7`).
-- `ZensimProfile::B` (`zensim-b`, `codec_target()`): fast 288-input certified-monotone `RefMoments2` codec-tuning model (`weights/zensim_b_d1_2026-11-28.bin`, 8,293 B) with `v4x`/`v4`/`v3`/`neon`/`wasm128`/`scalar` SIMD kernels, `WarmRefMoments2` cached-reference scoring (`1.484` `bc` blurs/px, 0-ULP cold/warm/thread parity, zero-allocation `ZensimScratch` reuse), multi-scale `compute_with_diffmap`, `203 cd/m²` `compute_hdr`, and cancellation.
-- Opt-in `zenpsy` feature (`zenpsy-api 0.1.1`): typed `ZenpsyMetric`, owned `ZenpsyReference` warm preparation, borrowed `ZenpsyRegion` parent-cache B regions, explicit diagnostics, retained B diffmap lending, closed-form CPU/RAM resource planning (`MetricCostProfile`) for Profile A & B across cold/warm/parallel/sequential modes, and explicit map/score semantics (`#23`).
+- Opt-in `zenpsy` feature (`zenpsy-api`): typed `ZenpsyMetric`, owned `ZenpsyReference` warm preparation, RDO diffmap presets (`for_rdo`, `with_diffmap_options`), directional Profile-A error maps (`detail_loss`, `artifact`), map-only `skip_scores` evaluation (`#26`), closed-form CPU/RAM resource planning across cold/warm/parallel/sequential modes, and explicit map/score semantics (`#23`).
 - `StridedPlanar`: native independent-stride `f32` RGB ingress for SDR linear light and declared Linear/PQ/HLG HDR with bit-exact parity vs packed paths.
 - `Zensim::compute_hdr` and `HdrEncoding` (`Linear`, `Pq`, `Hlg`): absolute-light HDR scoring at 203 cd/m² SDR white; rejects mismatched automatic/explicit HDR tags before decoding.
 - `GamutMapping::Preserve` opt-in for Display P3 and BT.2020 SDR input (clipping remains default).
-- `how-far` scoped row/strip/scale progress reporting across preparation, scoring, and B regions, preserving cancellation/timeout reasons.
-- `Zensim::with_max_pixels` / `max_pixels`, `Zensim::with_stop` (+ `enough::{Stop, StopReason, Unstoppable}` re-exports), canonical profile `FromStr` (`zensim-a`, `zensim-b`), `PrecomputedReference::{width, height}`, and `try_score_from_features` (`training`).
+- `how-far` scoped row/strip/scale progress reporting across preparation and scoring, preserving cancellation/timeout reasons.
+- `Zensim::with_max_pixels` / `max_pixels`, `Zensim::with_stop` (+ `enough::{Stop, StopReason, Unstoppable}` re-exports), canonical profile `FromStr` (`zensim-a`), `PrecomputedReference::{width, height}`, and `try_score_from_features` (`training`).
 
 #### Performance
 - Shrink `Rev5StripJob` horizontal-blur scratch to 256-column L1/L2 panels, skip unused streaming plane/fold buffers under `block_walk`, bound wide-frame strip queues, and enable `neon` + `wasm128` SIMD tiers on revision-7 `local11` and `l64` kernels (`benchmarks/a_16t_rss_and_neon_2026-11-25.md`): 16-thread 12 MP peak RSS drops 42–45% (`584 MiB → 329–341 MiB`), 16-thread `1024²` speeds up 1.89× on Arrow Lake AVX2 (`4.03 ms` on Ryzen 9 9950X3D AVX-512, `8.52 ms` on Apple M6 NEON), and all 135,625 split-parity rows remain bit-identical.
 - Zero-copy `ZenpixelsSource` borrowing for packed, strided, and banded Zenpixels 0.6 views (including `RGBF32_LINEAR`).
-- Zero steady-state heap allocations in Zensim-B warm reference and borrowed-region `zenpsy::WarmReference::with_evaluation` (reusing a cached `BakeScorer` inside `ZensimScratch`, stack strip iteration, and zero-alloc finite scanning).
 - Skip progress phase allocation for non-reporting callers and skip parallel streaming extraction below 36,864 pixels (`398578fc`).
 
 #### Changed
-- Share diffmap scoring and mask/sqrt/crop postprocessing across RGB and planar paths; bound borrowed-region SIMD tail loads so edge regions borrow parent reference planes without copying.
+- Share diffmap scoring and mask/sqrt/crop postprocessing across RGB and planar paths.
 - Use `mul_add_relaxed` SIMD spelling for `magetypes 0.9.33`, clean up scalar `wasm32` unused-SIMD warnings, and package badge-free `README.crates.md`.
 - Remove obsolete research feature families, flags, and commentary after cutting from `imazen/zensimx` (bit-identical to research on split parity).
 - Dependencies: `zenpredict 0.2`, `enough 0.4`, `how-far 0.1`, `libm 0.2`, `archmage`/`magetypes 0.9.33`, `linear-srgb` (locked `0.6.15`), optional `zenpixels 0.6` and `zenpsy-api 0.1.1`.

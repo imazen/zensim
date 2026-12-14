@@ -14,7 +14,6 @@ categories = ["multimedia::images", "computer-vision"]
 include = [
     "src/**/*.rs",
     "weights/rev7_mix_h128_2026-11-03.bin",
-    "weights/zensim_b_d1_2026-11-28.bin",
 ]
 
 [package.metadata.docs.rs]

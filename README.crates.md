@@ -28,33 +28,26 @@ let result = z.compute(&RgbSlice::new(&src, w, h), &RgbSlice::new(&dst, w, h))?;
 println!("{:.2}", result.score());
 ```
 
-Encoders that search for a target score use `ZensimProfile::codec_target()` and score many
-candidates against one reference with `precompute_reference` and `compute_with_ref`.
+Encoders and sweep harnesses comparing many candidates against one reference can reuse
+`precompute_reference`, `compute_with_ref_into`, and `ZensimScratch`.
 
-## Zenpixels and prepared regions
+## Zenpixels and ZenPsyAPI
 
 Enable `zenpsy` to use Zenpixels 0.6 frames with `zensim::zenpsy::ZenpsyMetric`.
-Select `ZensimProfile::codec_target()` for the Zensim-B scorer used by the
-encoder. The shared API exposes score and map metadata, warm references,
-and B region preparation that borrows the parent reference. Import the
-matching frame and metric types from `zensim::zenpsy::zenpsy_api`.
+The shared API exposes score and spatial map metadata (`zensim.diffmap`, directional
+detail-loss and artifact maps, RDO presets via `for_rdo`, and map-only `skip_scores`),
+warm references, and closed-form CPU/RAM resource planning. Import the matching frame
+and metric types from `zensim::zenpsy::zenpsy_api`.
 
 ## Profiles
 
 | Profile | Name | Use |
 |---|---|---|
 | `A` (`latest()`) | `zensim-a` | General purpose, the default: compression, noise, blur, colour and contrast changes |
-| `B` (`codec_target()`) | `zensim-b` | Fast codec-tuning dial: 2-moment luma + `2×2` Haar chroma with cached-reference candidate scoring |
 
 `A` uses a network constrained to be monotone in its multi-scale SSIM, edge,
-detail-loss and high-frequency damage features in XYB. `B` uses an ultra-fast
-288-input monotone network (`RefMoments2`: 2-moment luma on scales `0..1`,
-full-resolution luma-masked `2×2` Haar chroma on `X, B`, and 3-channel 2-moment
-summaries on scales `2..3`) whose `PrecomputedReference` caches reference
-moments and Haar coefficients so candidate scoring runs `1.484` box blurs per
-pixel (`0`-ULP bit-identical to cold `compute` and across thread counts).
-Neither guarantees correct ordering of every distorted-image pair; severe damage
-can score below 0.
+detail-loss and high-frequency damage features in XYB. It does not guarantee correct
+ordering of every distorted-image pair; severe damage can score below 0.
 Training data and evaluation details: [docs/PROFILES.md](https://github.com/imazen/zensim/blob/main/docs/PROFILES.md). How `A` works and how it was
 built: [docs/MODEL_A_REPORT.md](https://github.com/imazen/zensim/blob/main/docs/MODEL_A_REPORT.md).
 
@@ -103,7 +96,7 @@ light without clipping. Details: [HDR input](https://github.com/imazen/zensim/bl
 `avx512`, `threads` and `imgref` are on by default. `training` exposes the linear-model
 internals, `classification` the error-classification API used by `zensim-regress`, and
 `zenpixels` the `ZenpixelsSource` adapter. `zenpsy` enables typed metric, owned
-warm-reference, borrowed B region, and diagnostic lending adapters; see
+warm-reference, directional diagnostic map, and resource-planning adapters; see
 [prepared input and integration](https://github.com/imazen/zensim/blob/main/docs/PROFILES.md#strided-planar-and-prepared-hdr-input).
 
 ### Production Supply Chain

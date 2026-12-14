@@ -18,11 +18,9 @@ pub fn zensim::mapping::zensim_to_zenjpeg_quality(f64) -> f64
 pub mod zensim::profile
 #[non_exhaustive] pub enum zensim::profile::ZensimProfile
 pub zensim::profile::ZensimProfile::A
-pub zensim::profile::ZensimProfile::B
 pub zensim::profile::ZensimProfile::PreviewV0_1
 pub zensim::profile::ZensimProfile::PreviewV0_2
 impl zensim::profile::ZensimProfile
-pub const fn zensim::profile::ZensimProfile::codec_target() -> Self
 pub fn zensim::profile::ZensimProfile::latest() -> Self
 pub fn zensim::profile::ZensimProfile::name(&self) -> &'static str
 impl core::fmt::Display for zensim::profile::ZensimProfile
@@ -263,11 +261,6 @@ pub fn zensim::zenpsy::ZenpsyMetric::warm_reference(&self, &zenpsy_api::frame::F
 pub struct zensim::zenpsy::ZenpsyReference
 impl zensim::zenpsy::ZenpsyReference
 pub fn zensim::zenpsy::ZenpsyReference::persistent_bytes(&self) -> u64
-impl zenpsy_api::metric::PrepareRegion for zensim::zenpsy::ZenpsyReference
-pub type zensim::zenpsy::ZenpsyReference::Region<'a> = zensim::zenpsy::ZenpsyRegion<'a>
-pub fn zensim::zenpsy::ZenpsyReference::plan_region(&self, zenpixels::layout::PixelRect, &zenpsy_api::resource::ResourceQuery<'_>) -> zenpsy_api::error::MetricResult<zenpsy_api::resource::ResourcePlan>
-pub fn zensim::zenpsy::ZenpsyReference::region_memory(&self, u32, u32) -> core::option::Option<zenpsy_api::metric::ReferenceMemory>
-pub fn zensim::zenpsy::ZenpsyReference::warm_region<'a>(&'a self, zenpixels::layout::PixelRect, zenpsy_api::metric::EvalOpts<'_>) -> zenpsy_api::error::MetricResult<Self::Region>
 impl zenpsy_api::metric::WarmReference for zensim::zenpsy::ZenpsyReference
 pub type zensim::zenpsy::ZenpsyReference::Output = zensim::zenpsy::ZenpsyEvaluation
 pub fn zensim::zenpsy::ZenpsyReference::evaluate(&mut self, &zenpsy_api::frame::FrameView<'_>, zenpsy_api::metric::EvalOpts<'_>) -> zenpsy_api::error::MetricResult<Self::Output>
@@ -277,16 +270,6 @@ pub fn zensim::zenpsy::ZenpsyReference::plan_eval(&self, &zenpsy_api::resource::
 pub fn zensim::zenpsy::ZenpsyReference::release_scratch(&mut self)
 pub fn zensim::zenpsy::ZenpsyReference::score_specs(&self) -> &[zenpsy_api::eval::ScoreSpec]
 pub fn zensim::zenpsy::ZenpsyReference::with_evaluation(&mut self, &zenpsy_api::frame::FrameView<'_>, zenpsy_api::metric::EvalOpts<'_>, &mut dyn core::ops::function::FnMut(&zenpsy_api::eval::EvaluationRef<'_>) -> zenpsy_api::error::MetricResult<()>) -> zenpsy_api::error::MetricResult<()>
-pub struct zensim::zenpsy::ZenpsyRegion<'a>
-impl zenpsy_api::metric::WarmReference for zensim::zenpsy::ZenpsyRegion<'_>
-pub type zensim::zenpsy::ZenpsyRegion<'_>::Output = zensim::zenpsy::ZenpsyEvaluation
-pub fn zensim::zenpsy::ZenpsyRegion<'_>::evaluate(&mut self, &zenpsy_api::frame::FrameView<'_>, zenpsy_api::metric::EvalOpts<'_>) -> zenpsy_api::error::MetricResult<Self::Output>
-pub fn zensim::zenpsy::ZenpsyRegion<'_>::is_deterministic(&self) -> bool
-pub fn zensim::zenpsy::ZenpsyRegion<'_>::map_specs(&self) -> &[zenpsy_api::eval::ScoreSpec]
-pub fn zensim::zenpsy::ZenpsyRegion<'_>::plan_eval(&self, &zenpsy_api::resource::ResourceQuery<'_>) -> zenpsy_api::error::MetricResult<zenpsy_api::resource::ResourcePlan>
-pub fn zensim::zenpsy::ZenpsyRegion<'_>::release_scratch(&mut self)
-pub fn zensim::zenpsy::ZenpsyRegion<'_>::score_specs(&self) -> &[zenpsy_api::eval::ScoreSpec]
-pub fn zensim::zenpsy::ZenpsyRegion<'_>::with_evaluation(&mut self, &zenpsy_api::frame::FrameView<'_>, zenpsy_api::metric::EvalOpts<'_>, &mut dyn core::ops::function::FnMut(&zenpsy_api::eval::EvaluationRef<'_>) -> zenpsy_api::error::MetricResult<()>) -> zenpsy_api::error::MetricResult<()>
 pub const zensim::zenpsy::MAP_KEY: &str
 pub const zensim::zenpsy::SCORE_KEY: &str
 pub enum zensim::AlphaMode
@@ -347,7 +330,6 @@ pub zensim::ZensimError::FeatureWeightsLengthMismatch
 pub zensim::ZensimError::ImageTooLarge
 pub zensim::ZensimError::ImageTooSmall
 pub zensim::ZensimError::InvalidDataLength
-pub zensim::ZensimError::InvalidRegion
 pub zensim::ZensimError::InvalidStride
 pub zensim::ZensimError::ModelForwardFailed
 pub zensim::ZensimError::ModelForwardFailed::reason: &'static str
@@ -360,11 +342,9 @@ impl enough::reason::AsStopReason for zensim::ZensimError
 pub fn zensim::ZensimError::as_stop_reason(&self) -> core::option::Option<enough::reason::StopReason>
 #[non_exhaustive] pub enum zensim::ZensimProfile
 pub zensim::ZensimProfile::A
-pub zensim::ZensimProfile::B
 pub zensim::ZensimProfile::PreviewV0_1
 pub zensim::ZensimProfile::PreviewV0_2
 impl zensim::profile::ZensimProfile
-pub const fn zensim::profile::ZensimProfile::codec_target() -> Self
 pub fn zensim::profile::ZensimProfile::latest() -> Self
 pub fn zensim::profile::ZensimProfile::name(&self) -> &'static str
 impl core::fmt::Display for zensim::profile::ZensimProfile
@@ -544,7 +524,6 @@ impl zensim::Zensim
 pub fn zensim::Zensim::compute(&self, &impl zensim::source::ImageSource, &impl zensim::source::ImageSource) -> core::result::Result<zensim::ZensimResult, zensim::ZensimError>
 pub fn zensim::Zensim::compute_all_features(&self, &impl zensim::source::ImageSource, &impl zensim::source::ImageSource) -> core::result::Result<zensim::ZensimResult, zensim::ZensimError>
 pub fn zensim::Zensim::compute_hdr(&self, &impl zensim::source::ImageSource, &impl zensim::source::ImageSource, zensim::HdrEncoding) -> core::result::Result<zensim::ZensimResult, zensim::ZensimError>
-pub fn zensim::Zensim::compute_region_with_ref_into(&self, &zensim::PrecomputedReference, (usize, usize, usize, usize), &impl zensim::source::ImageSource, &mut zensim::ZensimScratch) -> core::result::Result<zensim::ZensimResult, zensim::ZensimError>
 pub fn zensim::Zensim::compute_with_ref(&self, &zensim::PrecomputedReference, &impl zensim::source::ImageSource) -> core::result::Result<zensim::ZensimResult, zensim::ZensimError>
 pub fn zensim::Zensim::compute_with_ref_into(&self, &zensim::PrecomputedReference, &impl zensim::source::ImageSource, &mut zensim::ZensimScratch) -> core::result::Result<zensim::ZensimResult, zensim::ZensimError>
 pub fn zensim::Zensim::max_pixels(&self) -> core::option::Option<usize>

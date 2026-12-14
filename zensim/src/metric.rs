@@ -436,7 +436,7 @@ pub fn compute_zensim_with_ref_and_config(
     };
     // This entry point scores via the plain WEIGHTS (V0_2 linear) distance,
     // never an MLP forward pass — tag honestly rather than inheriting
-    // `combine_scores`'s internal `codec_target()` (`B`) placeholder tag
+    // `combine_scores`'s internal `A` placeholder tag
     // (which every `Zensim::compute*` caller overrides but this standalone
     // function does not go through).
     Ok(result.with_profile(crate::profile::ZensimProfile::LegacyLinearV0_2))
@@ -812,7 +812,7 @@ pub(crate) use bake::BakeScorer;
 /// ```no_run
 /// use zensim::{Zensim, ZensimProfile, RgbSlice};
 /// # let (src, dst) = (vec![[0u8; 3]; 64], vec![[0u8; 3]; 64]);
-/// let z = Zensim::new(ZensimProfile::codec_target());
+/// let z = Zensim::new(ZensimProfile::latest());
 /// let source = RgbSlice::new(&src, 8, 8);
 /// let distorted = RgbSlice::new(&dst, 8, 8);
 /// let result = z.compute(&source, &distorted).unwrap();
@@ -972,7 +972,7 @@ impl Zensim {
     /// #     }
     /// # }
     /// # let token = S(Default::default());
-    /// let z = Zensim::new(ZensimProfile::codec_target()).with_stop(token);
+    /// let z = Zensim::new(ZensimProfile::latest()).with_stop(token);
     /// // z.compute(..) now returns Err(ZensimError::Cancelled { .. })
     /// // soon after the token fires.
     /// ```
@@ -1040,9 +1040,6 @@ impl Zensim {
         if let Some(encoding) = source.hdr_encoding() {
             return self.compute_hdr(source, distorted, encoding);
         }
-        if self.profile == ZensimProfile::B {
-            return crate::moments2::compute_b(self, source, distorted, self.parallel_now());
-        }
         let params = self.profile.params();
         validate_pair(source, distorted)?;
         check_within_max_pixels(source.width(), source.height(), self.max_pixels)?;
@@ -1079,27 +1076,6 @@ impl Zensim {
         pulse.check()?;
         if source.hdr_encoding() != distorted.hdr_encoding() {
             return Err(ZensimError::UnsupportedPixelFormat);
-        }
-        if self.profile == ZensimProfile::B {
-            let res = if let Some(encoding) = source.hdr_encoding() {
-                crate::moments2::compute_b_hdr_pulse(
-                    self,
-                    source,
-                    distorted,
-                    encoding,
-                    self.parallel_now(),
-                    pulse,
-                )?
-            } else {
-                crate::moments2::compute_b_pulse(
-                    self,
-                    source,
-                    distorted,
-                    self.parallel_now(),
-                    pulse,
-                )?
-            };
-            return Ok(Some(res));
         }
         if source.hdr_encoding().is_some() {
             return Ok(None);
@@ -1163,7 +1139,7 @@ impl Zensim {
         pulse.check()?;
         self.check_stop()?;
         validate_declared_hdr(source, self.max_pixels)?;
-        if self.profile != ZensimProfile::B && source.hdr_encoding().is_some() {
+        if source.hdr_encoding().is_some() {
             let mut reference =
                 self.precompute_reference_pulse(&crate::source::HdrNormalized(source), pulse)?;
             reference.hdr = source.hdr_encoding();
@@ -1176,15 +1152,6 @@ impl Zensim {
         // Sub-64px sources are reflect-padded inside `PrecomputedReference::new`
         // (matching the buffered path), so no 8px floor here.
         check_within_max_pixels(source.width(), source.height(), self.max_pixels)?;
-        if self.profile == ZensimProfile::B {
-            let warm = crate::moments2::precompute_b_reference_pulse(source, pulse)?;
-            return Ok(crate::streaming::PrecomputedReference::from_b_ref(
-                warm,
-                source.width(),
-                source.height(),
-                config_from_params(params, self.parallel_now()).revision(),
-            ));
-        }
         crate::streaming::PrecomputedReference::new_pulse(
             source,
             params.num_scales,
@@ -1240,7 +1207,7 @@ impl Zensim {
     ) -> Result<ZensimResult, ZensimError> {
         validate_ref_match(precomputed, distorted)?;
         validate_declared_hdr(distorted, self.max_pixels)?;
-        if self.profile != ZensimProfile::B && (distorted.width() < 8 || distorted.height() < 8) {
+        if distorted.width() < 8 || distorted.height() < 8 {
             return Err(ZensimError::ImageTooSmall);
         }
         crate::progress::with_stop(self.stop_ref(), |p| {
@@ -1258,7 +1225,7 @@ impl Zensim {
         self.check_stop()?;
         validate_ref_match(precomputed, distorted)?;
         validate_declared_hdr(distorted, self.max_pixels)?;
-        if self.profile != ZensimProfile::B && distorted.hdr_encoding().is_some() {
+        if distorted.hdr_encoding().is_some() {
             return self.compute_with_ref_into_pulse(
                 precomputed,
                 &crate::source::HdrNormalized(distorted),
@@ -1272,27 +1239,6 @@ impl Zensim {
         }
         validate_ref_match(precomputed, distorted)?;
         check_within_max_pixels(distorted.width(), distorted.height(), self.max_pixels)?;
-        if self.profile == ZensimProfile::B {
-            let warm = precomputed
-                .b_ref
-                .as_deref()
-                .ok_or(ZensimError::ModelLoadFailed {
-                    reason: "reference cache pyramid family differs from scorer; precompute with this profile",
-                })?;
-            return crate::moments2::compute_b_with_ref_into_pulse(
-                self,
-                warm,
-                distorted,
-                &mut scratch.b_scratch,
-                self.parallel_now(),
-                pulse,
-            );
-        }
-        if precomputed.b_ref.is_some() {
-            return Err(ZensimError::ModelLoadFailed {
-                reason: "reference cache pyramid family differs from scorer; precompute with this profile",
-            });
-        }
         let config = config_from_params(params, self.parallel_now());
         validate_cached_revision(precomputed, config.revision())?;
         let (ow, oh) = (distorted.width(), distorted.height());
@@ -1352,36 +1298,6 @@ impl Zensim {
         Ok(combine_scores(&stats, weights, config, offset))
     }
 
-    /// Evaluate an aligned B region directly against the parent's cached planes.
-    /// Reference box moments and fragility retain parent context. The candidate
-    /// is region-local; this deliberately differs from fresh-crop preparation.
-    /// Origins must be multiples of eight, extents multiples of eight or reach
-    /// the parent edge, and both dimensions at least eight. No crop cache is built.
-    pub fn compute_region_with_ref_into(
-        &self,
-        parent: &crate::PrecomputedReference,
-        rect: (usize, usize, usize, usize),
-        candidate: &impl ImageSource,
-        scratch: &mut crate::ZensimScratch,
-    ) -> Result<ZensimResult, ZensimError> {
-        if self.profile != ZensimProfile::B {
-            return Err(ZensimError::UnsupportedPixelFormat);
-        }
-        check_within_max_pixels(rect.2, rect.3, self.max_pixels)?;
-        let warm = parent
-            .b_ref
-            .as_deref()
-            .ok_or(ZensimError::UnsupportedPixelFormat)?;
-        crate::moments2::compute_b_view_into(
-            self,
-            &warm.region(rect)?,
-            candidate,
-            &mut scratch.b_scratch,
-            false,
-            self.stop_ref(),
-        )
-    }
-
     /// Precompute reference from planar linear RGB f32 data.
     ///
     /// `planes` are `[R, G, B]`, each containing all `width` samples of every row.
@@ -1407,19 +1323,6 @@ impl Zensim {
         }
         check_within_max_pixels(width, height, self.max_pixels)?;
         check_linear_planar_rows(planes, width, height, stride)?;
-        if self.profile == ZensimProfile::B {
-            let warm = crate::progress::with_stop(self.stop_ref(), |p| {
-                crate::moments2::precompute_b_reference_linear_planar_pulse(
-                    planes, width, height, stride, p,
-                )
-            })?;
-            return Ok(crate::streaming::PrecomputedReference::from_b_ref(
-                warm,
-                width,
-                height,
-                config_from_params(params, self.parallel_now()).revision(),
-            ));
-        }
         Ok(crate::streaming::PrecomputedReference::from_linear_planar(
             planes,
             width,
@@ -1441,9 +1344,6 @@ impl Zensim {
         source: &impl ImageSource,
         distorted: &impl ImageSource,
     ) -> Result<ZensimResult, ZensimError> {
-        if self.profile == ZensimProfile::B {
-            return crate::moments2::compute_b(self, source, distorted, self.parallel_now());
-        }
         let params = self.profile.params();
         validate_pair(source, distorted)?;
         let mut config = config_from_params(params, self.parallel_now());
@@ -1510,15 +1410,6 @@ impl Zensim {
         distorted: &impl ImageSource,
         encoding: HdrEncoding,
     ) -> Result<ZensimResult, ZensimError> {
-        if self.profile == ZensimProfile::B {
-            return crate::moments2::compute_b_hdr(
-                self,
-                source,
-                distorted,
-                encoding,
-                self.parallel_now(),
-            );
-        }
         let params = self.profile.params();
         validate_pair(source, distorted)?;
         let config = config_from_params(params, self.parallel_now());
@@ -2371,9 +2262,8 @@ fn identical_result_at(config: &ZensimConfig, min_width: usize) -> ZensimResult 
         100.0,
         0.0,
         vec![0.0; num_features],
-        // Placeholder tag (overridden by the compute* caller); the
-        // canonical codec-target profile.
-        ZensimProfile::codec_target(),
+        // Placeholder tag (overridden by the compute* caller).
+        ZensimProfile::A,
         [0.0; 3],
     )
     .mark_identical()
@@ -2621,52 +2511,6 @@ fn cached_bake_metadata(
 /// matched codec's `(alpha, beta)` affine is applied AFTER the
 /// PCHIP spline; otherwise the score is returned identical to the
 /// hint-less path.
-/// Score a Zensim-B 288-feature row using a reusable caller-owned
-/// [`BakeScorer`] backed by a statically interned Zensim-B model.
-///
-/// After the first call initializes the scorer, steady-state scoring
-/// performs zero heap allocations and zero global lock acquisitions.
-pub(crate) fn score_b_features_with_scorer(
-    scorer: &mut Option<BakeScorer<'static>>,
-    features: &[f64],
-    width: u32,
-    height: u32,
-) -> Result<(f64, f64), ZensimError> {
-    let params = ZensimProfile::B.params();
-    let Some(loader) = params.mlp_bytes else {
-        return Ok((0.0, 100.0));
-    };
-    let s = match scorer {
-        Some(s) => s,
-        None => {
-            let (model, bundle) = cached_static_b_model(loader())?;
-            scorer.insert(BakeScorer::with_metadata(
-                model,
-                std::sync::Arc::clone(bundle),
-            )?)
-        }
-    };
-    let raw = s.score_features(features, width, height)?;
-    let score = dispose_mlp_raw(raw, params);
-    Ok((raw, score))
-}
-
-fn cached_static_b_model(
-    bytes: &'static [u8],
-) -> Result<&'static (crate::mlp::Model, std::sync::Arc<ScoreMetadata>), ZensimError> {
-    use std::sync::{Arc, OnceLock};
-    static B_MODEL: OnceLock<(crate::mlp::Model, Arc<ScoreMetadata>)> = OnceLock::new();
-    if let Some(entry) = B_MODEL.get() {
-        return Ok(entry);
-    }
-    let model = crate::mlp::Model::from_bytes(bytes).map_err(|_| ZensimError::ModelLoadFailed {
-        reason: "Model::from_bytes failed to parse the bake header or layer table",
-    })?;
-    let bundle = Arc::new(parse_bake_metadata(&model)?);
-    let _ = B_MODEL.set((model, bundle));
-    Ok(B_MODEL.get().expect("B_MODEL initialized above"))
-}
-
 fn forward_one_bake_with_codec(
     bytes: &'static [u8],
     features: &[f64],
@@ -3124,7 +2968,7 @@ pub fn compute_zensim_with_config(
     };
     // See the identical-shortcut branch above: this function scores via
     // plain linear WEIGHTS, not an MLP bake, so it does not inherit
-    // `combine_scores`'s internal `codec_target()` (`B`) placeholder tag
+    // `combine_scores`'s internal `A` placeholder tag
     // (which every `Zensim::compute*` caller overrides but this standalone
     // function does not go through).
     Ok(result.with_profile(ZensimProfile::LegacyLinearV0_2))
@@ -3268,14 +3112,7 @@ pub(crate) fn combine_scores(
 
     // Placeholder profile tag — every `Zensim::compute*` caller overrides
     // it via `with_profile(self.profile)` before returning to the user.
-    // Uses the canonical codec-target profile (`A`).
-    ZensimResult::new(
-        score,
-        raw_distance,
-        features,
-        ZensimProfile::codec_target(),
-        mean_offset,
-    )
+    ZensimResult::new(score, raw_distance, features, ZensimProfile::A, mean_offset)
 }
 
 #[cfg(test)]

@@ -56,79 +56,6 @@ fn equal(a: &zensim::ZensimResult, b: &zensim::ZensimResult, label: &str) {
     }
 }
 #[test]
-fn b_independent_strides_sdr_hdr_match_packed_zero_ulp() {
-    let _lock = archmage::testing::lock_token_testing();
-    for (w, h) in [(8, 8), (17, 13), (64, 64), (65, 63), (257, 193)] {
-        for prim in [
-            ColorPrimaries::Srgb,
-            ColorPrimaries::DisplayP3,
-            ColorPrimaries::Bt2020,
-        ] {
-            for enc in [
-                None,
-                Some(HdrEncoding::Linear),
-                Some(HdrEncoding::Pq { peak_nits: 1000.0 }),
-                Some(HdrEncoding::Hlg {
-                    peak_nits: 1000.0,
-                    ambient_lux: 5.0,
-                }),
-            ] {
-                let scale = if enc == Some(HdrEncoding::Linear) {
-                    1200.0
-                } else {
-                    1.0
-                };
-                let a = image(w, h, scale, false);
-                let b = image(w, h, scale, true);
-                let strides = [w + 1, w + 7, w + 13];
-                let pa = planes(&a, w, h, strides);
-                let pb = planes(&b, w, h, strides);
-                let mut sa =
-                    StridedPlanar::new(pa.each_ref().map(Vec::as_slice), w, h, strides, prim)
-                        .unwrap();
-                let mut sb =
-                    StridedPlanar::new(pb.each_ref().map(Vec::as_slice), w, h, strides, prim)
-                        .unwrap();
-                if let Some(e) = enc {
-                    sa = sa.with_hdr(e).unwrap();
-                    sb = sb.with_hdr(e).unwrap();
-                }
-                let z = Zensim::new(ZensimProfile::B).with_parallel(false);
-                let baseline = if let Some(e) = enc {
-                    z.compute_hdr(&packed(&a, w, h, prim), &packed(&b, w, h, prim), e)
-                        .unwrap()
-                } else {
-                    z.compute(&packed(&a, w, h, prim), &packed(&b, w, h, prim))
-                        .unwrap()
-                };
-                let cold = z.compute(&sa, &sb).unwrap();
-                equal(&baseline, &cold, "cold planar");
-                let pre = z.precompute_reference(&sa).unwrap();
-                let warm = z
-                    .compute_with_ref_into(&pre, &sb, &mut ZensimScratch::new())
-                    .unwrap();
-                equal(&baseline, &warm, "warm planar");
-                let map = z
-                    .compute_with_ref_and_diffmap(&pre, &sb, DiffmapOptions::default())
-                    .unwrap();
-                equal(&baseline, map.result(), "planar map");
-                assert_eq!(map.diffmap().len(), w * h);
-                if enc.is_none() {
-                    let packed_pre = z.precompute_reference(&packed(&a, w, h, prim)).unwrap();
-                    let packed_map = z
-                        .compute_with_ref_and_diffmap(
-                            &packed_pre,
-                            &packed(&b, w, h, prim),
-                            DiffmapOptions::default(),
-                        )
-                        .unwrap();
-                    assert_eq!(map.diffmap(), packed_map.diffmap());
-                }
-            }
-        }
-    }
-}
-#[test]
 fn strided_planar_checks_extents_and_hdr_parameters() {
     let data = [0.0; 128];
     assert_eq!(
@@ -216,7 +143,8 @@ fn a_planar_sdr_and_hdr_warm_scores_match_packed() {
 
 #[test]
 fn declared_hdr_reference_rejects_sdr_and_other_display_models() {
-    for profile in [ZensimProfile::A, ZensimProfile::B] {
+    {
+        let profile = ZensimProfile::A;
         let p = image(64, 64, 1.0, false);
         let planes = planes(&p, 64, 64, [64; 3]);
         let sdr = StridedPlanar::new(
@@ -289,7 +217,7 @@ fn planar_ingress_matches_packed_with_each_available_simd_tier() {
                     sa = sa.with_hdr(e).unwrap();
                     sb = sb.with_hdr(e).unwrap();
                 }
-                let z = Zensim::new(ZensimProfile::B).with_parallel(false);
+                let z = Zensim::new(ZensimProfile::A).with_parallel(false);
                 let expected = if let Some(e) = enc {
                     z.compute_hdr(&packed(&a, w, h, prim), &packed(&b, w, h, prim), e)
                         .unwrap()
@@ -298,11 +226,13 @@ fn planar_ingress_matches_packed_with_each_available_simd_tier() {
                         .unwrap()
                 };
                 let cache = z.precompute_reference(&sa).unwrap();
-                equal(
-                    &expected,
-                    &z.compute_with_ref_into(&cache, &sb, &mut ZensimScratch::new())
-                        .unwrap(),
-                    "tier planar",
+                let warm = z
+                    .compute_with_ref_into(&cache, &sb, &mut ZensimScratch::new())
+                    .unwrap();
+                assert_eq!(
+                    expected.score().to_bits(),
+                    warm.score().to_bits(),
+                    "tier planar"
                 );
             }
         }
@@ -312,7 +242,8 @@ fn planar_ingress_matches_packed_with_each_available_simd_tier() {
 
 #[test]
 fn mixed_packed_planar_identity_keeps_native_identity_shortcut() {
-    for profile in [ZensimProfile::A, ZensimProfile::B] {
+    {
+        let profile = ZensimProfile::A;
         for prim in [
             ColorPrimaries::Srgb,
             ColorPrimaries::DisplayP3,
@@ -358,118 +289,6 @@ fn mixed_packed_planar_identity_keeps_native_identity_shortcut() {
     }
 }
 
-#[cfg(feature = "zenpsy")]
-#[test]
-fn parent_edge_and_minimum_regions_score_and_map_in_every_simd_tier() {
-    use archmage::testing::{CompileTimePolicy, for_each_token_permutation, lock_token_testing};
-    use zenpsy_api::zenpixels as zp;
-    use zenpsy_api::{
-        EvalOpts, Evaluation, FrameView, PrepareReference, PrepareRegion, WarmReference,
-    };
-    let _lock = lock_token_testing();
-    let mut ran = 0;
-    let report = for_each_token_permutation(CompileTimePolicy::Warn, |tier| {
-        ran += 1;
-        for (pw, ph, rects) in [
-            (
-                128,
-                96,
-                vec![
-                    (120, 0, 8, 8),
-                    (120, 88, 8, 8),
-                    (0, 88, 128, 8),
-                    (120, 0, 8, 96),
-                ],
-            ),
-            (129, 97, vec![(120, 88, 9, 9), (8, 8, 121, 89)]),
-            (8, 8, vec![(0, 0, 8, 8)]),
-        ] {
-            let reference: Vec<[u8; 3]> = (0..pw * ph)
-                .map(|i| {
-                    [
-                        (i * 17 % 251) as u8,
-                        (i * 31 % 253) as u8,
-                        (i * 47 % 255) as u8,
-                    ]
-                })
-                .collect();
-            let z = Zensim::new(ZensimProfile::B).with_parallel(false);
-            let pre = z
-                .precompute_reference(&zensim::RgbSlice::new(&reference, pw, ph))
-                .unwrap();
-            let frame = FrameView::Packed(
-                zp::PixelView::new(
-                    bytemuck::cast_slice(&reference),
-                    pw as u32,
-                    ph as u32,
-                    pw * 3,
-                    &zp::formats::RGB8_SRGB,
-                )
-                .unwrap(),
-            );
-            let prepared = z.warm_reference(&frame, EvalOpts::new()).unwrap();
-            for (x, y, w, h) in rects {
-                let candidate: Vec<[u8; 3]> = (0..w * h)
-                    .map(|i| {
-                        [
-                            (i * 11 % 251) as u8,
-                            (i * 23 % 253) as u8,
-                            (i * 37 % 255) as u8,
-                        ]
-                    })
-                    .collect();
-                let expected = z
-                    .compute_region_with_ref_into(
-                        &pre,
-                        (x, y, w, h),
-                        &zensim::RgbSlice::new(&candidate, w, h),
-                        &mut ZensimScratch::new(),
-                    )
-                    .unwrap();
-                let candidate = FrameView::Packed(
-                    zp::PixelView::new(
-                        bytemuck::cast_slice(&candidate),
-                        w as u32,
-                        h as u32,
-                        w * 3,
-                        &zp::formats::RGB8_SRGB,
-                    )
-                    .unwrap(),
-                );
-                let mut region = prepared
-                    .warm_region(
-                        zp::PixelRect::new(x as u32, y as u32, w as u32, h as u32),
-                        EvalOpts::new(),
-                    )
-                    .unwrap();
-                let scalar = region.evaluate(&candidate, EvalOpts::new()).unwrap();
-                equal(
-                    &expected,
-                    &scalar.result,
-                    &format!("{tier:?} ({x},{y},{w},{h}) score"),
-                );
-                let mapped = region
-                    .evaluate(&candidate, EvalOpts::new().with_native_map())
-                    .unwrap();
-                equal(&expected, &mapped.result, "edge map score");
-                let maps: Vec<_> = mapped.maps().collect();
-                assert_eq!(maps.len(), 1);
-                assert_eq!((maps[0].width(), maps[0].height()), (w as u32, h as u32));
-                for row in 0..h as u32 {
-                    assert!(
-                        maps[0]
-                            .f32_row(row)
-                            .unwrap()
-                            .iter()
-                            .all(|v| v.is_finite() && *v >= 0.0)
-                    );
-                }
-            }
-        }
-    });
-    assert!(ran > 0, "no tier ran: {report:?}");
-}
-
 #[test]
 fn automatic_hdr_requires_matching_declarations_before_scoring_or_identity() {
     let data = image(64, 64, 1.0, false);
@@ -502,7 +321,8 @@ fn automatic_hdr_requires_matching_declarations_before_scoring_or_identity() {
             s
         }
     };
-    for profile in [ZensimProfile::A, ZensimProfile::B] {
+    {
+        let profile = ZensimProfile::A;
         let z = Zensim::new(profile).with_parallel(false);
         for left in declarations {
             for right in declarations {

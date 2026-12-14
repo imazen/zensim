@@ -1,7 +1,5 @@
 //! Native zenpsy adapter. HDR display conditions are explicit factory configuration.
-//! B regions borrow parent moments/Haar planes, keep parent fragility and reference
-//! context, and reflect the candidate at its local edges. A supports
-//! full-frame owned preparation; it refuses the B-specific region operation.
+//! Supports full-frame owned reference preparation for [`ZensimProfile::A`].
 /// The shared metric contract and its compatible Zenpixels types.
 pub use zenpsy_api;
 
@@ -49,7 +47,7 @@ fn native(e: ZensimError) -> api::whereat::At<MetricError> {
     api::whereat::at(MetricError::from_detail(kind, e).with_metric("zensim"))
 }
 
-/// Configured native metric. Defaults to the fast codec target B, SDR.
+/// Configured native metric. Defaults to [`ZensimProfile::A`], SDR.
 #[derive(Clone, Debug)]
 pub struct ZenpsyMetric {
     metric: Zensim,
@@ -58,7 +56,7 @@ pub struct ZenpsyMetric {
 }
 impl Default for ZenpsyMetric {
     fn default() -> Self {
-        Self::new(ZensimProfile::B)
+        Self::new(ZensimProfile::A)
     }
 }
 impl From<Zensim> for ZenpsyMetric {
@@ -71,7 +69,7 @@ impl From<Zensim> for ZenpsyMetric {
     }
 }
 impl ZenpsyMetric {
-    /// Select A or B. Other profiles are refused during preparation.
+    /// Select a profile (`ZensimProfile::A`). Other profiles are refused during preparation.
     pub fn new(profile: ZensimProfile) -> Self {
         Self::from(Zensim::new(profile))
     }
@@ -94,16 +92,12 @@ impl ZenpsyMetric {
     fn effective_diffmap_options(&self) -> crate::DiffmapOptions {
         self.diffmap_options.unwrap_or_default()
     }
-    fn b_map_cfg(&self, opts: EvalOpts<'_>) -> Option<(crate::DiffmapOptions, bool)> {
+    fn map_cfg(&self, opts: EvalOpts<'_>) -> Option<(crate::DiffmapOptions, bool)> {
         opts.diagnostics()
             .then(|| (self.effective_diffmap_options(), opts.skip_scores()))
     }
-    fn profile_map_specs(profile: ZensimProfile) -> &'static [ScoreSpec] {
-        if profile == ZensimProfile::A {
-            &A_MAPS
-        } else {
-            &A_MAPS[..1]
-        }
+    fn profile_map_specs(_profile: ZensimProfile) -> &'static [ScoreSpec] {
+        &A_MAPS
     }
     /// Declare absolute linear nits or an explicit PQ/HLG display model.
     /// Input transfer metadata must agree; no white anchor is inferred.
@@ -132,7 +126,7 @@ impl ZenpsyMetric {
     }
     fn configured(&self, opts: EvalOpts<'_>) -> MetricResult<Zensim> {
         opts.checkpoint()?;
-        if !matches!(self.metric.profile(), ZensimProfile::A | ZensimProfile::B) {
+        if self.metric.profile() != ZensimProfile::A {
             return Err(error(ErrorKind::UnsupportedRequest));
         }
         let allowed = Self::profile_map_specs(self.metric.profile())
@@ -458,302 +452,18 @@ pub struct ZenpsyReference {
     map: Vec<f32>,
     dir_maps: [Vec<f32>; 2],
 }
-/// Region-local scratch with a direct borrow of the B parent's cached planes.
-pub struct ZenpsyRegion<'a> {
-    factory: ZenpsyMetric,
-    rect: zp::PixelRect,
-    view: crate::moments2::WarmRefView<'a>,
-    scratch: ZensimScratch,
-}
-/// Closed-form Profile B heap accounting (mirrors `crate::moments2` without
-/// touching `moments2/mod.rs`, preserving the `b-map-sync` source ledger).
-mod b_plan {
-    use core::mem::size_of;
-    use core::ops::Range;
-
-    const MAX_LANES: usize = 16;
-    const RING: usize = 11;
-    const PARALLEL_PIXELS: usize = 192 * 192;
-    // Exact `size_of::<WarmCompareStrip>()` = 106 `usize`s (848 B on 64-bit, 424 B on 32-bit).
-    const WARM_COMPARE_STRIP_SIZE: usize = 106 * size_of::<usize>();
-    // Exact `size_of::<StripAcc>()` = 12 * RowTotals (26 f64 each) + 6 f64 = 318 * 8 = 2,544 B.
-    const STRIP_ACC_SIZE: usize = 318 * size_of::<f64>();
-
-    #[derive(Clone, Copy)]
-    struct Geom {
-        w: usize,
-        h: usize,
-    }
-
-    #[inline]
-    fn geom4(w: usize, h: usize) -> [Geom; 4] {
-        let g0 = Geom { w, h };
-        let g1 = Geom {
-            w: g0.w.div_ceil(2),
-            h: g0.h.div_ceil(2),
-        };
-        let g2 = Geom {
-            w: g1.w.div_ceil(2),
-            h: g1.h.div_ceil(2),
-        };
-        let g3 = Geom {
-            w: g2.w.div_ceil(2),
-            h: g2.h.div_ceil(2),
-        };
-        [g0, g1, g2, g3]
-    }
-
-    #[inline]
-    fn strip_range_iter(w: usize, h: usize) -> impl ExactSizeIterator<Item = Range<usize>> {
-        let use_strips = w.saturating_mul(h) >= PARALLEL_PIXELS;
-        let step = if use_strips {
-            h.div_ceil(20).next_multiple_of(32).max(32)
-        } else {
-            h.max(1)
-        };
-        (0..h).step_by(step).map(move |s| s..(s + step).min(h))
-    }
-
-    #[inline]
-    fn vec_resize_f32_bytes(len: usize) -> Option<u64> {
-        if len == 0 {
-            return Some(0);
-        }
-        (len.max(4) as u64).checked_mul(size_of::<f32>() as u64)
-    }
-
-    pub(super) fn retained_box_bytes(w: usize, h: usize) -> Option<u64> {
-        let g = geom4(w, h);
-        let color_stride = w.div_ceil(8).checked_add(1)? as u64;
-        let color_rows = h.div_ceil(8).checked_add(1)? as u64;
-        let mut bytes = size_of::<crate::moments2::WarmRefMoments2>() as u64;
-        bytes = bytes.checked_add(
-            color_stride
-                .checked_mul(color_rows)?
-                .checked_mul(size_of::<[f64; 3]>() as u64)?,
-        )?;
-        for s in 0..4 {
-            let padded = g[s].w.checked_next_multiple_of(MAX_LANES)? as u64;
-            let plen = padded.checked_add(MAX_LANES as u64)?;
-            let sh = g[s].h as u64;
-            let per_row = if s < 2 {
-                plen.checked_add(padded.checked_mul(2)?)?
-            } else {
-                plen.checked_add(padded.checked_mul(2)?)?.checked_mul(3)?
-            };
-            bytes = bytes.checked_add(sh.checked_mul(per_row)?.checked_mul(4)?)?;
-            if s < 2 {
-                let cw = g[s + 1].w.checked_next_multiple_of(MAX_LANES)? as u64;
-                let ch = g[s + 1].h as u64;
-                bytes = bytes.checked_add(ch.checked_mul(cw)?.checked_mul(7 * 4)?)?;
-            }
-        }
-        Some(bytes)
-    }
-
-    pub(super) fn retained_heap_bytes(w: usize, h: usize) -> Option<u64> {
-        retained_box_bytes(w, h)?.checked_add(crate::feature_v2::plan::arc_block_pool_bytes())
-    }
-
-    pub(super) fn prepare_peak_bytes(
-        w: usize,
-        h: usize,
-        row_lin_est: u64,
-        row_lin_bnd: u64,
-    ) -> Option<(u64, u64)> {
-        let g = geom4(w, h);
-        let retained = retained_heap_bytes(w, h)?;
-        let vecs_only =
-            retained_box_bytes(w, h)? - size_of::<crate::moments2::WarmRefMoments2>() as u64;
-        let n_strips = strip_range_iter(w, h).len() as u64;
-        let s0_ranges = n_strips.checked_mul(size_of::<Range<usize>>() as u64)?;
-        let plen0 =
-            (g[0].w.checked_next_multiple_of(MAX_LANES)? as u64).checked_add(MAX_LANES as u64)?;
-        let plen1 =
-            (g[1].w.checked_next_multiple_of(MAX_LANES)? as u64).checked_add(MAX_LANES as u64)?;
-        let pair_s0 = plen0.checked_mul(6 * 4)?;
-        let pair_s1 = plen1.checked_mul(6 * 4)?;
-        let haar0_grad = (g[1].h as u64).checked_mul(2 * 8)?;
-        let haar1_grad = (g[2].h as u64).checked_mul(2 * 8)?;
-        let row_xyb = (g[0].h as u64).checked_mul(24)?;
-
-        let mut moments_peak = 0u64;
-        for (s, shape) in g.iter().enumerate() {
-            let ring = shape.h.min(RING) as u64;
-            let padded = shape.w.checked_next_multiple_of(MAX_LANES)? as u64;
-            let ch = if s < 2 { 1u64 } else { 3u64 };
-            let m0 = ring.checked_mul(ch.checked_mul(
-                (size_of::<Vec<f32>>() as u64).checked_add(padded.checked_mul(4)?)?,
-            )?)?;
-            let grads = (shape.h as u64).checked_mul(ch.checked_mul(8)?)?;
-            moments_peak = moments_peak.max(m0.checked_add(grads)?);
-        }
-
-        let base = vecs_only
-            .checked_add(s0_ranges)?
-            .checked_add(pair_s0)?
-            .checked_add(pair_s1)?
-            .checked_add(haar0_grad)?
-            .checked_add(haar1_grad)?
-            .checked_add(row_xyb)?
-            .checked_add(moments_peak)?;
-
-        let est = base.checked_add(row_lin_est)?.max(retained);
-        let bnd = base.checked_add(row_lin_bnd)?.max(retained);
-        Some((est, bnd))
-    }
-
-    pub(super) fn warm_compare_strip_bytes(w: usize, h: usize) -> Option<u64> {
-        let g = geom4(w, h);
-        let plen0 =
-            (g[0].w.checked_next_multiple_of(MAX_LANES)? as u64).checked_add(MAX_LANES as u64)?;
-        let plen1 =
-            (g[1].w.checked_next_multiple_of(MAX_LANES)? as u64).checked_add(MAX_LANES as u64)?;
-        let mut bytes = plen0
-            .checked_mul(6 * 4)?
-            .checked_add(plen1.checked_mul(6 * 4)?)?;
-        for (s, shape) in g.iter().enumerate() {
-            let ring = shape.h.min(RING) as u64;
-            let padded = shape.w.checked_next_multiple_of(MAX_LANES)? as u64;
-            let plen = padded.checked_add(MAX_LANES as u64)?;
-            let ch = if s < 2 { 1u64 } else { 3u64 };
-            let vec_hdrs = (2 * ch).checked_mul(size_of::<Vec<f32>>() as u64)?;
-            let row_data = ch.checked_mul(plen.checked_add(padded)?.checked_mul(4)?)?;
-            bytes = bytes.checked_add(ring.checked_mul(vec_hdrs.checked_add(row_data)?)?)?;
-        }
-        Some(bytes)
-    }
-
-    pub(super) const fn warm_strips_vec_bytes() -> u64 {
-        let cap = if WARM_COMPARE_STRIP_SIZE == 1 {
-            8
-        } else if WARM_COMPARE_STRIP_SIZE <= 1024 {
-            4
-        } else {
-            1
-        };
-        (cap * WARM_COMPARE_STRIP_SIZE) as u64
-    }
-
-    pub(super) fn warm_diffmap_scratch_bytes(w: usize, h: usize) -> Option<u64> {
-        let g = geom4(w, h);
-        let mut bytes = vec_resize_f32_bytes(w.checked_mul(h)?)?;
-        let mut max_lens = [0usize; 4];
-        for r in strip_range_iter(w, h) {
-            let lens = [
-                r.len().checked_mul(g[0].w)?,
-                (r.end.div_ceil(2) - (r.start >> 1)).checked_mul(g[1].w)?,
-                (r.end.div_ceil(4) - (r.start >> 2)).checked_mul(g[2].w)?,
-                (r.end.div_ceil(8) - (r.start >> 3)).checked_mul(g[3].w)?,
-            ];
-            for (m, l) in max_lens.iter_mut().zip(lens) {
-                *m = (*m).max(l);
-            }
-        }
-        for len in max_lens {
-            bytes = bytes.checked_add(vec_resize_f32_bytes(len)?)?;
-        }
-        Some(bytes)
-    }
-
-    fn cold_strip_bytes(w: usize, h: usize) -> Option<u64> {
-        let g = geom4(w, h);
-        let mut bytes = 0u64;
-        for (s, shape) in g.iter().enumerate() {
-            let ring = shape.h.min(RING) as u64;
-            let padded = shape.w.checked_next_multiple_of(MAX_LANES)? as u64;
-            let plen = padded.checked_add(MAX_LANES as u64)?;
-            if s < 2 {
-                let ring_row = (4u64 * size_of::<Vec<f32>>() as u64)
-                    .checked_add(plen.checked_add(padded)?.checked_mul(2 * 4)?)?;
-                let pairs = plen.checked_mul(12 * 4)?;
-                bytes = bytes.checked_add(ring.checked_mul(ring_row)?.checked_add(pairs)?)?;
-            } else {
-                let ring_row = (12u64 * size_of::<Vec<f32>>() as u64)
-                    .checked_add(plen.checked_add(padded)?.checked_mul(6 * 4)?)?;
-                bytes = bytes.checked_add(ring.checked_mul(ring_row)?)?;
-            }
-        }
-        Some(bytes)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn cold_walk_total_bytes(
-        w: usize,
-        h: usize,
-        row_lin_est: u64,
-        row_lin_bnd: u64,
-        est_threads: usize,
-        bnd_threads: usize,
-        scorer_bytes: u64,
-        features_bytes: u64,
-    ) -> Option<(u64, u64)> {
-        let n_strips = strip_range_iter(w, h).len();
-        let ranges = (n_strips as u64).checked_mul(size_of::<Range<usize>>() as u64)?;
-        let strip_acc_cap = if n_strips == 0 {
-            0
-        } else if STRIP_ACC_SIZE > 1024 {
-            n_strips.next_power_of_two()
-        } else {
-            n_strips.max(4).next_power_of_two()
-        };
-        let strip_results = (strip_acc_cap as u64).checked_mul(STRIP_ACC_SIZE as u64)?;
-        let one = cold_strip_bytes(w, h)?;
-
-        let est_w = if cfg!(feature = "threads") && est_threads > 1 && n_strips > 1 {
-            n_strips.min(est_threads) as u64
-        } else {
-            1
-        };
-        let bnd_w = if cfg!(feature = "threads") && bnd_threads > 1 && n_strips > 1 {
-            n_strips.min(bnd_threads) as u64
-        } else {
-            1
-        };
-
-        let est_per = one.checked_add(row_lin_est.checked_mul(2)?)?;
-        let bnd_per = one.checked_add(row_lin_bnd.checked_mul(2)?)?;
-
-        let est_walk = ranges
-            .checked_add(strip_results)?
-            .checked_add(est_w.checked_mul(est_per)?)?;
-        let bnd_par_extra = if bnd_w > 1 {
-            strip_results.checked_add(bnd_w.checked_mul(1024)?)?
-        } else {
-            0
-        };
-        let bnd_walk = ranges
-            .checked_add(strip_results)?
-            .checked_add(bnd_par_extra)?
-            .checked_add(bnd_w.checked_mul(bnd_per)?)?;
-
-        let post_pack = strip_results.checked_add(features_bytes)?;
-        let post_score = features_bytes.checked_add(scorer_bytes)?;
-        let est = est_walk.max(post_pack).max(post_score);
-        let bnd = bnd_walk.max(post_pack).max(post_score).max(est);
-        Some((est, bnd))
-    }
-}
 
 // Closed-form resource planning constants (allocation-free; never parses bakes).
 const MAX_DIM: u32 = 1 << 24;
-const B_FEATURES_BYTES: u64 = 288 * core::mem::size_of::<f64>() as u64;
 const A_FEATURES_BYTES: u64 = 720 * core::mem::size_of::<f64>() as u64;
 // Process-wide OnceLock parsed bake + metadata caches (`cached_profile_model` +
-// `cached_bake_metadata` for cold/A, and `cached_static_b_model` for warm B).
-const B_MODEL_ONCE_EST: u64 = 224 * 1024;
-const B_MODEL_ONCE_BND: u64 = 336 * 1024;
+// `cached_bake_metadata`).
 const A_MODEL_ONCE_EST: u64 = 796 * 1024;
 const A_MODEL_ONCE_BND: u64 = 832 * 1024;
 // Per-instance `BakeScorer` heap footprint (Predictor activations + dense layout + inputs).
-const B_SCORER_HEAP_EST: u64 = 8_716;
-const B_SCORER_HEAP_BND: u64 = 9_216;
 const A_SCORER_HEAP_EST: u64 = 12_288;
 const A_SCORER_HEAP_BND: u64 = 16_384;
 // Wall-time nanoseconds per pixel for `ComputeEstimate` (informational).
-const B_PREP_NS_PER_PX: u64 = 7;
-const B_EVAL_NS_PER_PX: u64 = 8;
-const B_COLD_NS_PER_PX: u64 = 13;
 const A_PREP_NS_PER_PX: u64 = 3;
 const A_EVAL_NS_PER_PX: u64 = 33;
 const A_COLD_NS_PER_PX: u64 = 37;
@@ -761,7 +471,6 @@ const A_COLD_NS_PER_PX: u64 = 37;
 struct SpecProps {
     srgb_u8: bool,
     need_gamut: bool,
-    is_planar: bool,
 }
 
 fn validate_zensim_spec(spec: &FrameSpec, hdr: Option<HdrEncoding>) -> MetricResult<SpecProps> {
@@ -772,12 +481,12 @@ fn validate_zensim_spec(spec: &FrameSpec, hdr: Option<HdrEncoding>) -> MetricRes
     if spec.orientation() != zp::Orientation::Identity {
         return Err(error(ErrorKind::UnsupportedInput));
     }
-    let (color, srgb, is_planar) = match spec.layout() {
+    let (color, srgb) = match spec.layout() {
         FrameLayoutSpec::Packed(fmt) => {
             if fmt.layout() != zp::SampleLayout::RGB8 && fmt.layout() != zp::SampleLayout::RGBF32 {
                 return Err(error(ErrorKind::UnsupportedInput));
             }
-            (fmt.color(), fmt.layout() == zp::SampleLayout::RGB8, false)
+            (fmt.color(), fmt.layout() == zp::SampleLayout::RGB8)
         }
         FrameLayoutSpec::Planar(p) => {
             let roles = [zp::PlaneRole::R, zp::PlaneRole::G, zp::PlaneRole::B];
@@ -795,7 +504,7 @@ fn validate_zensim_spec(spec: &FrameSpec, hdr: Option<HdrEncoding>) -> MetricRes
             let c = p
                 .color()
                 .ok_or_else(|| error(ErrorKind::UnsupportedInput))?;
-            (c, false, true)
+            (c, false)
         }
         _ => return Err(error(ErrorKind::UnsupportedInput)),
     };
@@ -835,12 +544,11 @@ fn validate_zensim_spec(spec: &FrameSpec, hdr: Option<HdrEncoding>) -> MetricRes
     Ok(SpecProps {
         srgb_u8: srgb,
         need_gamut: *primaries != zp::Primaries::Bt709,
-        is_planar,
     })
 }
 
-fn check_map_request(query: &ResourceQuery<'_>, is_b: bool) -> MetricResult<u64> {
-    let allowed = if is_b { &A_MAPS[..1] } else { &A_MAPS[..] };
+fn check_map_request(query: &ResourceQuery<'_>) -> MetricResult<u64> {
+    let allowed = &A_MAPS[..];
     match query.map_request() {
         MapRequest::None => Ok(0),
         MapRequest::Named("") => Err(error(ErrorKind::InvalidConfig)),
@@ -859,16 +567,15 @@ fn check_map_request(query: &ResourceQuery<'_>, is_b: bool) -> MetricResult<u64>
     }
 }
 
-fn extra_map_scratch(w: usize, h: usize, count: u64, masking: bool, is_b: bool) -> Option<u64> {
+fn extra_map_scratch(w: usize, h: usize, count: u64, masking: bool) -> Option<u64> {
     let pw = crate::blur::pyramid_plane_stride(w.max(64)) as u64;
     let ph = h.max(64) as u64;
-    let (mw, mh) = if is_b { (w as u64, h as u64) } else { (pw, ph) };
     let mask = if masking {
-        (mw + 1).checked_mul(mh + 1)?.checked_mul(16)?
+        (pw + 1).checked_mul(ph + 1)?.checked_mul(16)?
     } else {
         0
     };
-    let extra = if !is_b && count > 1 {
+    let extra = if count > 1 {
         pw.checked_mul(ph)?.checked_mul(12 * (count - 1))?
     } else {
         0
@@ -973,34 +680,16 @@ fn wall_ms(px: u64, ns_per_px: u64, threads: usize) -> u64 {
     px.saturating_mul(ns_per_px) / speedup / 1_000_000
 }
 
-#[inline]
-fn b_row_lin_bytes(w: usize, props: &SpecProps, hdr: Option<HdrEncoding>) -> (u64, u64) {
-    // `RowConvertScratch::lin` (`Vec<[f32; 3]>`, elem size 12 <= 1024) rounds up to
-    // `RawVec`'s minimum non-zero capacity of 4 on `resize`.
-    let row = (w.max(4) as u64).saturating_mul(12);
-    if hdr.is_some() || props.need_gamut || (!props.srgb_u8 && !props.is_planar) {
-        (row, row)
-    } else if props.is_planar {
-        // Aligned planar F32 takes the zero-copy path; unaligned planar falls back to `scratch.lin`.
-        (0, row)
-    } else {
-        (0, 0)
-    }
-}
-
 fn plan_zensim(
     metric: &ZenpsyMetric,
     op: OperationKind,
     query: &ResourceQuery<'_>,
     bound_size: Option<(u32, u32)>,
 ) -> MetricResult<ResourcePlan> {
-    let is_b = match metric.metric.profile() {
-        ZensimProfile::B => true,
-        ZensimProfile::A => false,
-        #[allow(unreachable_patterns)]
-        _ => return Err(error(ErrorKind::UnsupportedRequest)),
-    };
-    let map_count = check_map_request(query, is_b)?;
+    if metric.metric.profile() != ZensimProfile::A {
+        return Err(error(ErrorKind::UnsupportedRequest));
+    }
+    let map_count = check_map_request(query)?;
     let want_map = map_count > 0;
     let masking = metric
         .effective_diffmap_options()
@@ -1016,78 +705,33 @@ fn plan_zensim(
         (0, 0)
     };
 
-    if matches!(
-        op,
-        OperationKind::PrepareRegion { .. } | OperationKind::WarmRegionEvaluate { .. }
-    ) && !is_b
-    {
-        return Err(error(ErrorKind::UnsupportedRequest));
-    }
-
     match op {
-        OperationKind::PrepareRegion { region } => {
-            let (pw, ph) = bound_size.unwrap_or_else(|| query.reference().size());
-            let _ = check_dims_and_limits(region.width, region.height, metric, query)?;
-            if region.width < 8 || region.height < 8 {
-                return Err(error(ErrorKind::TooSmall));
-            }
-            if region.x.checked_add(region.width).is_none_or(|e| e > pw)
-                || region.y.checked_add(region.height).is_none_or(|e| e > ph)
-            {
-                return Err(error(ErrorKind::DimensionMismatch));
-            }
-            // Region preparation borrows the parent cache with zero heap allocation
-            // aside from `ZensimScratch::new()` (`Arc<BlockPool>` when `threads` enabled).
-            let ret = crate::feature_v2::plan::arc_block_pool_bytes();
-            let ctx = amount(B_MODEL_ONCE_EST + rayon_est, B_MODEL_ONCE_BND + rayon_bnd);
-            Ok(ResourcePlan::modeled(op)
-                .with_context_init(MemoryFootprint::host_only(ctx))
-                .with_prepare_peak(MemoryFootprint::host_only(MemoryAmount::exact(ret)))
-                .with_retained(MemoryFootprint::host_only(MemoryAmount::exact(ret)))
-                .with_wall_ms(0)
-                .with_max_scaling_threads(1))
-        }
         OperationKind::PrepareReference => {
             let r = query.reference();
             let props = validate_zensim_spec(r, metric.hdr)?;
             let px = check_dims_and_limits(r.width(), r.height(), metric, query)?;
             let (w, h) = (r.width() as usize, r.height() as usize);
-            if is_b {
-                let (lin_est, lin_bnd) = b_row_lin_bytes(w, &props, metric.hdr);
-                let ret =
-                    b_plan::retained_heap_bytes(w, h).ok_or_else(|| error(ErrorKind::Resource))?;
-                let (prep_est, prep_bnd) = b_plan::prepare_peak_bytes(w, h, lin_est, lin_bnd)
-                    .ok_or_else(|| error(ErrorKind::Resource))?;
-                let ctx = amount(B_MODEL_ONCE_EST + rayon_est, B_MODEL_ONCE_BND + rayon_bnd);
-                Ok(ResourcePlan::modeled(op)
-                    .with_context_init(MemoryFootprint::host_only(ctx))
-                    .with_prepare_peak(MemoryFootprint::host_only(amount(prep_est, prep_bnd)))
-                    .with_retained(MemoryFootprint::host_only(MemoryAmount::exact(ret)))
-                    .with_wall_ms(wall_ms(px, B_PREP_NS_PER_PX, 1))
-                    .with_max_scaling_threads(1))
-            } else {
-                let ret = crate::feature_v2::plan::a_retained_heap_bytes(w, h)
-                    .ok_or_else(|| error(ErrorKind::Resource))?;
-                let (prep_est, prep_bnd) = crate::feature_v2::plan::a_prepare_peak_bytes(
-                    w,
-                    h,
-                    est_t,
-                    bnd_t,
-                    props.srgb_u8,
-                    props.need_gamut,
-                )
+            let ret = crate::feature_v2::plan::a_retained_heap_bytes(w, h)
                 .ok_or_else(|| error(ErrorKind::Resource))?;
-                let ctx = amount(A_MODEL_ONCE_EST + rayon_est, A_MODEL_ONCE_BND + rayon_bnd);
-                let scale_t = bnd_t.clamp(1, 16) as u16;
-                Ok(ResourcePlan::modeled(op)
-                    .with_context_init(MemoryFootprint::host_only(ctx))
-                    .with_prepare_peak(MemoryFootprint::host_only(amount(prep_est, prep_bnd)))
-                    .with_retained(MemoryFootprint::host_only(MemoryAmount::exact(ret)))
-                    .with_wall_ms(wall_ms(px, A_PREP_NS_PER_PX, est_t))
-                    .with_max_scaling_threads(scale_t))
-            }
+            let (prep_est, prep_bnd) = crate::feature_v2::plan::a_prepare_peak_bytes(
+                w,
+                h,
+                est_t,
+                bnd_t,
+                props.srgb_u8,
+                props.need_gamut,
+            )
+            .ok_or_else(|| error(ErrorKind::Resource))?;
+            let ctx = amount(A_MODEL_ONCE_EST + rayon_est, A_MODEL_ONCE_BND + rayon_bnd);
+            let scale_t = bnd_t.clamp(1, 16) as u16;
+            Ok(ResourcePlan::modeled(op)
+                .with_context_init(MemoryFootprint::host_only(ctx))
+                .with_prepare_peak(MemoryFootprint::host_only(amount(prep_est, prep_bnd)))
+                .with_retained(MemoryFootprint::host_only(MemoryAmount::exact(ret)))
+                .with_wall_ms(wall_ms(px, A_PREP_NS_PER_PX, est_t))
+                .with_max_scaling_threads(scale_t))
         }
-        OperationKind::WarmEvaluate | OperationKind::WarmRegionEvaluate { .. } => {
+        OperationKind::WarmEvaluate => {
             let c = query.effective_candidate();
             let props = validate_zensim_spec(c, metric.hdr)?;
             let px = check_dims_and_limits(c.width(), c.height(), metric, query)?;
@@ -1096,118 +740,62 @@ fn plan_zensim(
             {
                 return Err(error(ErrorKind::DimensionMismatch));
             }
-            if matches!(op, OperationKind::WarmRegionEvaluate { .. })
-                && (c.width() < 8 || c.height() < 8)
-            {
-                return Err(error(ErrorKind::TooSmall));
-            }
             let (w, h) = (c.width() as usize, c.height() as usize);
             let map_bytes = px
                 .checked_mul(4 * map_count)
                 .ok_or_else(|| error(ErrorKind::Resource))?;
             let extra_dm = if want_map {
-                extra_map_scratch(w, h, map_count, masking, is_b)
+                extra_map_scratch(w, h, map_count, masking)
                     .ok_or_else(|| error(ErrorKind::Resource))?
             } else {
                 0
             };
 
-            if is_b {
-                let (lin_est, lin_bnd) = b_row_lin_bytes(w, &props, metric.hdr);
-                let strip = b_plan::warm_compare_strip_bytes(w, h)
-                    .ok_or_else(|| error(ErrorKind::Resource))?;
-                let strips_vec = b_plan::warm_strips_vec_bytes();
-                let dm = if want_map {
-                    b_plan::warm_diffmap_scratch_bytes(w, h)
-                        .and_then(|v| v.checked_add(extra_dm))
-                        .ok_or_else(|| error(ErrorKind::Resource))?
-                } else {
-                    0
-                };
-                let est_s = strips_vec
-                    .checked_add(strip)
-                    .and_then(|v| v.checked_add(lin_est))
-                    .and_then(|v| v.checked_add(dm))
-                    .and_then(|v| v.checked_add(B_SCORER_HEAP_EST))
-                    .ok_or_else(|| error(ErrorKind::Resource))?;
-                // Owned evaluation also holds the 288-f64 `ZensimResult::features`
-                // vector while `WarmBScratch` is live; include it in `bnd_s` so
-                // callers checking owned score-only peak against `eval_scratch`
-                // alone (like `verify_live_metric_plans`) also see zero misses.
-                let owned_feat_bnd = if delivery == OutputDelivery::Owned {
-                    B_FEATURES_BYTES
-                } else {
-                    0
-                };
-                let bnd_s = strips_vec
-                    .checked_add(strip)
-                    .and_then(|v| v.checked_add(lin_bnd))
-                    .and_then(|v| v.checked_add(dm))
-                    .and_then(|v| v.checked_add(B_SCORER_HEAP_BND))
-                    .and_then(|v| v.checked_add(owned_feat_bnd))
-                    .ok_or_else(|| error(ErrorKind::Resource))?;
-                let out_bytes = if delivery == OutputDelivery::Lending {
-                    0
-                } else {
-                    B_FEATURES_BYTES
-                        .checked_add(map_bytes)
-                        .ok_or_else(|| error(ErrorKind::Resource))?
-                };
-                let ctx = amount(B_MODEL_ONCE_EST + rayon_est, B_MODEL_ONCE_BND + rayon_bnd);
-                Ok(ResourcePlan::modeled(op)
-                    .with_context_init(MemoryFootprint::host_only(ctx))
-                    .with_eval_scratch(MemoryFootprint::host_only(amount(est_s, bnd_s)))
-                    .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out_bytes)))
-                    .with_wall_ms(wall_ms(px, B_EVAL_NS_PER_PX, 1))
-                    .with_max_scaling_threads(1)
-                    .with_concurrency(lanes))
+            let (est_s, bnd_s) = if want_map {
+                let (e, b) = crate::feature_v2::plan::a_warm_diffmap_scratch_bytes(
+                    w,
+                    h,
+                    est_t,
+                    bnd_t,
+                    props.srgb_u8,
+                    props.need_gamut,
+                    metric.hdr.is_some(),
+                    A_SCORER_HEAP_BND,
+                    A_FEATURES_BYTES,
+                )
+                .ok_or_else(|| error(ErrorKind::Resource))?;
+                (e.saturating_add(extra_dm), b.saturating_add(extra_dm))
             } else {
-                let (est_s, bnd_s) = if want_map {
-                    let (e, b) = crate::feature_v2::plan::a_warm_diffmap_scratch_bytes(
-                        w,
-                        h,
-                        est_t,
-                        bnd_t,
-                        props.srgb_u8,
-                        props.need_gamut,
-                        metric.hdr.is_some(),
-                        A_SCORER_HEAP_BND,
-                        A_FEATURES_BYTES,
-                    )
-                    .ok_or_else(|| error(ErrorKind::Resource))?;
-                    (e.saturating_add(extra_dm), b.saturating_add(extra_dm))
-                } else {
-                    crate::feature_v2::plan::a_walk_total_bytes(
-                        w,
-                        h,
-                        est_t,
-                        bnd_t,
-                        true,
-                        props.srgb_u8,
-                        props.need_gamut,
-                        metric.hdr.is_some(),
-                        A_SCORER_HEAP_EST,
-                        A_FEATURES_BYTES,
-                    )
+                crate::feature_v2::plan::a_walk_total_bytes(
+                    w,
+                    h,
+                    est_t,
+                    bnd_t,
+                    true,
+                    props.srgb_u8,
+                    props.need_gamut,
+                    metric.hdr.is_some(),
+                    A_SCORER_HEAP_EST,
+                    A_FEATURES_BYTES,
+                )
+                .ok_or_else(|| error(ErrorKind::Resource))?
+            };
+            let out_bytes = if delivery == OutputDelivery::Lending {
+                0
+            } else {
+                A_FEATURES_BYTES
+                    .checked_add(map_bytes)
                     .ok_or_else(|| error(ErrorKind::Resource))?
-                };
-                let out_bytes = if delivery == OutputDelivery::Lending {
-                    0
-                } else {
-                    A_FEATURES_BYTES
-                        .checked_add(map_bytes)
-                        .ok_or_else(|| error(ErrorKind::Resource))?
-                };
-                let ctx = amount(A_MODEL_ONCE_EST + rayon_est, A_MODEL_ONCE_BND + rayon_bnd);
-                let scale_t = bnd_t.clamp(1, 16) as u16;
-                Ok(ResourcePlan::modeled(op)
-                    .with_context_init(MemoryFootprint::host_only(ctx))
-                    .with_eval_scratch(MemoryFootprint::host_only(amount(est_s, bnd_s)))
-                    .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out_bytes)))
-                    .with_wall_ms(wall_ms(px, A_EVAL_NS_PER_PX, est_t))
-                    .with_max_scaling_threads(scale_t)
-                    .with_concurrency(lanes))
-            }
+            };
+            let ctx = amount(A_MODEL_ONCE_EST + rayon_est, A_MODEL_ONCE_BND + rayon_bnd);
+            let scale_t = bnd_t.clamp(1, 16) as u16;
+            Ok(ResourcePlan::modeled(op)
+                .with_context_init(MemoryFootprint::host_only(ctx))
+                .with_eval_scratch(MemoryFootprint::host_only(amount(est_s, bnd_s)))
+                .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out_bytes)))
+                .with_wall_ms(wall_ms(px, A_EVAL_NS_PER_PX, est_t))
+                .with_max_scaling_threads(scale_t)
+                .with_concurrency(lanes))
         }
         OperationKind::Evaluate => {
             let r = query.reference();
@@ -1222,7 +810,6 @@ fn plan_zensim(
                 SpecProps {
                     srgb_u8: r_props.srgb_u8,
                     need_gamut: r_props.need_gamut,
-                    is_planar: r_props.is_planar,
                 }
             };
             let (w, h) = (r.width() as usize, r.height() as usize);
@@ -1230,176 +817,99 @@ fn plan_zensim(
                 .checked_mul(4 * map_count)
                 .ok_or_else(|| error(ErrorKind::Resource))?;
             let extra_dm = if want_map {
-                extra_map_scratch(w, h, map_count, masking, is_b)
+                extra_map_scratch(w, h, map_count, masking)
                     .ok_or_else(|| error(ErrorKind::Resource))?
             } else {
                 0
             };
 
-            if is_b {
-                let out_bytes = if delivery == OutputDelivery::Lending {
-                    0
-                } else {
-                    B_FEATURES_BYTES
-                        .checked_add(map_bytes)
-                        .ok_or_else(|| error(ErrorKind::Resource))?
-                };
-                let (est_s, bnd_s, scale_t) = if want_map {
-                    // Cold map falls back to `warm_reference` + `warm.evaluate`.
-                    let (r_lin_est, r_lin_bnd) = b_row_lin_bytes(w, &r_props, metric.hdr);
-                    let (c_lin_est, c_lin_bnd) = b_row_lin_bytes(w, &c_props, metric.hdr);
-                    let ret = b_plan::retained_heap_bytes(w, h)
-                        .ok_or_else(|| error(ErrorKind::Resource))?;
-                    let (prep_est, prep_bnd) =
-                        b_plan::prepare_peak_bytes(w, h, r_lin_est, r_lin_bnd)
-                            .ok_or_else(|| error(ErrorKind::Resource))?;
-                    let strip = b_plan::warm_compare_strip_bytes(w, h)
-                        .ok_or_else(|| error(ErrorKind::Resource))?;
-                    let strips_vec = b_plan::warm_strips_vec_bytes();
-                    let dm = b_plan::warm_diffmap_scratch_bytes(w, h)
-                        .and_then(|v| v.checked_add(extra_dm))
-                        .ok_or_else(|| error(ErrorKind::Resource))?;
-                    let warm_est = strips_vec
-                        .checked_add(strip)
-                        .and_then(|v| v.checked_add(c_lin_est))
-                        .and_then(|v| v.checked_add(dm))
-                        .and_then(|v| v.checked_add(B_SCORER_HEAP_EST))
-                        .ok_or_else(|| error(ErrorKind::Resource))?;
-                    let warm_bnd = strips_vec
-                        .checked_add(strip)
-                        .and_then(|v| v.checked_add(c_lin_bnd))
-                        .and_then(|v| v.checked_add(dm))
-                        .and_then(|v| v.checked_add(B_SCORER_HEAP_BND))
-                        .ok_or_else(|| error(ErrorKind::Resource))?;
-                    let est = prep_est.max(
-                        ret.checked_add(warm_est)
-                            .ok_or_else(|| error(ErrorKind::Resource))?,
-                    );
-                    let bnd = prep_bnd.max(
-                        ret.checked_add(warm_bnd)
-                            .ok_or_else(|| error(ErrorKind::Resource))?,
-                    );
-                    (est, bnd, 1u16)
-                } else {
-                    let (r_lin_est, r_lin_bnd) = b_row_lin_bytes(w, &r_props, metric.hdr);
-                    let (c_lin_est, c_lin_bnd) = b_row_lin_bytes(w, &c_props, metric.hdr);
-                    let lin_est = r_lin_est.max(c_lin_est);
-                    let lin_bnd = r_lin_bnd.max(c_lin_bnd);
-                    let (tot_est, tot_bnd) = b_plan::cold_walk_total_bytes(
-                        w,
-                        h,
-                        lin_est,
-                        lin_bnd,
-                        est_t,
-                        bnd_t,
-                        B_SCORER_HEAP_BND,
-                        B_FEATURES_BYTES,
-                    )
-                    .ok_or_else(|| error(ErrorKind::Resource))?;
-                    // `total = eval_scratch + output`; subtract `out_bytes` so `eval_scratch + output`
-                    // equals the exact peak without double-counting `features`.
-                    let est = tot_est.saturating_sub(out_bytes);
-                    let bnd = tot_bnd.saturating_sub(out_bytes).max(est);
-                    let st = bnd_t.clamp(1, 16) as u16;
-                    (est, bnd, st)
-                };
-                let ctx = amount(B_MODEL_ONCE_EST + rayon_est, B_MODEL_ONCE_BND + rayon_bnd);
-                Ok(ResourcePlan::modeled(op)
-                    .with_context_init(MemoryFootprint::host_only(ctx))
-                    .with_eval_scratch(MemoryFootprint::host_only(amount(est_s, bnd_s)))
-                    .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out_bytes)))
-                    .with_wall_ms(wall_ms(px, B_COLD_NS_PER_PX, est_t))
-                    .with_max_scaling_threads(scale_t)
-                    .with_concurrency(lanes))
+            let out_bytes = if delivery == OutputDelivery::Lending {
+                0
             } else {
-                let out_bytes = if delivery == OutputDelivery::Lending {
-                    0
-                } else {
-                    A_FEATURES_BYTES
-                        .checked_add(map_bytes)
-                        .ok_or_else(|| error(ErrorKind::Resource))?
-                };
-                let (est_s, bnd_s) = if want_map || metric.hdr.is_some() {
-                    // Cold map or HDR Profile A falls back to `warm_reference` + `warm.evaluate`.
-                    let ret = crate::feature_v2::plan::a_retained_heap_bytes(w, h)
-                        .ok_or_else(|| error(ErrorKind::Resource))?;
-                    let (prep_est, prep_bnd) = crate::feature_v2::plan::a_prepare_peak_bytes(
-                        w,
-                        h,
-                        est_t,
-                        bnd_t,
-                        r_props.srgb_u8,
-                        r_props.need_gamut,
-                    )
+                A_FEATURES_BYTES
+                    .checked_add(map_bytes)
+                    .ok_or_else(|| error(ErrorKind::Resource))?
+            };
+            let (est_s, bnd_s) = if want_map || metric.hdr.is_some() {
+                // Cold map or HDR Profile A falls back to `warm_reference` + `warm.evaluate`.
+                let ret = crate::feature_v2::plan::a_retained_heap_bytes(w, h)
                     .ok_or_else(|| error(ErrorKind::Resource))?;
-                    let (warm_est, warm_bnd) = if want_map {
-                        let (e, b) = crate::feature_v2::plan::a_warm_diffmap_scratch_bytes(
-                            w,
-                            h,
-                            est_t,
-                            bnd_t,
-                            c_props.srgb_u8,
-                            c_props.need_gamut,
-                            metric.hdr.is_some(),
-                            A_SCORER_HEAP_BND,
-                            A_FEATURES_BYTES,
-                        )
-                        .ok_or_else(|| error(ErrorKind::Resource))?;
-                        (e.saturating_add(extra_dm), b.saturating_add(extra_dm))
-                    } else {
-                        crate::feature_v2::plan::a_walk_total_bytes(
-                            w,
-                            h,
-                            est_t,
-                            bnd_t,
-                            true,
-                            c_props.srgb_u8,
-                            c_props.need_gamut,
-                            true,
-                            A_SCORER_HEAP_EST,
-                            A_FEATURES_BYTES,
-                        )
-                        .ok_or_else(|| error(ErrorKind::Resource))?
-                    };
-                    let est = prep_est.max(
-                        ret.checked_add(warm_est)
-                            .ok_or_else(|| error(ErrorKind::Resource))?,
-                    );
-                    let bnd = prep_bnd.max(
-                        ret.checked_add(warm_bnd)
-                            .ok_or_else(|| error(ErrorKind::Resource))?,
-                    );
-                    (est, bnd)
-                } else {
-                    let srgb_u8 = r_props.srgb_u8 && c_props.srgb_u8;
-                    let need_gamut = r_props.need_gamut || c_props.need_gamut;
-                    let (tot_est, tot_bnd) = crate::feature_v2::plan::a_walk_total_bytes(
+                let (prep_est, prep_bnd) = crate::feature_v2::plan::a_prepare_peak_bytes(
+                    w,
+                    h,
+                    est_t,
+                    bnd_t,
+                    r_props.srgb_u8,
+                    r_props.need_gamut,
+                )
+                .ok_or_else(|| error(ErrorKind::Resource))?;
+                let (warm_est, warm_bnd) = if want_map {
+                    let (e, b) = crate::feature_v2::plan::a_warm_diffmap_scratch_bytes(
                         w,
                         h,
                         est_t,
                         bnd_t,
-                        false,
-                        srgb_u8,
-                        need_gamut,
-                        false,
-                        A_SCORER_HEAP_EST,
+                        c_props.srgb_u8,
+                        c_props.need_gamut,
+                        metric.hdr.is_some(),
+                        A_SCORER_HEAP_BND,
                         A_FEATURES_BYTES,
                     )
                     .ok_or_else(|| error(ErrorKind::Resource))?;
-                    let est = tot_est.saturating_sub(out_bytes);
-                    let bnd = tot_bnd.saturating_sub(out_bytes).max(est);
-                    (est, bnd)
+                    (e.saturating_add(extra_dm), b.saturating_add(extra_dm))
+                } else {
+                    crate::feature_v2::plan::a_walk_total_bytes(
+                        w,
+                        h,
+                        est_t,
+                        bnd_t,
+                        true,
+                        c_props.srgb_u8,
+                        c_props.need_gamut,
+                        true,
+                        A_SCORER_HEAP_EST,
+                        A_FEATURES_BYTES,
+                    )
+                    .ok_or_else(|| error(ErrorKind::Resource))?
                 };
-                let ctx = amount(A_MODEL_ONCE_EST + rayon_est, A_MODEL_ONCE_BND + rayon_bnd);
-                let scale_t = bnd_t.clamp(1, 16) as u16;
-                Ok(ResourcePlan::modeled(op)
-                    .with_context_init(MemoryFootprint::host_only(ctx))
-                    .with_eval_scratch(MemoryFootprint::host_only(amount(est_s, bnd_s)))
-                    .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out_bytes)))
-                    .with_wall_ms(wall_ms(px, A_COLD_NS_PER_PX, est_t))
-                    .with_max_scaling_threads(scale_t)
-                    .with_concurrency(lanes))
-            }
+                let est = prep_est.max(
+                    ret.checked_add(warm_est)
+                        .ok_or_else(|| error(ErrorKind::Resource))?,
+                );
+                let bnd = prep_bnd.max(
+                    ret.checked_add(warm_bnd)
+                        .ok_or_else(|| error(ErrorKind::Resource))?,
+                );
+                (est, bnd)
+            } else {
+                let srgb_u8 = r_props.srgb_u8 && c_props.srgb_u8;
+                let need_gamut = r_props.need_gamut || c_props.need_gamut;
+                let (tot_est, tot_bnd) = crate::feature_v2::plan::a_walk_total_bytes(
+                    w,
+                    h,
+                    est_t,
+                    bnd_t,
+                    false,
+                    srgb_u8,
+                    need_gamut,
+                    false,
+                    A_SCORER_HEAP_EST,
+                    A_FEATURES_BYTES,
+                )
+                .ok_or_else(|| error(ErrorKind::Resource))?;
+                let est = tot_est.saturating_sub(out_bytes);
+                let bnd = tot_bnd.saturating_sub(out_bytes).max(est);
+                (est, bnd)
+            };
+            let ctx = amount(A_MODEL_ONCE_EST + rayon_est, A_MODEL_ONCE_BND + rayon_bnd);
+            let scale_t = bnd_t.clamp(1, 16) as u16;
+            Ok(ResourcePlan::modeled(op)
+                .with_context_init(MemoryFootprint::host_only(ctx))
+                .with_eval_scratch(MemoryFootprint::host_only(amount(est_s, bnd_s)))
+                .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out_bytes)))
+                .with_wall_ms(wall_ms(px, A_COLD_NS_PER_PX, est_t))
+                .with_max_scaling_threads(scale_t)
+                .with_concurrency(lanes))
         }
         _ => Err(error(ErrorKind::UnsupportedRequest)),
     }
@@ -1409,10 +919,7 @@ impl Metric for ZenpsyMetric {
     type Output = ZenpsyEvaluation;
     fn id(&self) -> MetricId {
         let id = MetricId::new("zensim", api::implementation!(1))
-            .with_variant(match self.metric.profile() {
-                ZensimProfile::B => "b",
-                _ => "a",
-            })
+            .with_variant("a")
             .with_config("hdr", format!("{:?}", self.hdr));
         let steer = match (self.metric.profile(), self.diffmap_options) {
             (ZensimProfile::A, None) => Some(("616.14", "0.4766")),
@@ -1423,14 +930,6 @@ impl Metric for ZenpsyMetric {
                     && o.sqrt =>
             {
                 Some(("1625.90", "0.9979"))
-            }
-            (ZensimProfile::B, Some(o))
-                if o.masking_strength == Some(4.0)
-                    && o.sqrt
-                    && !o.include_edge_mse
-                    && !o.include_hf =>
-            {
-                Some(("1363.80", "1.8078"))
             }
             _ => None,
         };
@@ -1508,47 +1007,15 @@ impl PrepareReference for ZenpsyMetric {
             return None;
         }
         let mut bytes = core::mem::size_of::<ZenpsyReference>() as u64;
-        if self.metric.profile() == ZensimProfile::B {
-            bytes = bytes.checked_add(
-                (w.div_ceil(8) + 1)
-                    .checked_mul(h.div_ceil(8) + 1)?
-                    .checked_mul(24)?,
-            )?;
-            let (mut w, mut h) = (w, h);
-            for s in 0..4 {
-                let padded = w.div_ceil(16) * 16;
-                let pixels = padded + 16;
-                bytes = bytes.checked_add(
-                    h.checked_mul(if s < 2 {
-                        pixels + 2 * padded
-                    } else {
-                        3 * (pixels + 2 * padded)
-                    })?
-                    .checked_mul(4)?,
-                )?;
-                if s < 2 {
-                    let cw = w.div_ceil(2);
-                    let ch = h.div_ceil(2);
-                    bytes = bytes
-                        .checked_add(ch.checked_mul(cw.div_ceil(16) * 16)?.checked_mul(7 * 4)?)?;
-                }
-                w = w.div_ceil(2);
-                h = h.div_ceil(2);
-            }
-            bytes = bytes
-                .checked_add(core::mem::size_of::<crate::moments2::WarmRefMoments2>() as u64)?;
-        } else {
-            let mut w = crate::blur::pyramid_plane_stride(w.max(64) as usize) as u64;
-            let mut h = h.max(64);
-            for _ in 0..4 {
-                bytes = bytes.checked_add(w.checked_mul(h)?.checked_mul(12)?)?;
-                w = w.div_ceil(2);
-                h = h.div_ceil(2);
-            }
-            bytes = bytes.checked_add(
-                4 * core::mem::size_of::<crate::streaming::XybPyramidLevel>() as u64,
-            )?;
+        let mut w = crate::blur::pyramid_plane_stride(w.max(64) as usize) as u64;
+        let mut h = h.max(64);
+        for _ in 0..4 {
+            bytes = bytes.checked_add(w.checked_mul(h)?.checked_mul(12)?)?;
+            w = w.div_ceil(2);
+            h = h.div_ceil(2);
         }
+        bytes = bytes
+            .checked_add(4 * core::mem::size_of::<crate::streaming::XybPyramidLevel>() as u64)?;
         Some(ReferenceMemory::new(bytes, None))
     }
     fn plan_prepare(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
@@ -1586,12 +1053,7 @@ impl ZenpsyReference {
                 .iter()
                 .flat_map(|(p, _, _)| p)
                 .map(|p| p.capacity() * 4)
-                .sum::<usize>()
-            + self
-                .reference
-                .b_ref
-                .as_deref()
-                .map_or(0, |b| b.memory_bytes())) as u64
+                .sum::<usize>()) as u64
     }
     fn run(&mut self, candidate: &FrameView<'_>, opts: EvalOpts<'_>) -> MetricResult<ZensimResult> {
         let z = self.factory.configured(opts)?;
@@ -1599,18 +1061,7 @@ impl ZenpsyReference {
         crate::metric::validate_ref_match(&self.reference, &source).map_err(native)?;
         crate::metric::check_within_max_pixels(source.width(), source.height(), z.max_pixels())
             .map_err(native)?;
-        let b_cfg = self.factory.b_map_cfg(opts);
-        let result = if let Some(warm) = self.reference.b_ref.as_deref() {
-            crate::moments2::compute_b_retained_into(
-                &z,
-                warm,
-                &source,
-                &mut self.scratch.b_scratch,
-                b_cfg,
-                opts.pulse(),
-            )
-            .map_err(native)?
-        } else if let Some((dm_opts, skip)) = b_cfg {
+        let result = if let Some((dm_opts, skip)) = self.factory.map_cfg(opts) {
             let r = opts.map_request();
             let want = [
                 r.wants_key(MAP_KEY),
@@ -1642,33 +1093,13 @@ impl ZenpsyReference {
         candidate: &FrameView<'_>,
         opts: EvalOpts<'_>,
     ) -> MetricResult<Option<f64>> {
-        let z = self.factory.configured(opts)?;
-        let source = Source::new(candidate, self.factory.hdr, opts)?;
-        crate::metric::validate_ref_match(&self.reference, &source).map_err(native)?;
-        crate::metric::check_within_max_pixels(source.width(), source.height(), z.max_pixels())
-            .map_err(native)?;
         let skip = opts.skip_scores() && opts.diagnostics();
-        if let Some(warm) = self.reference.b_ref.as_deref() {
-            let score = crate::moments2::compute_b_retained_score_into(
-                &z,
-                warm,
-                &source,
-                &mut self.scratch.b_scratch,
-                self.factory.b_map_cfg(opts),
-                opts.pulse(),
-            )
-            .map_err(native)?;
-            opts.checkpoint()?;
-            return Ok((!skip).then_some(score));
-        }
         Ok((!skip).then_some(self.run(candidate, opts)?.score()))
     }
     fn maps_for(&self, opts: EvalOpts<'_>) -> [&[f32]; 3] {
         let r = opts.map_request();
         let dm: &[f32] = if !r.wants_key(MAP_KEY) {
             &[]
-        } else if self.reference.b_ref.is_some() {
-            &self.scratch.b_scratch.diffmap
         } else {
             &self.map
         };
@@ -1737,184 +1168,6 @@ impl WarmReference for ZenpsyReference {
         consumer(&EvaluationRef::new(&BorrowedEvaluation {
             score,
             maps: self.maps_for(opts),
-            size: candidate.size(),
-        }))
-    }
-}
-impl PrepareRegion for ZenpsyReference {
-    type Region<'a> = ZenpsyRegion<'a>;
-    fn region_memory(&self, _w: u32, _h: u32) -> Option<ReferenceMemory> {
-        Some(ReferenceMemory::new(0, None))
-    }
-    fn plan_region(
-        &self,
-        region: zp::PixelRect,
-        query: &ResourceQuery<'_>,
-    ) -> MetricResult<ResourcePlan> {
-        let warm = self
-            .reference
-            .b_ref
-            .as_deref()
-            .ok_or_else(|| error(ErrorKind::UnsupportedRequest))?;
-        let plan = plan_zensim(
-            &self.factory,
-            OperationKind::PrepareRegion { region },
-            query,
-            Some((
-                self.reference.width() as u32,
-                self.reference.height() as u32,
-            )),
-        )?;
-        warm.region((
-            region.x as usize,
-            region.y as usize,
-            region.width as usize,
-            region.height as usize,
-        ))
-        .map_err(|e| {
-            if e == ZensimError::InvalidRegion {
-                error(ErrorKind::UnsupportedRequest)
-            } else {
-                native(e)
-            }
-        })?;
-        Ok(plan)
-    }
-    fn warm_region<'a>(
-        &'a self,
-        r: zp::PixelRect,
-        opts: EvalOpts<'_>,
-    ) -> MetricResult<Self::Region<'a>> {
-        let z = self.factory.configured(opts)?;
-        crate::metric::check_within_max_pixels(r.width as usize, r.height as usize, z.max_pixels())
-            .map_err(native)?;
-        let warm = self
-            .reference
-            .b_ref
-            .as_deref()
-            .ok_or_else(|| error(ErrorKind::UnsupportedRequest))?;
-        let view = crate::progress::stage(opts.pulse(), "borrow parent region", 1, |p| {
-            let mut pace = how_far::Paced::new(p, 1);
-            pace.check()?;
-            let view = warm.region((
-                r.x as usize,
-                r.y as usize,
-                r.width as usize,
-                r.height as usize,
-            ))?;
-            pace.step(1)?;
-            pace.finish()?;
-            Ok(view)
-        })
-        .map_err(|e| {
-            if e == ZensimError::InvalidRegion {
-                error(ErrorKind::UnsupportedRequest)
-            } else {
-                native(e)
-            }
-        })?;
-        opts.checkpoint()?;
-        Ok(ZenpsyRegion {
-            factory: self.factory.clone(),
-            rect: r,
-            view,
-            scratch: ZensimScratch::new(),
-        })
-    }
-}
-impl ZenpsyRegion<'_> {
-    fn run(&mut self, candidate: &FrameView<'_>, opts: EvalOpts<'_>) -> MetricResult<ZensimResult> {
-        let z = self.factory.configured(opts)?;
-        let source = Source::new(candidate, self.factory.hdr, opts)?;
-        crate::metric::check_within_max_pixels(source.width(), source.height(), z.max_pixels())
-            .map_err(native)?;
-        let result = crate::moments2::compute_b_view_pulse(
-            &z,
-            &self.view,
-            &source,
-            &mut self.scratch.b_scratch,
-            self.factory.b_map_cfg(opts),
-            opts.pulse(),
-        )
-        .map_err(native)?;
-        opts.checkpoint()?;
-        Ok(result)
-    }
-    fn run_score(
-        &mut self,
-        candidate: &FrameView<'_>,
-        opts: EvalOpts<'_>,
-    ) -> MetricResult<Option<f64>> {
-        let z = self.factory.configured(opts)?;
-        let source = Source::new(candidate, self.factory.hdr, opts)?;
-        crate::metric::check_within_max_pixels(source.width(), source.height(), z.max_pixels())
-            .map_err(native)?;
-        let score = crate::moments2::compute_b_view_score_pulse(
-            &z,
-            &self.view,
-            &source,
-            &mut self.scratch.b_scratch,
-            self.factory.b_map_cfg(opts),
-            opts.pulse(),
-        )
-        .map_err(native)?;
-        opts.checkpoint()?;
-        Ok((!(opts.skip_scores() && opts.diagnostics())).then_some(score))
-    }
-    fn map(&self, opts: EvalOpts<'_>) -> &[f32] {
-        if opts.diagnostics() {
-            &self.scratch.b_scratch.diffmap
-        } else {
-            &[]
-        }
-    }
-}
-impl WarmReference for ZenpsyRegion<'_> {
-    type Output = ZenpsyEvaluation;
-    fn score_specs(&self) -> &[ScoreSpec] {
-        core::slice::from_ref(&SCORE)
-    }
-    fn map_specs(&self) -> &[ScoreSpec] {
-        &A_MAPS[..1]
-    }
-    fn is_deterministic(&self) -> bool {
-        true
-    }
-    fn release_scratch(&mut self) {
-        self.scratch = ZensimScratch::new();
-    }
-    fn plan_eval(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
-        plan_zensim(
-            &self.factory,
-            OperationKind::WarmRegionEvaluate { region: self.rect },
-            query,
-            Some((self.rect.width, self.rect.height)),
-        )
-    }
-    fn evaluate(
-        &mut self,
-        candidate: &FrameView<'_>,
-        opts: EvalOpts<'_>,
-    ) -> MetricResult<Self::Output> {
-        let result = self.run(candidate, opts)?;
-        Ok(ZenpsyEvaluation {
-            result,
-            map: self.map(opts).to_vec(),
-            dir_maps: Default::default(),
-            size: candidate.size(),
-            emit_score: !(opts.skip_scores() && opts.diagnostics()),
-        })
-    }
-    fn with_evaluation(
-        &mut self,
-        candidate: &FrameView<'_>,
-        opts: EvalOpts<'_>,
-        consumer: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
-    ) -> MetricResult<()> {
-        let score = self.run_score(candidate, opts)?;
-        consumer(&EvaluationRef::new(&BorrowedEvaluation {
-            score,
-            maps: [self.map(opts), &[], &[]],
             size: candidate.size(),
         }))
     }
@@ -2019,101 +1272,87 @@ mod tests {
     }
     #[test]
     fn sdr_native_scores_maps_owned_cache_and_scratch_lending() {
-        for profile in [ZensimProfile::A, ZensimProfile::B] {
-            let a: Vec<_> = (0..64 * 64)
-                .map(|i| [(i % 251) as u8, (i * 7 % 253) as u8, (i * 19 % 255) as u8])
-                .collect();
-            let b: Vec<_> = a
-                .iter()
-                .map(|p| [p[0] & !3, p[1].saturating_add(2), p[2]])
-                .collect();
-            let z = Zensim::new(profile).with_parallel(false);
-            let baseline = z
-                .compute(
-                    &crate::RgbSlice::new(&a, 64, 64),
-                    &crate::RgbSlice::new(&b, 64, 64),
-                )
-                .unwrap();
-            let reference = rgb(&a, 64, 64);
-            let candidate = rgb(&b, 64, 64);
-            let metric = ZenpsyMetric::new(profile);
-            let mut warm = metric.warm_reference(&reference, EvalOpts::new()).unwrap();
-            assert!(warm.is_deterministic());
-            assert_eq!(
-                metric.reference_memory(64, 64).unwrap().persistent_bytes,
-                warm.persistent_bytes()
-            );
-            let owned = warm.evaluate(&candidate, EvalOpts::new()).unwrap();
-            assert_eq!(baseline.score().to_bits(), owned.result.score().to_bits());
-            assert_eq!(owned.maps().count(), 0);
-            assert_eq!(warm.scratch.b_scratch.diffmap.capacity(), 0);
-            let request = EvalOpts::new()
-                .with_map(MAP_KEY)
-                .with_max_threads(core::num::NonZeroUsize::new(1).unwrap());
-            let native_pre = z
-                .precompute_reference(&crate::RgbSlice::new(&a, 64, 64))
-                .unwrap();
-            let native_map = z
-                .compute_with_ref_and_diffmap(
-                    &native_pre,
-                    &crate::RgbSlice::new(&b, 64, 64),
-                    crate::DiffmapOptions::default(),
-                )
-                .unwrap();
-            let mut ptr = core::ptr::null();
-            let mut calls = 0;
-            warm.with_evaluation(&candidate, request, &mut |view| {
-                calls += 1;
-                let map = view.map(MAP_KEY).unwrap();
-                ptr = map.f32_row(0).unwrap().as_ptr();
-                for y in 0..64 {
-                    assert_eq!(
-                        map.f32_row(y).unwrap(),
-                        &native_map.diffmap()[y as usize * 64..(y as usize + 1) * 64]
-                    );
-                }
-                Ok(())
-            })
+        let profile = ZensimProfile::A;
+        let a: Vec<_> = (0..64 * 64)
+            .map(|i| [(i % 251) as u8, (i * 7 % 253) as u8, (i * 19 % 255) as u8])
+            .collect();
+        let b: Vec<_> = a
+            .iter()
+            .map(|p| [p[0] & !3, p[1].saturating_add(2), p[2]])
+            .collect();
+        let z = Zensim::new(profile).with_parallel(false);
+        let baseline = z
+            .compute(
+                &crate::RgbSlice::new(&a, 64, 64),
+                &crate::RgbSlice::new(&b, 64, 64),
+            )
             .unwrap();
-            assert_eq!(calls, 1);
-            if profile == ZensimProfile::B {
-                assert_eq!(ptr, warm.scratch.b_scratch.diffmap.as_ptr());
+        let reference = rgb(&a, 64, 64);
+        let candidate = rgb(&b, 64, 64);
+        let metric = ZenpsyMetric::new(profile);
+        let mut warm = metric.warm_reference(&reference, EvalOpts::new()).unwrap();
+        assert!(warm.is_deterministic());
+        assert_eq!(
+            metric.reference_memory(64, 64).unwrap().persistent_bytes,
+            warm.persistent_bytes()
+        );
+        let owned = warm.evaluate(&candidate, EvalOpts::new()).unwrap();
+        assert_eq!(baseline.score().to_bits(), owned.result.score().to_bits());
+        assert_eq!(owned.maps().count(), 0);
+        let request = EvalOpts::new()
+            .with_map(MAP_KEY)
+            .with_max_threads(core::num::NonZeroUsize::new(1).unwrap());
+        let native_pre = z
+            .precompute_reference(&crate::RgbSlice::new(&a, 64, 64))
+            .unwrap();
+        let native_map = z
+            .compute_with_ref_and_diffmap(
+                &native_pre,
+                &crate::RgbSlice::new(&b, 64, 64),
+                crate::DiffmapOptions::default(),
+            )
+            .unwrap();
+        let mut calls = 0;
+        warm.with_evaluation(&candidate, request, &mut |view| {
+            calls += 1;
+            let map = view.map(MAP_KEY).unwrap();
+            for y in 0..64 {
+                assert_eq!(
+                    map.f32_row(y).unwrap(),
+                    &native_map.diffmap()[y as usize * 64..(y as usize + 1) * 64]
+                );
             }
-            warm.with_evaluation(&candidate, request, &mut |view| {
-                if profile == ZensimProfile::B {
-                    assert_eq!(ptr, view.map(MAP_KEY).unwrap().f32_row(0).unwrap().as_ptr());
-                }
-                Ok(())
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        let err = warm
+            .with_evaluation(&candidate, request, &mut |_| {
+                Err(error(ErrorKind::Degenerate))
             })
-            .unwrap();
-            let err = warm
-                .with_evaluation(&candidate, request, &mut |_| {
-                    Err(error(ErrorKind::Degenerate))
-                })
-                .unwrap_err();
-            assert_eq!(err.error().kind(), ErrorKind::Degenerate);
-            let score_only = warm.evaluate(&candidate, EvalOpts::new()).unwrap();
-            assert_eq!(score_only.maps().count(), 0);
-            warm.release_scratch();
-            assert_eq!(warm.scratch.b_scratch.diffmap.capacity(), 0);
-            assert_eq!(warm.map.capacity(), 0);
-            drop(reference);
-            drop(a);
-            drop(metric);
-            assert_eq!(
-                warm.evaluate(&candidate, EvalOpts::new())
-                    .unwrap()
-                    .result
-                    .score()
-                    .to_bits(),
-                baseline.score().to_bits()
-            );
-        }
+            .unwrap_err();
+        assert_eq!(err.error().kind(), ErrorKind::Degenerate);
+        let score_only = warm.evaluate(&candidate, EvalOpts::new()).unwrap();
+        assert_eq!(score_only.maps().count(), 0);
+        warm.release_scratch();
+        assert_eq!(warm.map.capacity(), 0);
+        drop(reference);
+        drop(a);
+        drop(metric);
+        assert_eq!(
+            warm.evaluate(&candidate, EvalOpts::new())
+                .unwrap()
+                .result
+                .score()
+                .to_bits(),
+            baseline.score().to_bits()
+        );
     }
     #[test]
-    fn both_profiles_native_hdr_and_linear_planar_packed_match() {
+    fn profile_a_native_hdr_and_linear_planar_packed_match() {
         let (w, h) = (65u32, 63u32);
-        for profile in [ZensimProfile::A, ZensimProfile::B] {
+        let profile = ZensimProfile::A;
+        {
             for (prim, zprim) in [
                 (zp::Primaries::Bt709, ColorPrimaries::Srgb),
                 (zp::Primaries::DisplayP3, ColorPrimaries::DisplayP3),
@@ -2213,8 +1452,7 @@ mod tests {
                             "{profile:?} {prim:?} {hdr:?}"
                         );
                         let mapped = warm.score(c, EvalOpts::new().with_native_map()).unwrap();
-                        let want = if profile == ZensimProfile::A { 3 } else { 1 };
-                        assert_eq!(mapped.maps().count(), want);
+                        assert_eq!(mapped.maps().count(), 3);
                         assert_eq!(
                             mapped.result.score().to_bits(),
                             out.result.score().to_bits()
@@ -2294,200 +1532,6 @@ mod tests {
             ErrorKind::UnsupportedInput
         );
     }
-    #[test]
-    fn prepared_regions_borrow_parent_and_lend_retained_map() {
-        let input: Vec<_> = (0..128 * 96)
-            .map(|i| [(i % 251) as u8, (i * 7 % 253) as u8, (i * 19 % 255) as u8])
-            .collect();
-        let factory = ZenpsyMetric::default();
-        let warm = factory
-            .warm_reference(&rgb(&input, 128, 96), EvalOpts::new())
-            .unwrap();
-        drop(input);
-        drop(factory);
-        assert_eq!(warm.region_memory(64, 64).unwrap().persistent_bytes, 0);
-        assert_eq!(
-            kind(warm.warm_region(zp::PixelRect::new(1, 0, 64, 64), EvalOpts::new())),
-            ErrorKind::UnsupportedRequest
-        );
-        assert_eq!(
-            kind(warm.warm_region(zp::PixelRect::new(80, 0, 64, 64), EvalOpts::new())),
-            ErrorKind::DimensionMismatch
-        );
-        let candidate = vec![[100u8, 110, 120]; 64 * 64];
-        let candidate = rgb(&candidate, 64, 64);
-        let mut region = warm
-            .warm_region(zp::PixelRect::new(8, 8, 64, 64), EvalOpts::new())
-            .unwrap();
-        let expected = region
-            .evaluate(&candidate, EvalOpts::new())
-            .unwrap()
-            .result
-            .score()
-            .to_bits();
-        let request = EvalOpts::new().with_native_map();
-        let mut ptr = core::ptr::null();
-        region
-            .with_evaluation(&candidate, request, &mut |view| {
-                assert_eq!(view.primary_score().unwrap().value.to_bits(), expected);
-                ptr = view.map(MAP_KEY).unwrap().f32_row(0).unwrap().as_ptr();
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(ptr, region.scratch.b_scratch.diffmap.as_ptr());
-        std::thread::scope(|scope| {
-            let jobs: Vec<_> = (0..3)
-                .map(|_| {
-                    let warm = &warm;
-                    let candidate = &candidate;
-                    scope.spawn(move || {
-                        let mut region = warm
-                            .warm_region(zp::PixelRect::new(8, 8, 64, 64), EvalOpts::new())
-                            .unwrap();
-                        region
-                            .evaluate(candidate, EvalOpts::new())
-                            .unwrap()
-                            .result
-                            .score()
-                            .to_bits()
-                    })
-                })
-                .collect();
-            for job in jobs {
-                assert_eq!(job.join().unwrap(), expected);
-            }
-        });
-    }
-
-    #[test]
-    fn warm_b_and_region_steady_state_allocate_zero() {
-        let (w, h) = (128u32, 96u32);
-        let a: Vec<_> = (0..(w * h) as usize)
-            .map(|i| [(i % 251) as u8, (i * 7 % 253) as u8, (i * 19 % 255) as u8])
-            .collect();
-        let b: Vec<_> = a
-            .iter()
-            .map(|p| [p[0] & !3, p[1].saturating_add(2), p[2]])
-            .collect();
-        let ref_rgb = rgb(&a, w, h);
-        let cand_rgb = rgb(&b, w, h);
-
-        let metric = ZenpsyMetric::new(ZensimProfile::B);
-        let mut warm = metric.warm_reference(&ref_rgb, EvalOpts::new()).unwrap();
-        let score_opts = EvalOpts::new();
-        let map_opts = EvalOpts::new().with_map(MAP_KEY);
-
-        // Warm up scratch buffers (score-only and map).
-        warm.with_evaluation(&cand_rgb, map_opts, &mut |_| Ok(()))
-            .unwrap();
-
-        let score_only = allocation_counter::measure(|| {
-            warm.with_evaluation(&cand_rgb, score_opts, &mut |ev| {
-                assert!(ev.primary_score().unwrap().value.is_finite());
-                assert!(ev.map(MAP_KEY).is_none());
-                Ok(())
-            })
-            .unwrap();
-        });
-        assert_eq!(
-            score_only.count_total, 0,
-            "warm Zensim-B RGB8 score-only allocated {:?}",
-            score_only
-        );
-
-        let with_map = allocation_counter::measure(|| {
-            warm.with_evaluation(&cand_rgb, map_opts, &mut |ev| {
-                let m = ev.map(MAP_KEY).unwrap();
-                assert_eq!(m.f32_row(0).unwrap().len(), w as usize);
-                Ok(())
-            })
-            .unwrap();
-        });
-        assert_eq!(
-            with_map.count_total, 0,
-            "warm Zensim-B RGB8 with_evaluation(diffmap) allocated {:?}",
-            with_map
-        );
-
-        // Borrowed parent region (64x64 aligned at 8,8) score-only + diffmap.
-        let sub_b: Vec<_> = (0..64 * 64)
-            .map(|i| [(i % 241) as u8, (i * 5 % 251) as u8, (i * 11 % 253) as u8])
-            .collect();
-        let cand_sub = rgb(&sub_b, 64, 64);
-        let mut region = warm
-            .warm_region(zp::PixelRect::new(8, 8, 64, 64), EvalOpts::new())
-            .unwrap();
-        region
-            .with_evaluation(&cand_sub, map_opts, &mut |_| Ok(()))
-            .unwrap();
-
-        let region_score = allocation_counter::measure(|| {
-            region
-                .with_evaluation(&cand_sub, score_opts, &mut |ev| {
-                    assert!(ev.primary_score().unwrap().value.is_finite());
-                    Ok(())
-                })
-                .unwrap();
-        });
-        assert_eq!(
-            region_score.count_total, 0,
-            "warm Zensim-B region score-only allocated {:?}",
-            region_score
-        );
-
-        let region_map = allocation_counter::measure(|| {
-            region
-                .with_evaluation(&cand_sub, map_opts, &mut |ev| {
-                    assert_eq!(ev.map(MAP_KEY).unwrap().f32_row(0).unwrap().len(), 64);
-                    Ok(())
-                })
-                .unwrap();
-        });
-        assert_eq!(
-            region_map.count_total, 0,
-            "warm Zensim-B region with_evaluation(diffmap) allocated {:?}",
-            region_map
-        );
-
-        // Independently-strided planar F32 with NaN padding.
-        let strides = [w as usize + 3, w as usize + 9, w as usize + 17];
-        let make_planes = |src: &[[u8; 3]]| -> [Vec<f32>; 3] {
-            core::array::from_fn(|c| {
-                let mut out = vec![f32::NAN; (h as usize - 1) * strides[c] + w as usize];
-                for y in 0..h as usize {
-                    for x in 0..w as usize {
-                        out[y * strides[c] + x] = src[y * w as usize + x][c] as f32 / 255.0;
-                    }
-                }
-                out
-            })
-        };
-        let pa = make_planes(&a);
-        let pb = make_planes(&b);
-        let ref_planar = planar(&pa, strides, w, h, zp::ColorSpace::LINEAR_SRGB);
-        let cand_planar = planar(&pb, strides, w, h, zp::ColorSpace::LINEAR_SRGB);
-        let mut warm_planar = metric.warm_reference(&ref_planar, EvalOpts::new()).unwrap();
-        warm_planar
-            .with_evaluation(&cand_planar, map_opts, &mut |_| Ok(()))
-            .unwrap();
-
-        let planar_map = allocation_counter::measure(|| {
-            warm_planar
-                .with_evaluation(&cand_planar, map_opts, &mut |ev| {
-                    assert_eq!(
-                        ev.map(MAP_KEY).unwrap().f32_row(0).unwrap().len(),
-                        w as usize
-                    );
-                    Ok(())
-                })
-                .unwrap();
-        });
-        assert_eq!(
-            planar_map.count_total, 0,
-            "warm Zensim-B planar strided with_evaluation(diffmap) allocated {:?}",
-            planar_map
-        );
-    }
 
     #[test]
     fn rdo_presets_directional_maps_and_skip_scores() {
@@ -2514,11 +1558,6 @@ mod tests {
             &ZenpsyMetric::for_rdo(ZensimProfile::A),
             "1625.90",
             "0.9979",
-        );
-        check_steer(
-            &ZenpsyMetric::for_rdo(ZensimProfile::B),
-            "1363.80",
-            "1.8078",
         );
 
         let (w, h) = (96usize, 96usize);
@@ -2556,7 +1595,8 @@ mod tests {
         let (wu, hu) = (w as u32, h as u32);
         let (rf, bf, gf) = (rgb(&src, wu, hu), rgb(&blur, wu, hu), rgb(&ring, wu, hu));
 
-        for p in [ZensimProfile::A, ZensimProfile::B] {
+        let p = ZensimProfile::A;
+        {
             let (mut d, mut r) = (ZenpsyMetric::new(p), ZenpsyMetric::for_rdo(p));
             let md = flat(
                 &api::score(&mut d, &rf, &bf, EvalOpts::new().with_map(MAP_KEY)).unwrap(),
