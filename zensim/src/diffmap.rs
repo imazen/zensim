@@ -635,6 +635,17 @@ impl DiffmapResult {
     }
 }
 
+fn crop_padded(padded: Vec<f32>, w: usize, h: usize, pw: usize) -> Vec<f32> {
+    if padded.is_empty() || (pw == w && padded.len() == w * h) {
+        return padded;
+    }
+    let mut out = Vec::with_capacity(w * h);
+    for y in 0..h {
+        out.extend_from_slice(&padded[y * pw..y * pw + w]);
+    }
+    out
+}
+
 // Mask at the original compute dimensions before cropping reflected rows.
 // When only SIMD row padding is present, crop first, preserving the logical
 // row boundaries used by contrast masking.
@@ -755,14 +766,40 @@ impl crate::metric::Zensim {
         options: DiffmapOptions,
         pulse: &dyn how_far::Pulse,
     ) -> Result<DiffmapResult, ZensimError> {
+        let (result, [diffmap, _, _]) = self.compute_with_ref_maps_pulse(
+            precomputed,
+            distorted,
+            options,
+            [true, false, false],
+            false,
+            pulse,
+        )?;
+        Ok(DiffmapResult {
+            result,
+            diffmap,
+            width: distorted.width(),
+            height: distorted.height(),
+        })
+    }
+    pub(crate) fn compute_with_ref_maps_pulse(
+        &self,
+        precomputed: &PrecomputedReference,
+        distorted: &impl ImageSource,
+        options: DiffmapOptions,
+        want: [bool; 3],
+        skip_score: bool,
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<(ZensimResult, [Vec<f32>; 3]), ZensimError> {
         pulse.check()?;
         crate::metric::validate_ref_match(precomputed, distorted)?;
         crate::metric::validate_declared_hdr(distorted, self.max_pixels())?;
         if self.profile() != crate::ZensimProfile::B && distorted.hdr_encoding().is_some() {
-            return self.compute_with_ref_and_diffmap_pulse(
+            return self.compute_with_ref_maps_pulse(
                 precomputed,
                 &crate::source::HdrNormalized(distorted),
                 options,
+                want,
+                skip_score,
                 pulse,
             );
         }
@@ -786,14 +823,16 @@ impl crate::metric::Zensim {
                 .ok_or(ZensimError::ModelLoadFailed {
                     reason: "reference cache pyramid family differs from scorer; precompute with this profile",
                 })?;
-            return crate::moments2::compute_b_with_ref_and_diffmap_pulse(
+            let (r, dm, _, _) = crate::moments2::compute_b_with_ref_and_diffmap_pulse(
                 self,
                 warm,
                 distorted,
                 options,
                 self.parallel(),
                 pulse,
-            );
+            )?
+            .into_parts();
+            return Ok((r, [dm, Vec::new(), Vec::new()]));
         }
         if precomputed.b_ref.is_some() {
             return Err(ZensimError::ModelLoadFailed {
@@ -804,13 +843,15 @@ impl crate::metric::Zensim {
         let config = config_from_params(params, self.parallel());
         crate::metric::validate_cached_revision(precomputed, config.revision())?;
         use how_far::{Complete, PhaseSpec, Total};
-        let mut stages = Stages::new(
-            pulse,
+        let phases: &[PhaseSpec<'_>] = if skip_score {
+            &[PhaseSpec::new("diagnostic map", 1, Total::Unknown)]
+        } else {
             &[
                 PhaseSpec::new("diagnostic map", 1, Total::Unknown),
                 PhaseSpec::new("native score", 1, Total::Unknown),
-            ],
-        );
+            ]
+        };
+        let mut stages = Stages::new(pulse, phases);
         let result = (|| {
             let (per_scale_ch, scale_blend) = options.weighting.resolve_multiscale(
                 params.weights,
@@ -818,16 +859,15 @@ impl crate::metric::Zensim {
                 options.include_edge_mse,
                 options.include_hf,
             );
+            let dir_ch = (want[1] || want[2]).then(|| {
+                options
+                    .weighting
+                    .resolve_multiscale(params.weights, config.num_scales, true, true)
+                    .0
+            });
+            let dir_cfg = dir_ch.as_deref().map(|d| (want, d));
 
-            let guided = false;
-
-            // Fused: compute the full zensim score AND the multi-scale diffmap in a
-            // single pipeline. Each scale's SSIM error is collected, then coarser
-            // scales are upsampled and blended with trained scale weights.
-            // Sub-64px distorted is reflect-padded to align with the (padded)
-            // reference pyramid; the reflect-pad keeps the original image in the
-            // top-left, so the diffmap trim below recovers it via `width`/`height`.
-            let (result, diffmap_padded, padded_width) = stages.run(|p| {
+            let (result, [dm_pad, det_pad, art_pad], padded_width) = stages.run(|p| {
                 if width < crate::metric::MIN_PYRAMID_DIM || height < crate::metric::MIN_PYRAMID_DIM
                 {
                     let d = crate::metric::reflect_pad_to_min(distorted);
@@ -837,8 +877,9 @@ impl crate::metric::Zensim {
                         &config,
                         params.weights,
                         &per_scale_ch,
+                        dir_cfg,
                         &scale_blend,
-                        guided,
+                        false,
                         p,
                     )
                 } else {
@@ -848,39 +889,37 @@ impl crate::metric::Zensim {
                         &config,
                         params.weights,
                         &per_scale_ch,
+                        dir_cfg,
                         &scale_blend,
-                        guided,
+                        false,
                         p,
                     )
                 }
             })?;
             self.check_stop()?;
-            let result = stages.run(|p| {
-                self.score_diffmap(result, &config, width, height, || {
-                    self.compute_with_ref_into_pulse(
-                        precomputed,
-                        distorted,
-                        &mut crate::ZensimScratch::new(),
-                        p,
-                    )
-                })
-            })?;
+            let result = if skip_score {
+                result
+            } else {
+                stages.run(|p| {
+                    self.score_diffmap(result, &config, width, height, || {
+                        self.compute_with_ref_into_pulse(
+                            precomputed,
+                            distorted,
+                            &mut crate::ZensimScratch::new(),
+                            p,
+                        )
+                    })
+                })?
+            };
 
-            let diffmap = finish_diffmap(
-                diffmap_padded,
-                precomputed,
-                width,
-                height,
-                padded_width,
-                options,
-            );
-
-            Ok(DiffmapResult {
-                result,
-                diffmap,
-                width,
-                height,
-            })
+            let diffmap = if want[0] {
+                finish_diffmap(dm_pad, precomputed, width, height, padded_width, options)
+            } else {
+                Vec::new()
+            };
+            let detail_loss = crop_padded(det_pad, width, height, padded_width);
+            let artifact = crop_padded(art_pad, width, height, padded_width);
+            Ok((result, [diffmap, detail_loss, artifact]))
         })();
         stages.complete(result)
     }
