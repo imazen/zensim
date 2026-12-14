@@ -13,7 +13,7 @@
 //! an immutable [`RowBlock`], and strip jobs copy their windows out of the
 //! blocks under them. Every value is the streaming producer's.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::feature_defs::FormulaRevision;
 use crate::feature_v2::{HALO_P, reflect_101};
@@ -26,6 +26,7 @@ pub(crate) const CHUNK_ROWS: usize = crate::streaming::DEFAULT_CONVERT_CHUNK_ROW
 /// Recycled block buffers, one free list per scale (a scale's blocks share
 /// one size). It lives in the walk's scratch, so steady-state walks reuse
 /// the previous walk's buffers instead of faulting in fresh pages.
+/// The free lists hold scratch buffers whose used rows are overwritten on reuse.
 #[derive(Default)]
 pub(crate) struct BlockPool {
     free: [Mutex<Vec<Vec<f32>>>; crate::NUM_SCALES],
@@ -33,7 +34,9 @@ pub(crate) struct BlockPool {
 
 impl BlockPool {
     fn take(&self, scale: usize, len: usize) -> Vec<f32> {
-        let mut free = self.free[scale].lock().unwrap_or_else(|e| e.into_inner());
+        let mut free = self.free[scale]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         // A smaller buffer is left over from a narrower image: drop it.
         while let Some(v) = free.pop() {
             if v.len() >= len {
@@ -47,7 +50,7 @@ impl BlockPool {
     fn put(&self, scale: usize, v: Vec<f32>) {
         self.free[scale]
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .push(v);
     }
 }

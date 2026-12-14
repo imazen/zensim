@@ -110,7 +110,7 @@ warm-reference, borrowed B region, and diagnostic lending adapters; see
 
 `zensim` compiles with `#![forbid(unsafe_code)]` and zero third-party image codec dependencies. Default-feature `[dependencies]` graph:
 
-- **Imazen-maintained:** `archmage`, `magetypes`, `linear-srgb`, `zenpredict`, `enough`, `how-far` (plus optional `zenpixels`, `zenpsy-api`, and transitive `archmage-macros`, `whereat`, `winarm-cpufeatures`).
+- **Imazen-maintained:** `archmage`, `magetypes`, `linear-srgb`, `zenpredict`, `enough`, `how-far` (plus optional `zenpixels`, `zenpsy-api`, and transitive `archmage-macros`, `magemath`, `whereat`, `winarm-cpufeatures`).
 - **Audited external:** `bytemuck` (POD casting), `libm` (`no_std` math), `thiserror` (compile-time error derive), `imgref` + `rgb` (optional `imgref` feature), `rayon` (optional `threads` feature, bringing `rayon-core`, `either`, and `crossbeam-{deque,epoch,utils}`), and `lz4_flex` (pure-Rust LZ4 weight decompression via `zenpredict`).
 
 ## AI-Generated Code Notice

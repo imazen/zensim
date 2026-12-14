@@ -39,7 +39,7 @@
 #### Added
 - `ZensimProfile::A` (`zensim-a`, `latest()`): general-purpose monotone MLP model (`weights/rev7_mix_h128_2026-11-03.bin`, `docs/PROFILES.md`, `docs/MODEL_A_REPORT.md` `588e38a7`).
 - `ZensimProfile::B` (`zensim-b`, `codec_target()`): fast 288-input certified-monotone `RefMoments2` codec-tuning model (`weights/zensim_b_d1_2026-11-28.bin`, 8,293 B) with `v4x`/`v4`/`v3`/`neon`/`wasm128`/`scalar` SIMD kernels, `WarmRefMoments2` cached-reference scoring (`1.484` `bc` blurs/px, 0-ULP cold/warm/thread parity, zero-allocation `ZensimScratch` reuse), multi-scale `compute_with_diffmap`, `203 cd/m²` `compute_hdr`, and cancellation.
-- Opt-in `zenpsy` feature (`zenpsy-api`): typed `ZenpsyMetric`, owned `ZenpsyReference` warm preparation, borrowed `ZenpsyRegion` parent-cache B regions, explicit diagnostics, and retained B diffmap lending.
+- Opt-in `zenpsy` feature (`zenpsy-api 0.1.1`): typed `ZenpsyMetric`, owned `ZenpsyReference` warm preparation, borrowed `ZenpsyRegion` parent-cache B regions, explicit diagnostics, retained B diffmap lending, closed-form CPU/RAM resource planning (`MetricCostProfile`) for Profile A & B across cold/warm/parallel/sequential modes, and explicit map/score semantics (`#23`).
 - `StridedPlanar`: native independent-stride `f32` RGB ingress for SDR linear light and declared Linear/PQ/HLG HDR with bit-exact parity vs packed paths.
 - `Zensim::compute_hdr` and `HdrEncoding` (`Linear`, `Pq`, `Hlg`): absolute-light HDR scoring at 203 cd/m² SDR white; rejects mismatched automatic/explicit HDR tags before decoding.
 - `GamutMapping::Preserve` opt-in for Display P3 and BT.2020 SDR input (clipping remains default).
@@ -56,7 +56,10 @@
 - Share diffmap scoring and mask/sqrt/crop postprocessing across RGB and planar paths; bound borrowed-region SIMD tail loads so edge regions borrow parent reference planes without copying.
 - Use `mul_add_relaxed` SIMD spelling for `magetypes 0.9.33`, clean up scalar `wasm32` unused-SIMD warnings, and package badge-free `README.crates.md`.
 - Remove obsolete research feature families, flags, and commentary after cutting from `imazen/zensimx` (bit-identical to research on split parity).
-- Dependencies: `zenpredict 0.2`, `enough 0.4`, `how-far 0.1`, `libm 0.2`, `archmage`/`magetypes 0.9.33`, optional `zenpixels 0.6` and `zenpsy-api`.
+- Dependencies: `zenpredict 0.2`, `enough 0.4`, `how-far 0.1`, `libm 0.2`, `archmage`/`magetypes 0.9.33`, `linear-srgb` (locked `0.6.15`), optional `zenpixels 0.6` and `zenpsy-api 0.1.1`.
+
+#### Fixed
+- Recover usable state after lock poisoning via `PoisonError::into_inner` across `DEALLOC_THREAD`, cached profile/bake metadata `RwLock`s, and `feature_v2_blocks` (`#24`).
 
 ### [0.2.7] - 2026-04-27
 
@@ -104,3 +107,6 @@ opts.amplification = 50;
 
 #### Changed
 - Exclude `tests/`, `examples/`, `benches/`, and `docs/` from the published `.crate` tarball and fix redundant explicit intra-doc links under `RUSTDOCFLAGS="-D warnings"`.
+
+#### Fixed
+- Recover `ManifestWriter` and `ManifestDir` mutexes after lock poisoning via `PoisonError::into_inner` instead of silently dropping manifest entries (`#24`).
