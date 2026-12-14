@@ -430,7 +430,7 @@ fn zensim_declares_score_scale_and_density_map_semantics() {
         assert_eq!(scores[0].scale(), ScoreScale::Psychophysical);
 
         let maps = m.map_specs();
-        assert_eq!(maps.len(), 1);
+        assert_eq!(maps.len(), if profile == ZensimProfile::A { 3 } else { 1 });
         assert_eq!(maps[0].key(), MAP_KEY);
         assert_eq!(maps[0].direction(), Direction::Lower);
         assert_eq!(maps[0].perfect(), Some(0.0));

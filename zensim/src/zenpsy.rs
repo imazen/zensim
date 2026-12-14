@@ -21,11 +21,18 @@ pub const MAP_KEY: &str = "zensim.diffmap";
 static SCORE: ScoreSpec = ScoreSpec::new(SCORE_KEY, Direction::Higher)
     .with_perfect(100.0)
     .with_scale(ScoreScale::Psychophysical);
-static MAP: ScoreSpec = ScoreSpec::new(MAP_KEY, Direction::Lower)
+const MAP_SPEC: ScoreSpec = ScoreSpec::new(MAP_KEY, Direction::Lower)
     .with_perfect(0.0)
     .with_scale(ScoreScale::LinearEnergy)
     .with_map_normalization(MapNormalization::Density)
     .with_spatial_pooling(SpatialPooling::Mean);
+const DETAIL_LOSS_MAP: ScoreSpec = ScoreSpec::new(DIAGNOSTIC_DETAIL_LOSS_KEY, Direction::Lower)
+    .with_perfect(0.0)
+    .with_map_normalization(MapNormalization::DiagnosticField);
+const ARTIFACT_MAP: ScoreSpec = ScoreSpec::new(DIAGNOSTIC_ARTIFACT_KEY, Direction::Lower)
+    .with_perfect(0.0)
+    .with_map_normalization(MapNormalization::DiagnosticField);
+static A_MAPS: [ScoreSpec; 3] = [MAP_SPEC, DETAIL_LOSS_MAP, ARTIFACT_MAP];
 
 fn error(kind: ErrorKind) -> api::whereat::At<MetricError> {
     api::whereat::at(MetricError::new(kind).with_metric("zensim"))
@@ -47,6 +54,7 @@ fn native(e: ZensimError) -> api::whereat::At<MetricError> {
 pub struct ZenpsyMetric {
     metric: Zensim,
     hdr: Option<HdrEncoding>,
+    diffmap_options: Option<crate::DiffmapOptions>,
 }
 impl Default for ZenpsyMetric {
     fn default() -> Self {
@@ -55,13 +63,47 @@ impl Default for ZenpsyMetric {
 }
 impl From<Zensim> for ZenpsyMetric {
     fn from(metric: Zensim) -> Self {
-        Self { metric, hdr: None }
+        Self {
+            metric,
+            hdr: None,
+            diffmap_options: None,
+        }
     }
 }
 impl ZenpsyMetric {
     /// Select A or B. Other profiles are refused during preparation.
     pub fn new(profile: ZensimProfile) -> Self {
         Self::from(Zensim::new(profile))
+    }
+    /// Override spatial diffmap weighting and post-processing options.
+    pub fn with_diffmap_options(mut self, options: crate::DiffmapOptions) -> Self {
+        self.diffmap_options = Some(options);
+        self
+    }
+    /// Calibrated RDO steering preset with contrast masking and sqrt compression.
+    pub fn for_rdo(profile: ZensimProfile) -> Self {
+        let is_a = profile == ZensimProfile::A;
+        Self::new(profile).with_diffmap_options(crate::DiffmapOptions {
+            include_edge_mse: is_a,
+            include_hf: is_a,
+            masking_strength: Some(4.0),
+            sqrt: true,
+            ..Default::default()
+        })
+    }
+    fn effective_diffmap_options(&self) -> crate::DiffmapOptions {
+        self.diffmap_options.unwrap_or_default()
+    }
+    fn b_map_cfg(&self, opts: EvalOpts<'_>) -> Option<(crate::DiffmapOptions, bool)> {
+        opts.diagnostics()
+            .then(|| (self.effective_diffmap_options(), opts.skip_scores()))
+    }
+    fn profile_map_specs(profile: ZensimProfile) -> &'static [ScoreSpec] {
+        if profile == ZensimProfile::A {
+            &A_MAPS
+        } else {
+            &A_MAPS[..1]
+        }
     }
     /// Declare absolute linear nits or an explicit PQ/HLG display model.
     /// Input transfer metadata must agree; no white anchor is inferred.
@@ -93,7 +135,13 @@ impl ZenpsyMetric {
         if !matches!(self.metric.profile(), ZensimProfile::A | ZensimProfile::B) {
             return Err(error(ErrorKind::UnsupportedRequest));
         }
-        validate_map_request(opts, [MAP_KEY])?;
+        let allowed = Self::profile_map_specs(self.metric.profile())
+            .iter()
+            .map(ScoreSpec::key);
+        validate_map_request(opts, allowed)?;
+        if opts.skip_scores() && !opts.diagnostics() {
+            return Err(error(ErrorKind::InvalidConfig));
+        }
         // Honor Zensim::parallel() and EvalOpts::max_threads() as an advisory
         // ceiling without creating a thread pool or retaining caller controls.
         let mut z = self
@@ -112,32 +160,38 @@ impl ZenpsyMetric {
 pub struct ZenpsyEvaluation {
     pub result: ZensimResult,
     map: Vec<f32>,
+    dir_maps: [Vec<f32>; 2],
     size: (u32, u32),
+    emit_score: bool,
 }
 struct BorrowedEvaluation<'a> {
-    score: f64,
-    map: &'a [f32],
+    score: Option<f64>,
+    maps: [&'a [f32]; 3],
     size: (u32, u32),
 }
-fn maps(values: &[f32], size: (u32, u32)) -> impl Iterator<Item = MapView<'_>> {
-    (!values.is_empty())
-        .then(|| MapView::from_f32(&MAP, values, size.0, size.1).expect("native map geometry"))
-        .into_iter()
+fn maps<'a>(planes: [&'a [f32]; 3], size: (u32, u32)) -> impl Iterator<Item = MapView<'a>> {
+    A_MAPS
+        .iter()
+        .zip(planes)
+        .filter(|(_, v)| !v.is_empty())
+        .map(move |(s, v)| MapView::from_f32(s, v, size.0, size.1).expect("native map geometry"))
 }
 impl Evaluation for ZenpsyEvaluation {
     fn scores(&self) -> impl Iterator<Item = Score<'_>> {
-        core::iter::once(Score::new(&SCORE, self.result.score()))
+        self.emit_score
+            .then(|| Score::new(&SCORE, self.result.score()))
+            .into_iter()
     }
     fn maps(&self) -> impl Iterator<Item = MapView<'_>> {
-        maps(&self.map, self.size)
+        maps([&self.map, &self.dir_maps[0], &self.dir_maps[1]], self.size)
     }
 }
 impl Evaluation for BorrowedEvaluation<'_> {
     fn scores(&self) -> impl Iterator<Item = Score<'_>> {
-        core::iter::once(Score::new(&SCORE, self.score))
+        self.score.map(|v| Score::new(&SCORE, v)).into_iter()
     }
     fn maps(&self) -> impl Iterator<Item = MapView<'_>> {
-        maps(self.map, self.size)
+        maps(self.maps, self.size)
     }
 }
 
@@ -402,6 +456,7 @@ pub struct ZenpsyReference {
     reference: PrecomputedReference,
     scratch: ZensimScratch,
     map: Vec<f32>,
+    dir_maps: [Vec<f32>; 2],
 }
 /// Region-local scratch with a direct borrow of the B parent's cached planes.
 pub struct ZenpsyRegion<'a> {
@@ -784,14 +839,41 @@ fn validate_zensim_spec(spec: &FrameSpec, hdr: Option<HdrEncoding>) -> MetricRes
     })
 }
 
-fn check_map_request(query: &ResourceQuery<'_>) -> MetricResult<bool> {
+fn check_map_request(query: &ResourceQuery<'_>, is_b: bool) -> MetricResult<u64> {
+    let allowed = if is_b { &A_MAPS[..1] } else { &A_MAPS[..] };
     match query.map_request() {
-        MapRequest::None => Ok(false),
+        MapRequest::None => Ok(0),
         MapRequest::Named("") => Err(error(ErrorKind::InvalidConfig)),
-        MapRequest::Native => Ok(true),
-        MapRequest::Named(k) if k == MAP_KEY => Ok(true),
+        MapRequest::Native => Ok(allowed.len() as u64),
+        MapRequest::Named(k) if allowed.iter().any(|s| s.key() == k) => Ok(1),
+        MapRequest::NamedSet(ks) => {
+            if ks.is_empty() || ks.iter().any(|k| k.is_empty()) {
+                return Err(error(ErrorKind::InvalidConfig));
+            }
+            if !ks.iter().all(|k| allowed.iter().any(|s| s.key() == *k)) {
+                return Err(error(ErrorKind::NoMap));
+            }
+            Ok(allowed.iter().filter(|s| ks.contains(&s.key())).count() as u64)
+        }
         _ => Err(error(ErrorKind::NoMap)),
     }
+}
+
+fn extra_map_scratch(w: usize, h: usize, count: u64, masking: bool, is_b: bool) -> Option<u64> {
+    let pw = crate::blur::pyramid_plane_stride(w.max(64)) as u64;
+    let ph = h.max(64) as u64;
+    let (mw, mh) = if is_b { (w as u64, h as u64) } else { (pw, ph) };
+    let mask = if masking {
+        (mw + 1).checked_mul(mh + 1)?.checked_mul(16)?
+    } else {
+        0
+    };
+    let extra = if !is_b && count > 1 {
+        pw.checked_mul(ph)?.checked_mul(12 * (count - 1))?
+    } else {
+        0
+    };
+    mask.checked_add(extra)
 }
 
 fn check_dims_and_limits(
@@ -918,7 +1000,12 @@ fn plan_zensim(
         #[allow(unreachable_patterns)]
         _ => return Err(error(ErrorKind::UnsupportedRequest)),
     };
-    let want_map = check_map_request(query)?;
+    let map_count = check_map_request(query, is_b)?;
+    let want_map = map_count > 0;
+    let masking = metric
+        .effective_diffmap_options()
+        .masking_strength
+        .is_some();
     let lanes = query.concurrency().get().min(u32::MAX as usize) as u32;
     let delivery = query.delivery();
     let (est_t, bnd_t) = resolve_threads(metric, query);
@@ -1015,8 +1102,11 @@ fn plan_zensim(
                 return Err(error(ErrorKind::TooSmall));
             }
             let (w, h) = (c.width() as usize, c.height() as usize);
-            let map_bytes = if want_map {
-                px.checked_mul(4)
+            let map_bytes = px
+                .checked_mul(4 * map_count)
+                .ok_or_else(|| error(ErrorKind::Resource))?;
+            let extra_dm = if want_map {
+                extra_map_scratch(w, h, map_count, masking, is_b)
                     .ok_or_else(|| error(ErrorKind::Resource))?
             } else {
                 0
@@ -1029,6 +1119,7 @@ fn plan_zensim(
                 let strips_vec = b_plan::warm_strips_vec_bytes();
                 let dm = if want_map {
                     b_plan::warm_diffmap_scratch_bytes(w, h)
+                        .and_then(|v| v.checked_add(extra_dm))
                         .ok_or_else(|| error(ErrorKind::Resource))?
                 } else {
                     0
@@ -1072,7 +1163,7 @@ fn plan_zensim(
                     .with_concurrency(lanes))
             } else {
                 let (est_s, bnd_s) = if want_map {
-                    crate::feature_v2::plan::a_warm_diffmap_scratch_bytes(
+                    let (e, b) = crate::feature_v2::plan::a_warm_diffmap_scratch_bytes(
                         w,
                         h,
                         est_t,
@@ -1083,7 +1174,8 @@ fn plan_zensim(
                         A_SCORER_HEAP_BND,
                         A_FEATURES_BYTES,
                     )
-                    .ok_or_else(|| error(ErrorKind::Resource))?
+                    .ok_or_else(|| error(ErrorKind::Resource))?;
+                    (e.saturating_add(extra_dm), b.saturating_add(extra_dm))
                 } else {
                     crate::feature_v2::plan::a_walk_total_bytes(
                         w,
@@ -1134,8 +1226,11 @@ fn plan_zensim(
                 }
             };
             let (w, h) = (r.width() as usize, r.height() as usize);
-            let map_bytes = if want_map {
-                px.checked_mul(4)
+            let map_bytes = px
+                .checked_mul(4 * map_count)
+                .ok_or_else(|| error(ErrorKind::Resource))?;
+            let extra_dm = if want_map {
+                extra_map_scratch(w, h, map_count, masking, is_b)
                     .ok_or_else(|| error(ErrorKind::Resource))?
             } else {
                 0
@@ -1162,6 +1257,7 @@ fn plan_zensim(
                         .ok_or_else(|| error(ErrorKind::Resource))?;
                     let strips_vec = b_plan::warm_strips_vec_bytes();
                     let dm = b_plan::warm_diffmap_scratch_bytes(w, h)
+                        .and_then(|v| v.checked_add(extra_dm))
                         .ok_or_else(|| error(ErrorKind::Resource))?;
                     let warm_est = strips_vec
                         .checked_add(strip)
@@ -1237,7 +1333,7 @@ fn plan_zensim(
                     )
                     .ok_or_else(|| error(ErrorKind::Resource))?;
                     let (warm_est, warm_bnd) = if want_map {
-                        crate::feature_v2::plan::a_warm_diffmap_scratch_bytes(
+                        let (e, b) = crate::feature_v2::plan::a_warm_diffmap_scratch_bytes(
                             w,
                             h,
                             est_t,
@@ -1248,7 +1344,8 @@ fn plan_zensim(
                             A_SCORER_HEAP_BND,
                             A_FEATURES_BYTES,
                         )
-                        .ok_or_else(|| error(ErrorKind::Resource))?
+                        .ok_or_else(|| error(ErrorKind::Resource))?;
+                        (e.saturating_add(extra_dm), b.saturating_add(extra_dm))
                     } else {
                         crate::feature_v2::plan::a_walk_total_bytes(
                             w,
@@ -1311,18 +1408,45 @@ fn plan_zensim(
 impl Metric for ZenpsyMetric {
     type Output = ZenpsyEvaluation;
     fn id(&self) -> MetricId {
-        MetricId::new("zensim", api::implementation!(1))
+        let id = MetricId::new("zensim", api::implementation!(1))
             .with_variant(match self.metric.profile() {
                 ZensimProfile::B => "b",
                 _ => "a",
             })
-            .with_config("hdr", format!("{:?}", self.hdr))
+            .with_config("hdr", format!("{:?}", self.hdr));
+        let steer = match (self.metric.profile(), self.diffmap_options) {
+            (ZensimProfile::A, None) => Some(("616.14", "0.4766")),
+            (ZensimProfile::A, Some(o))
+                if o.include_edge_mse
+                    && o.include_hf
+                    && o.masking_strength == Some(4.0)
+                    && o.sqrt =>
+            {
+                Some(("1625.90", "0.9979"))
+            }
+            (ZensimProfile::B, Some(o))
+                if o.masking_strength == Some(4.0)
+                    && o.sqrt
+                    && !o.include_edge_mse
+                    && !o.include_hf =>
+            {
+                Some(("1363.80", "1.8078"))
+            }
+            _ => None,
+        };
+        match steer {
+            Some((s, e)) => id
+                .with_config("jxl.steering.scale", s)
+                .with_config("jxl.steering.exponent", e)
+                .with_config("jxl.steering.block_p_norm", "2.0"),
+            None => id,
+        }
     }
     fn score_specs(&self) -> &[ScoreSpec] {
         core::slice::from_ref(&SCORE)
     }
     fn map_specs(&self) -> &[ScoreSpec] {
-        core::slice::from_ref(&MAP)
+        Self::profile_map_specs(self.metric.profile())
     }
     fn min_size(&self) -> Option<(u32, u32)> {
         Some((1, 1))
@@ -1351,7 +1475,9 @@ impl Metric for ZenpsyMetric {
                 return Ok(ZenpsyEvaluation {
                     result,
                     map: Vec::new(),
+                    dir_maps: Default::default(),
                     size: src.frame.size(),
+                    emit_score: true,
                 });
             }
         }
@@ -1444,6 +1570,7 @@ impl PrepareReference for ZenpsyMetric {
             reference,
             scratch: ZensimScratch::new(),
             map: Vec::new(),
+            dir_maps: Default::default(),
         })
     }
 }
@@ -1472,27 +1599,36 @@ impl ZenpsyReference {
         crate::metric::validate_ref_match(&self.reference, &source).map_err(native)?;
         crate::metric::check_within_max_pixels(source.width(), source.height(), z.max_pixels())
             .map_err(native)?;
+        let b_cfg = self.factory.b_map_cfg(opts);
         let result = if let Some(warm) = self.reference.b_ref.as_deref() {
             crate::moments2::compute_b_retained_into(
                 &z,
                 warm,
                 &source,
                 &mut self.scratch.b_scratch,
-                opts.diagnostics(),
+                b_cfg,
                 opts.pulse(),
             )
             .map_err(native)?
-        } else if opts.diagnostics() {
-            let (result, map, _, _) = z
-                .compute_with_ref_and_diffmap_pulse(
+        } else if let Some((dm_opts, skip)) = b_cfg {
+            let r = opts.map_request();
+            let want = [
+                r.wants_key(MAP_KEY),
+                r.wants_key(DIAGNOSTIC_DETAIL_LOSS_KEY),
+                r.wants_key(DIAGNOSTIC_ARTIFACT_KEY),
+            ];
+            let (result, [map, det, art]) = z
+                .compute_with_ref_maps_pulse(
                     &self.reference,
                     &source,
-                    crate::DiffmapOptions::default(),
+                    dm_opts,
+                    want,
+                    skip,
                     opts.pulse(),
                 )
-                .map_err(native)?
-                .into_parts();
+                .map_err(native)?;
             self.map = map;
+            self.dir_maps = [det, art];
             result
         } else {
             z.compute_with_ref_into_pulse(&self.reference, &source, &mut self.scratch, opts.pulse())
@@ -1501,35 +1637,52 @@ impl ZenpsyReference {
         opts.checkpoint()?;
         Ok(result)
     }
-    fn run_score(&mut self, candidate: &FrameView<'_>, opts: EvalOpts<'_>) -> MetricResult<f64> {
+    fn run_score(
+        &mut self,
+        candidate: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Option<f64>> {
         let z = self.factory.configured(opts)?;
         let source = Source::new(candidate, self.factory.hdr, opts)?;
         crate::metric::validate_ref_match(&self.reference, &source).map_err(native)?;
         crate::metric::check_within_max_pixels(source.width(), source.height(), z.max_pixels())
             .map_err(native)?;
+        let skip = opts.skip_scores() && opts.diagnostics();
         if let Some(warm) = self.reference.b_ref.as_deref() {
             let score = crate::moments2::compute_b_retained_score_into(
                 &z,
                 warm,
                 &source,
                 &mut self.scratch.b_scratch,
-                opts.diagnostics(),
+                self.factory.b_map_cfg(opts),
                 opts.pulse(),
             )
             .map_err(native)?;
             opts.checkpoint()?;
-            return Ok(score);
+            return Ok((!skip).then_some(score));
         }
-        Ok(self.run(candidate, opts)?.score())
+        Ok((!skip).then_some(self.run(candidate, opts)?.score()))
     }
-    fn map(&self, opts: EvalOpts<'_>) -> &[f32] {
-        if !opts.diagnostics() {
+    fn maps_for(&self, opts: EvalOpts<'_>) -> [&[f32]; 3] {
+        let r = opts.map_request();
+        let dm: &[f32] = if !r.wants_key(MAP_KEY) {
             &[]
         } else if self.reference.b_ref.is_some() {
             &self.scratch.b_scratch.diffmap
         } else {
             &self.map
-        }
+        };
+        let det = if r.wants_key(DIAGNOSTIC_DETAIL_LOSS_KEY) {
+            &self.dir_maps[0][..]
+        } else {
+            &[]
+        };
+        let art = if r.wants_key(DIAGNOSTIC_ARTIFACT_KEY) {
+            &self.dir_maps[1][..]
+        } else {
+            &[]
+        };
+        [dm, det, art]
     }
 }
 impl WarmReference for ZenpsyReference {
@@ -1538,7 +1691,7 @@ impl WarmReference for ZenpsyReference {
         core::slice::from_ref(&SCORE)
     }
     fn map_specs(&self) -> &[ScoreSpec] {
-        core::slice::from_ref(&MAP)
+        self.factory.map_specs()
     }
     fn is_deterministic(&self) -> bool {
         true
@@ -1546,6 +1699,7 @@ impl WarmReference for ZenpsyReference {
     fn release_scratch(&mut self) {
         self.scratch = ZensimScratch::new();
         self.map = Vec::new();
+        self.dir_maps = Default::default();
     }
     fn plan_eval(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
         plan_zensim(
@@ -1564,10 +1718,13 @@ impl WarmReference for ZenpsyReference {
         opts: EvalOpts<'_>,
     ) -> MetricResult<Self::Output> {
         let result = self.run(candidate, opts)?;
+        let [m, d, a] = self.maps_for(opts);
         Ok(ZenpsyEvaluation {
             result,
-            map: self.map(opts).to_vec(),
+            map: m.to_vec(),
+            dir_maps: [d.to_vec(), a.to_vec()],
             size: candidate.size(),
+            emit_score: !(opts.skip_scores() && opts.diagnostics()),
         })
     }
     fn with_evaluation(
@@ -1579,7 +1736,7 @@ impl WarmReference for ZenpsyReference {
         let score = self.run_score(candidate, opts)?;
         consumer(&EvaluationRef::new(&BorrowedEvaluation {
             score,
-            map: self.map(opts),
+            maps: self.maps_for(opts),
             size: candidate.size(),
         }))
     }
@@ -1676,14 +1833,18 @@ impl ZenpsyRegion<'_> {
             &self.view,
             &source,
             &mut self.scratch.b_scratch,
-            opts.diagnostics(),
+            self.factory.b_map_cfg(opts),
             opts.pulse(),
         )
         .map_err(native)?;
         opts.checkpoint()?;
         Ok(result)
     }
-    fn run_score(&mut self, candidate: &FrameView<'_>, opts: EvalOpts<'_>) -> MetricResult<f64> {
+    fn run_score(
+        &mut self,
+        candidate: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Option<f64>> {
         let z = self.factory.configured(opts)?;
         let source = Source::new(candidate, self.factory.hdr, opts)?;
         crate::metric::check_within_max_pixels(source.width(), source.height(), z.max_pixels())
@@ -1693,12 +1854,12 @@ impl ZenpsyRegion<'_> {
             &self.view,
             &source,
             &mut self.scratch.b_scratch,
-            opts.diagnostics(),
+            self.factory.b_map_cfg(opts),
             opts.pulse(),
         )
         .map_err(native)?;
         opts.checkpoint()?;
-        Ok(score)
+        Ok((!(opts.skip_scores() && opts.diagnostics())).then_some(score))
     }
     fn map(&self, opts: EvalOpts<'_>) -> &[f32] {
         if opts.diagnostics() {
@@ -1714,7 +1875,7 @@ impl WarmReference for ZenpsyRegion<'_> {
         core::slice::from_ref(&SCORE)
     }
     fn map_specs(&self) -> &[ScoreSpec] {
-        core::slice::from_ref(&MAP)
+        &A_MAPS[..1]
     }
     fn is_deterministic(&self) -> bool {
         true
@@ -1739,7 +1900,9 @@ impl WarmReference for ZenpsyRegion<'_> {
         Ok(ZenpsyEvaluation {
             result,
             map: self.map(opts).to_vec(),
+            dir_maps: Default::default(),
             size: candidate.size(),
+            emit_score: !(opts.skip_scores() && opts.diagnostics()),
         })
     }
     fn with_evaluation(
@@ -1751,7 +1914,7 @@ impl WarmReference for ZenpsyRegion<'_> {
         let score = self.run_score(candidate, opts)?;
         consumer(&EvaluationRef::new(&BorrowedEvaluation {
             score,
-            map: self.map(opts),
+            maps: [self.map(opts), &[], &[]],
             size: candidate.size(),
         }))
     }
@@ -1767,7 +1930,7 @@ impl Metric for Zensim {
         core::slice::from_ref(&SCORE)
     }
     fn map_specs(&self) -> &[ScoreSpec] {
-        core::slice::from_ref(&MAP)
+        ZenpsyMetric::profile_map_specs(self.profile())
     }
     fn min_size(&self) -> Option<(u32, u32)> {
         Some((1, 1))
@@ -2050,7 +2213,8 @@ mod tests {
                             "{profile:?} {prim:?} {hdr:?}"
                         );
                         let mapped = warm.score(c, EvalOpts::new().with_native_map()).unwrap();
-                        assert_eq!(mapped.maps().count(), 1);
+                        let want = if profile == ZensimProfile::A { 3 } else { 1 };
+                        assert_eq!(mapped.maps().count(), want);
                         assert_eq!(
                             mapped.result.score().to_bits(),
                             out.result.score().to_bits()
@@ -2323,5 +2487,128 @@ mod tests {
             "warm Zensim-B planar strided with_evaluation(diffmap) allocated {:?}",
             planar_map
         );
+    }
+
+    #[test]
+    fn rdo_presets_directional_maps_and_skip_scores() {
+        fn flat(ev: &ZenpsyEvaluation, k: &str, h: u32) -> Vec<f32> {
+            let m = ev.map(k).unwrap();
+            (0..h)
+                .flat_map(|y| m.f32_row(y).unwrap().iter().copied())
+                .collect()
+        }
+        let check_steer = |m: &ZenpsyMetric, s: &str, e: &str| {
+            let id = m.id();
+            let get = |k| {
+                id.config()
+                    .iter()
+                    .find(|(ck, _)| ck == k)
+                    .map(|(_, v)| v.as_ref())
+            };
+            assert_eq!(get("jxl.steering.scale"), Some(s));
+            assert_eq!(get("jxl.steering.exponent"), Some(e));
+            assert_eq!(get("jxl.steering.block_p_norm"), Some("2.0"));
+        };
+        check_steer(&ZenpsyMetric::new(ZensimProfile::A), "616.14", "0.4766");
+        check_steer(
+            &ZenpsyMetric::for_rdo(ZensimProfile::A),
+            "1625.90",
+            "0.9979",
+        );
+        check_steer(
+            &ZenpsyMetric::for_rdo(ZensimProfile::B),
+            "1363.80",
+            "1.8078",
+        );
+
+        let (w, h) = (96usize, 96usize);
+        let src: Vec<[u8; 3]> = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let e = if ((x / 8) + (y / 8)) % 2 == 0 {
+                    200u8
+                } else {
+                    55u8
+                };
+                let t = (((x * 37 + y * 53) % 41) as u8).saturating_sub(20);
+                [e.saturating_add(t), e.saturating_sub(t / 2), e]
+            })
+            .collect();
+        let mut blur = src.clone();
+        let mut ring = src.clone();
+        let src_s = src.as_slice();
+        for y in 0..h {
+            for x in 0..w {
+                let d: i16 = if (x + y) % 2 == 0 { 28 } else { -28 };
+                for c in 0..3 {
+                    ring[y * w + x][c] = (src_s[y * w + x][c] as i16 + d).clamp(0, 255) as u8;
+                    if (1..h - 1).contains(&y) && (1..w - 1).contains(&x) {
+                        let s: u32 = (y - 1..=y + 1)
+                            .flat_map(|yy| {
+                                (x - 1..=x + 1).map(move |xx| src_s[yy * w + xx][c] as u32)
+                            })
+                            .sum();
+                        blur[y * w + x][c] = (s / 9) as u8;
+                    }
+                }
+            }
+        }
+        let (wu, hu) = (w as u32, h as u32);
+        let (rf, bf, gf) = (rgb(&src, wu, hu), rgb(&blur, wu, hu), rgb(&ring, wu, hu));
+
+        for p in [ZensimProfile::A, ZensimProfile::B] {
+            let (mut d, mut r) = (ZenpsyMetric::new(p), ZenpsyMetric::for_rdo(p));
+            let md = flat(
+                &api::score(&mut d, &rf, &bf, EvalOpts::new().with_map(MAP_KEY)).unwrap(),
+                MAP_KEY,
+                hu,
+            );
+            let mr = flat(
+                &api::score(&mut r, &rf, &bf, EvalOpts::new().with_map(MAP_KEY)).unwrap(),
+                MAP_KEY,
+                hu,
+            );
+            assert_ne!(md, mr);
+            let mo_ev =
+                api::score(&mut r, &rf, &bf, EvalOpts::new().with_map_only(MAP_KEY)).unwrap();
+            assert_eq!(mo_ev.scores().count(), 0);
+            assert_eq!(flat(&mo_ev, MAP_KEY, hu), mr);
+            let mut warm = api::prepare_reference(&r, &rf, EvalOpts::new()).unwrap();
+            warm.with_evaluation(&bf, EvalOpts::new().with_map_only(MAP_KEY), &mut |ev| {
+                assert!(ev.primary_score().is_none() && ev.map(MAP_KEY).is_some());
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        let mut ma = ZenpsyMetric::new(ZensimProfile::A);
+        let dir_keys = [DIAGNOSTIC_DETAIL_LOSS_KEY, DIAGNOSTIC_ARTIFACT_KEY];
+        let mean = |ev: &ZenpsyEvaluation, k| {
+            flat(ev, k, hu).iter().map(|&v| f64::from(v)).sum::<f64>() / (w * h) as f64
+        };
+        let ev_b = api::score(&mut ma, &rf, &bf, EvalOpts::new().with_maps(&dir_keys)).unwrap();
+        let (bd, ba) = (
+            mean(&ev_b, DIAGNOSTIC_DETAIL_LOSS_KEY),
+            mean(&ev_b, DIAGNOSTIC_ARTIFACT_KEY),
+        );
+        assert!(
+            bd / ba.max(1e-12) > 3.0,
+            "blur det/art={} ({bd}/{ba})",
+            bd / ba.max(1e-12)
+        );
+        let ev_r = api::score(&mut ma, &rf, &gf, EvalOpts::new().with_maps(&dir_keys)).unwrap();
+        let (rd, ra) = (
+            mean(&ev_r, DIAGNOSTIC_DETAIL_LOSS_KEY),
+            mean(&ev_r, DIAGNOSTIC_ARTIFACT_KEY),
+        );
+        assert!(ra > rd, "ring art={ra} det={rd}");
+
+        let spec = FrameSpec::packed(wu, hu, zp::formats::RGB8_SRGB.clone());
+        let p1 = api::plan_score(&ma, &ResourceQuery::new(spec.clone()).with_map(MAP_KEY)).unwrap();
+        let p2 =
+            api::plan_score(&ma, &ResourceQuery::new(spec.clone()).with_maps(&dir_keys)).unwrap();
+        let p3 = api::plan_score(&ma, &ResourceQuery::new(spec).with_native_map()).unwrap();
+        assert!(p3.output().host().estimate_bytes() > p2.output().host().estimate_bytes());
+        assert!(p2.output().host().estimate_bytes() > p1.output().host().estimate_bytes());
     }
 }
