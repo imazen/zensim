@@ -18,8 +18,14 @@ use zenpsy_api::{self as api, *};
 pub const SCORE_KEY: &str = "zensim";
 /// Native blended per-pixel error, with the default diffmap options.
 pub const MAP_KEY: &str = "zensim.diffmap";
-static SCORE: ScoreSpec = ScoreSpec::new(SCORE_KEY, Direction::Higher).with_perfect(100.0);
-static MAP: ScoreSpec = ScoreSpec::new(MAP_KEY, Direction::Lower).with_perfect(0.0);
+static SCORE: ScoreSpec = ScoreSpec::new(SCORE_KEY, Direction::Higher)
+    .with_perfect(100.0)
+    .with_scale(ScoreScale::Psychophysical);
+static MAP: ScoreSpec = ScoreSpec::new(MAP_KEY, Direction::Lower)
+    .with_perfect(0.0)
+    .with_scale(ScoreScale::LinearEnergy)
+    .with_map_normalization(MapNormalization::Density)
+    .with_spatial_pooling(SpatialPooling::Mean);
 
 fn error(kind: ErrorKind) -> api::whereat::At<MetricError> {
     api::whereat::at(MetricError::new(kind).with_metric("zensim"))
@@ -63,15 +69,37 @@ impl ZenpsyMetric {
         self.hdr = Some(encoding);
         self
     }
+    fn effective_parallel(&self, opts: EvalOpts<'_>) -> bool {
+        if !self.metric.parallel() {
+            return false;
+        }
+        match opts.max_threads() {
+            None => true,
+            Some(n) => {
+                #[cfg(feature = "threads")]
+                {
+                    n.get() > 1 && rayon::current_num_threads() <= n.get()
+                }
+                #[cfg(not(feature = "threads"))]
+                {
+                    let _ = n;
+                    false
+                }
+            }
+        }
+    }
     fn configured(&self, opts: EvalOpts<'_>) -> MetricResult<Zensim> {
         opts.checkpoint()?;
         if !matches!(self.metric.profile(), ZensimProfile::A | ZensimProfile::B) {
             return Err(error(ErrorKind::UnsupportedRequest));
         }
         validate_map_request(opts, [MAP_KEY])?;
-        // Serial execution satisfies every advisory worker ceiling without
-        // creating a pool or retaining caller execution controls.
-        let mut z = self.metric.clone().with_parallel(false);
+        // Honor Zensim::parallel() and EvalOpts::max_threads() as an advisory
+        // ceiling without creating a thread pool or retaining caller controls.
+        let mut z = self
+            .metric
+            .clone()
+            .with_parallel(self.effective_parallel(opts));
         if let Some(n) = opts.max_pixels() {
             let n = usize::try_from(n).unwrap_or(usize::MAX);
             z = z.with_max_pixels(self.metric.max_pixels().unwrap_or(usize::MAX).min(n));
@@ -378,9 +406,908 @@ pub struct ZenpsyReference {
 /// Region-local scratch with a direct borrow of the B parent's cached planes.
 pub struct ZenpsyRegion<'a> {
     factory: ZenpsyMetric,
+    rect: zp::PixelRect,
     view: crate::moments2::WarmRefView<'a>,
     scratch: ZensimScratch,
 }
+/// Closed-form Profile B heap accounting (mirrors `crate::moments2` without
+/// touching `moments2/mod.rs`, preserving the `b-map-sync` source ledger).
+mod b_plan {
+    use core::mem::size_of;
+    use core::ops::Range;
+
+    const MAX_LANES: usize = 16;
+    const RING: usize = 11;
+    const PARALLEL_PIXELS: usize = 192 * 192;
+    // Exact `size_of::<WarmCompareStrip>()` = 106 `usize`s (848 B on 64-bit, 424 B on 32-bit).
+    const WARM_COMPARE_STRIP_SIZE: usize = 106 * size_of::<usize>();
+    // Exact `size_of::<StripAcc>()` = 12 * RowTotals (26 f64 each) + 6 f64 = 318 * 8 = 2,544 B.
+    const STRIP_ACC_SIZE: usize = 318 * size_of::<f64>();
+
+    #[derive(Clone, Copy)]
+    struct Geom {
+        w: usize,
+        h: usize,
+    }
+
+    #[inline]
+    fn geom4(w: usize, h: usize) -> [Geom; 4] {
+        let g0 = Geom { w, h };
+        let g1 = Geom {
+            w: g0.w.div_ceil(2),
+            h: g0.h.div_ceil(2),
+        };
+        let g2 = Geom {
+            w: g1.w.div_ceil(2),
+            h: g1.h.div_ceil(2),
+        };
+        let g3 = Geom {
+            w: g2.w.div_ceil(2),
+            h: g2.h.div_ceil(2),
+        };
+        [g0, g1, g2, g3]
+    }
+
+    #[inline]
+    fn strip_range_iter(w: usize, h: usize) -> impl ExactSizeIterator<Item = Range<usize>> {
+        let use_strips = w.saturating_mul(h) >= PARALLEL_PIXELS;
+        let step = if use_strips {
+            h.div_ceil(20).next_multiple_of(32).max(32)
+        } else {
+            h.max(1)
+        };
+        (0..h).step_by(step).map(move |s| s..(s + step).min(h))
+    }
+
+    #[inline]
+    fn vec_resize_f32_bytes(len: usize) -> Option<u64> {
+        if len == 0 {
+            return Some(0);
+        }
+        (len.max(4) as u64).checked_mul(size_of::<f32>() as u64)
+    }
+
+    pub(super) fn retained_box_bytes(w: usize, h: usize) -> Option<u64> {
+        let g = geom4(w, h);
+        let color_stride = w.div_ceil(8).checked_add(1)? as u64;
+        let color_rows = h.div_ceil(8).checked_add(1)? as u64;
+        let mut bytes = size_of::<crate::moments2::WarmRefMoments2>() as u64;
+        bytes = bytes.checked_add(
+            color_stride
+                .checked_mul(color_rows)?
+                .checked_mul(size_of::<[f64; 3]>() as u64)?,
+        )?;
+        for s in 0..4 {
+            let padded = g[s].w.checked_next_multiple_of(MAX_LANES)? as u64;
+            let plen = padded.checked_add(MAX_LANES as u64)?;
+            let sh = g[s].h as u64;
+            let per_row = if s < 2 {
+                plen.checked_add(padded.checked_mul(2)?)?
+            } else {
+                plen.checked_add(padded.checked_mul(2)?)?.checked_mul(3)?
+            };
+            bytes = bytes.checked_add(sh.checked_mul(per_row)?.checked_mul(4)?)?;
+            if s < 2 {
+                let cw = g[s + 1].w.checked_next_multiple_of(MAX_LANES)? as u64;
+                let ch = g[s + 1].h as u64;
+                bytes = bytes.checked_add(ch.checked_mul(cw)?.checked_mul(7 * 4)?)?;
+            }
+        }
+        Some(bytes)
+    }
+
+    pub(super) fn retained_heap_bytes(w: usize, h: usize) -> Option<u64> {
+        retained_box_bytes(w, h)?.checked_add(crate::feature_v2::plan::arc_block_pool_bytes())
+    }
+
+    pub(super) fn prepare_peak_bytes(
+        w: usize,
+        h: usize,
+        row_lin_est: u64,
+        row_lin_bnd: u64,
+    ) -> Option<(u64, u64)> {
+        let g = geom4(w, h);
+        let retained = retained_heap_bytes(w, h)?;
+        let vecs_only =
+            retained_box_bytes(w, h)? - size_of::<crate::moments2::WarmRefMoments2>() as u64;
+        let n_strips = strip_range_iter(w, h).len() as u64;
+        let s0_ranges = n_strips.checked_mul(size_of::<Range<usize>>() as u64)?;
+        let plen0 =
+            (g[0].w.checked_next_multiple_of(MAX_LANES)? as u64).checked_add(MAX_LANES as u64)?;
+        let plen1 =
+            (g[1].w.checked_next_multiple_of(MAX_LANES)? as u64).checked_add(MAX_LANES as u64)?;
+        let pair_s0 = plen0.checked_mul(6 * 4)?;
+        let pair_s1 = plen1.checked_mul(6 * 4)?;
+        let haar0_grad = (g[1].h as u64).checked_mul(2 * 8)?;
+        let haar1_grad = (g[2].h as u64).checked_mul(2 * 8)?;
+        let row_xyb = (g[0].h as u64).checked_mul(24)?;
+
+        let mut moments_peak = 0u64;
+        for (s, shape) in g.iter().enumerate() {
+            let ring = shape.h.min(RING) as u64;
+            let padded = shape.w.checked_next_multiple_of(MAX_LANES)? as u64;
+            let ch = if s < 2 { 1u64 } else { 3u64 };
+            let m0 = ring.checked_mul(ch.checked_mul(
+                (size_of::<Vec<f32>>() as u64).checked_add(padded.checked_mul(4)?)?,
+            )?)?;
+            let grads = (shape.h as u64).checked_mul(ch.checked_mul(8)?)?;
+            moments_peak = moments_peak.max(m0.checked_add(grads)?);
+        }
+
+        let base = vecs_only
+            .checked_add(s0_ranges)?
+            .checked_add(pair_s0)?
+            .checked_add(pair_s1)?
+            .checked_add(haar0_grad)?
+            .checked_add(haar1_grad)?
+            .checked_add(row_xyb)?
+            .checked_add(moments_peak)?;
+
+        let est = base.checked_add(row_lin_est)?.max(retained);
+        let bnd = base.checked_add(row_lin_bnd)?.max(retained);
+        Some((est, bnd))
+    }
+
+    pub(super) fn warm_compare_strip_bytes(w: usize, h: usize) -> Option<u64> {
+        let g = geom4(w, h);
+        let plen0 =
+            (g[0].w.checked_next_multiple_of(MAX_LANES)? as u64).checked_add(MAX_LANES as u64)?;
+        let plen1 =
+            (g[1].w.checked_next_multiple_of(MAX_LANES)? as u64).checked_add(MAX_LANES as u64)?;
+        let mut bytes = plen0
+            .checked_mul(6 * 4)?
+            .checked_add(plen1.checked_mul(6 * 4)?)?;
+        for (s, shape) in g.iter().enumerate() {
+            let ring = shape.h.min(RING) as u64;
+            let padded = shape.w.checked_next_multiple_of(MAX_LANES)? as u64;
+            let plen = padded.checked_add(MAX_LANES as u64)?;
+            let ch = if s < 2 { 1u64 } else { 3u64 };
+            let vec_hdrs = (2 * ch).checked_mul(size_of::<Vec<f32>>() as u64)?;
+            let row_data = ch.checked_mul(plen.checked_add(padded)?.checked_mul(4)?)?;
+            bytes = bytes.checked_add(ring.checked_mul(vec_hdrs.checked_add(row_data)?)?)?;
+        }
+        Some(bytes)
+    }
+
+    pub(super) const fn warm_strips_vec_bytes() -> u64 {
+        let cap = if WARM_COMPARE_STRIP_SIZE == 1 {
+            8
+        } else if WARM_COMPARE_STRIP_SIZE <= 1024 {
+            4
+        } else {
+            1
+        };
+        (cap * WARM_COMPARE_STRIP_SIZE) as u64
+    }
+
+    pub(super) fn warm_diffmap_scratch_bytes(w: usize, h: usize) -> Option<u64> {
+        let g = geom4(w, h);
+        let mut bytes = vec_resize_f32_bytes(w.checked_mul(h)?)?;
+        let mut max_lens = [0usize; 4];
+        for r in strip_range_iter(w, h) {
+            let lens = [
+                r.len().checked_mul(g[0].w)?,
+                (r.end.div_ceil(2) - (r.start >> 1)).checked_mul(g[1].w)?,
+                (r.end.div_ceil(4) - (r.start >> 2)).checked_mul(g[2].w)?,
+                (r.end.div_ceil(8) - (r.start >> 3)).checked_mul(g[3].w)?,
+            ];
+            for (m, l) in max_lens.iter_mut().zip(lens) {
+                *m = (*m).max(l);
+            }
+        }
+        for len in max_lens {
+            bytes = bytes.checked_add(vec_resize_f32_bytes(len)?)?;
+        }
+        Some(bytes)
+    }
+
+    fn cold_strip_bytes(w: usize, h: usize) -> Option<u64> {
+        let g = geom4(w, h);
+        let mut bytes = 0u64;
+        for (s, shape) in g.iter().enumerate() {
+            let ring = shape.h.min(RING) as u64;
+            let padded = shape.w.checked_next_multiple_of(MAX_LANES)? as u64;
+            let plen = padded.checked_add(MAX_LANES as u64)?;
+            if s < 2 {
+                let ring_row = (4u64 * size_of::<Vec<f32>>() as u64)
+                    .checked_add(plen.checked_add(padded)?.checked_mul(2 * 4)?)?;
+                let pairs = plen.checked_mul(12 * 4)?;
+                bytes = bytes.checked_add(ring.checked_mul(ring_row)?.checked_add(pairs)?)?;
+            } else {
+                let ring_row = (12u64 * size_of::<Vec<f32>>() as u64)
+                    .checked_add(plen.checked_add(padded)?.checked_mul(6 * 4)?)?;
+                bytes = bytes.checked_add(ring.checked_mul(ring_row)?)?;
+            }
+        }
+        Some(bytes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn cold_walk_total_bytes(
+        w: usize,
+        h: usize,
+        row_lin_est: u64,
+        row_lin_bnd: u64,
+        est_threads: usize,
+        bnd_threads: usize,
+        scorer_bytes: u64,
+        features_bytes: u64,
+    ) -> Option<(u64, u64)> {
+        let n_strips = strip_range_iter(w, h).len();
+        let ranges = (n_strips as u64).checked_mul(size_of::<Range<usize>>() as u64)?;
+        let strip_acc_cap = if n_strips == 0 {
+            0
+        } else if STRIP_ACC_SIZE > 1024 {
+            n_strips.next_power_of_two()
+        } else {
+            n_strips.max(4).next_power_of_two()
+        };
+        let strip_results = (strip_acc_cap as u64).checked_mul(STRIP_ACC_SIZE as u64)?;
+        let one = cold_strip_bytes(w, h)?;
+
+        let est_w = if cfg!(feature = "threads") && est_threads > 1 && n_strips > 1 {
+            n_strips.min(est_threads) as u64
+        } else {
+            1
+        };
+        let bnd_w = if cfg!(feature = "threads") && bnd_threads > 1 && n_strips > 1 {
+            n_strips.min(bnd_threads) as u64
+        } else {
+            1
+        };
+
+        let est_per = one.checked_add(row_lin_est.checked_mul(2)?)?;
+        let bnd_per = one.checked_add(row_lin_bnd.checked_mul(2)?)?;
+
+        let est_walk = ranges
+            .checked_add(strip_results)?
+            .checked_add(est_w.checked_mul(est_per)?)?;
+        let bnd_par_extra = if bnd_w > 1 {
+            strip_results.checked_add(bnd_w.checked_mul(1024)?)?
+        } else {
+            0
+        };
+        let bnd_walk = ranges
+            .checked_add(strip_results)?
+            .checked_add(bnd_par_extra)?
+            .checked_add(bnd_w.checked_mul(bnd_per)?)?;
+
+        let post_pack = strip_results.checked_add(features_bytes)?;
+        let post_score = features_bytes.checked_add(scorer_bytes)?;
+        let est = est_walk.max(post_pack).max(post_score);
+        let bnd = bnd_walk.max(post_pack).max(post_score).max(est);
+        Some((est, bnd))
+    }
+}
+
+// Closed-form resource planning constants (allocation-free; never parses bakes).
+const MAX_DIM: u32 = 1 << 24;
+const B_FEATURES_BYTES: u64 = 288 * core::mem::size_of::<f64>() as u64;
+const A_FEATURES_BYTES: u64 = 720 * core::mem::size_of::<f64>() as u64;
+// Process-wide OnceLock parsed bake + metadata caches (`cached_profile_model` +
+// `cached_bake_metadata` for cold/A, and `cached_static_b_model` for warm B).
+const B_MODEL_ONCE_EST: u64 = 224 * 1024;
+const B_MODEL_ONCE_BND: u64 = 336 * 1024;
+const A_MODEL_ONCE_EST: u64 = 796 * 1024;
+const A_MODEL_ONCE_BND: u64 = 832 * 1024;
+// Per-instance `BakeScorer` heap footprint (Predictor activations + dense layout + inputs).
+const B_SCORER_HEAP_EST: u64 = 8_716;
+const B_SCORER_HEAP_BND: u64 = 9_216;
+const A_SCORER_HEAP_EST: u64 = 12_288;
+const A_SCORER_HEAP_BND: u64 = 16_384;
+// Wall-time nanoseconds per pixel for `ComputeEstimate` (informational).
+const B_PREP_NS_PER_PX: u64 = 7;
+const B_EVAL_NS_PER_PX: u64 = 8;
+const B_COLD_NS_PER_PX: u64 = 13;
+const A_PREP_NS_PER_PX: u64 = 3;
+const A_EVAL_NS_PER_PX: u64 = 33;
+const A_COLD_NS_PER_PX: u64 = 37;
+
+struct SpecProps {
+    srgb_u8: bool,
+    need_gamut: bool,
+    is_planar: bool,
+}
+
+fn validate_zensim_spec(spec: &FrameSpec, hdr: Option<HdrEncoding>) -> MetricResult<SpecProps> {
+    let (w, h) = spec.size();
+    if w == 0 || h == 0 {
+        return Err(error(ErrorKind::InvalidInput));
+    }
+    if spec.orientation() != zp::Orientation::Identity {
+        return Err(error(ErrorKind::UnsupportedInput));
+    }
+    let (color, srgb, is_planar) = match spec.layout() {
+        FrameLayoutSpec::Packed(fmt) => {
+            if fmt.layout() != zp::SampleLayout::RGB8 && fmt.layout() != zp::SampleLayout::RGBF32 {
+                return Err(error(ErrorKind::UnsupportedInput));
+            }
+            (fmt.color(), fmt.layout() == zp::SampleLayout::RGB8, false)
+        }
+        FrameLayoutSpec::Planar(p) => {
+            let roles = [zp::PlaneRole::R, zp::PlaneRole::G, zp::PlaneRole::B];
+            if p.planes().len() != 3
+                || p.matrix_coefficients().is_some()
+                || p.signal_range().is_some_and(|r| r != zp::SignalRange::Full)
+                || p.alpha_mode().is_some_and(|a| a != zp::AlphaMode::None)
+                || p.planes()
+                    .iter()
+                    .enumerate()
+                    .any(|(i, pl)| *pl != zp::PlaneFormat::new(roles[i], zp::SampleType::F32))
+            {
+                return Err(error(ErrorKind::UnsupportedInput));
+            }
+            let c = p
+                .color()
+                .ok_or_else(|| error(ErrorKind::UnsupportedInput))?;
+            (c, false, true)
+        }
+        _ => return Err(error(ErrorKind::UnsupportedInput)),
+    };
+    let zp::ColorSpace::Rgb {
+        primaries,
+        transfer,
+        range,
+        alpha,
+        diffuse_white,
+        ..
+    } = color
+    else {
+        return Err(error(ErrorKind::UnsupportedInput));
+    };
+    if *range != zp::SignalRange::Full
+        || *alpha != zp::AlphaMode::None
+        || !matches!(
+            primaries,
+            zp::Primaries::Bt709 | zp::Primaries::DisplayP3 | zp::Primaries::Bt2020
+        )
+    {
+        return Err(error(ErrorKind::UnsupportedInput));
+    }
+    let agrees = match hdr {
+        None if srgb => *transfer == zp::Transfer::Srgb && diffuse_white.is_none(),
+        None | Some(HdrEncoding::Linear) => {
+            !srgb && *transfer == zp::Transfer::Linear && diffuse_white.is_none()
+        }
+        Some(HdrEncoding::Pq { .. }) => !srgb && *transfer == zp::Transfer::Pq,
+        Some(HdrEncoding::Hlg { .. }) => {
+            !srgb && matches!(transfer, zp::Transfer::Hlg(zp::HlgMode::Scene))
+        }
+    };
+    if !agrees {
+        return Err(error(ErrorKind::UnsupportedInput));
+    }
+    Ok(SpecProps {
+        srgb_u8: srgb,
+        need_gamut: *primaries != zp::Primaries::Bt709,
+        is_planar,
+    })
+}
+
+fn check_map_request(query: &ResourceQuery<'_>) -> MetricResult<bool> {
+    match query.map_request() {
+        MapRequest::None => Ok(false),
+        MapRequest::Named("") => Err(error(ErrorKind::InvalidConfig)),
+        MapRequest::Native => Ok(true),
+        MapRequest::Named(k) if k == MAP_KEY => Ok(true),
+        _ => Err(error(ErrorKind::NoMap)),
+    }
+}
+
+fn check_dims_and_limits(
+    w: u32,
+    h: u32,
+    metric: &ZenpsyMetric,
+    query: &ResourceQuery<'_>,
+) -> MetricResult<u64> {
+    if w == 0 || h == 0 {
+        return Err(error(ErrorKind::InvalidInput));
+    }
+    if w > MAX_DIM || h > MAX_DIM {
+        return Err(error(ErrorKind::Resource));
+    }
+    let px = u64::from(w)
+        .checked_mul(u64::from(h))
+        .ok_or_else(|| error(ErrorKind::Resource))?;
+    let cap = match (metric.metric.max_pixels(), query.max_pixels()) {
+        (Some(a), Some(b)) => Some((a as u64).min(b)),
+        (Some(a), None) => Some(a as u64),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    if cap.is_some_and(|lim| px > lim) {
+        return Err(error(ErrorKind::Resource));
+    }
+    Ok(px)
+}
+
+/// Allocation-free query of default thread-pool width without initializing Rayon.
+fn default_pool_threads() -> usize {
+    #[cfg(feature = "threads")]
+    {
+        std::thread::available_parallelism()
+            .map(core::num::NonZeroUsize::get)
+            .unwrap_or(1)
+    }
+    #[cfg(not(feature = "threads"))]
+    {
+        1
+    }
+}
+
+/// Rayon global pool one-time heap footprint (`~7.5 KiB` per thread + fixed overhead).
+fn rayon_pool_bytes(threads: usize) -> (u64, u64) {
+    #[cfg(feature = "threads")]
+    {
+        if threads <= 1 {
+            return (0, 0);
+        }
+        let t = threads as u64;
+        let est = 4_096 + t * 7_500;
+        let bnd = 16_384 + t * 9_216;
+        (est, bnd)
+    }
+    #[cfg(not(feature = "threads"))]
+    {
+        let _ = threads;
+        (0, 0)
+    }
+}
+
+/// Resolve `(est_threads, bnd_threads)` honoring `effective_parallel`'s serial fallback.
+fn resolve_threads(metric: &ZenpsyMetric, query: &ResourceQuery<'_>) -> (usize, usize) {
+    if !cfg!(feature = "threads") || !metric.metric.parallel() {
+        return (1, 1);
+    }
+    let pool_t = default_pool_threads();
+    match query.max_threads() {
+        None => (pool_t, pool_t),
+        Some(n) => {
+            let n = n.get();
+            if n <= 1 {
+                (1, 1)
+            } else {
+                // Default global pool runs parallel iff `pool_t <= n`; a custom
+                // caller-installed pool may run with up to `n` threads.
+                let est = if pool_t <= n { pool_t } else { 1 };
+                (est, n)
+            }
+        }
+    }
+}
+
+#[inline]
+fn amount(est: u64, bnd: u64) -> MemoryAmount {
+    if est == bnd {
+        MemoryAmount::exact(est)
+    } else {
+        MemoryAmount::bounded(est, bnd)
+    }
+}
+
+#[inline]
+fn wall_ms(px: u64, ns_per_px: u64, threads: usize) -> u64 {
+    let speedup = (threads.min(8) as u64).max(1);
+    px.saturating_mul(ns_per_px) / speedup / 1_000_000
+}
+
+#[inline]
+fn b_row_lin_bytes(w: usize, props: &SpecProps, hdr: Option<HdrEncoding>) -> (u64, u64) {
+    // `RowConvertScratch::lin` (`Vec<[f32; 3]>`, elem size 12 <= 1024) rounds up to
+    // `RawVec`'s minimum non-zero capacity of 4 on `resize`.
+    let row = (w.max(4) as u64).saturating_mul(12);
+    if hdr.is_some() || props.need_gamut || (!props.srgb_u8 && !props.is_planar) {
+        (row, row)
+    } else if props.is_planar {
+        // Aligned planar F32 takes the zero-copy path; unaligned planar falls back to `scratch.lin`.
+        (0, row)
+    } else {
+        (0, 0)
+    }
+}
+
+fn plan_zensim(
+    metric: &ZenpsyMetric,
+    op: OperationKind,
+    query: &ResourceQuery<'_>,
+    bound_size: Option<(u32, u32)>,
+) -> MetricResult<ResourcePlan> {
+    let is_b = match metric.metric.profile() {
+        ZensimProfile::B => true,
+        ZensimProfile::A => false,
+        #[allow(unreachable_patterns)]
+        _ => return Err(error(ErrorKind::UnsupportedRequest)),
+    };
+    let want_map = check_map_request(query)?;
+    let lanes = query.concurrency().get().min(u32::MAX as usize) as u32;
+    let delivery = query.delivery();
+    let (est_t, bnd_t) = resolve_threads(metric, query);
+    let pool_t = default_pool_threads();
+    let (rayon_est, rayon_bnd) = if metric.metric.parallel() && bnd_t > 1 {
+        rayon_pool_bytes(pool_t)
+    } else {
+        (0, 0)
+    };
+
+    if matches!(
+        op,
+        OperationKind::PrepareRegion { .. } | OperationKind::WarmRegionEvaluate { .. }
+    ) && !is_b
+    {
+        return Err(error(ErrorKind::UnsupportedRequest));
+    }
+
+    match op {
+        OperationKind::PrepareRegion { region } => {
+            let (pw, ph) = bound_size.unwrap_or_else(|| query.reference().size());
+            let _ = check_dims_and_limits(region.width, region.height, metric, query)?;
+            if region.width < 8 || region.height < 8 {
+                return Err(error(ErrorKind::TooSmall));
+            }
+            if region.x.checked_add(region.width).is_none_or(|e| e > pw)
+                || region.y.checked_add(region.height).is_none_or(|e| e > ph)
+            {
+                return Err(error(ErrorKind::DimensionMismatch));
+            }
+            // Region preparation borrows the parent cache with zero heap allocation
+            // aside from `ZensimScratch::new()` (`Arc<BlockPool>` when `threads` enabled).
+            let ret = crate::feature_v2::plan::arc_block_pool_bytes();
+            let ctx = amount(B_MODEL_ONCE_EST + rayon_est, B_MODEL_ONCE_BND + rayon_bnd);
+            Ok(ResourcePlan::modeled(op)
+                .with_context_init(MemoryFootprint::host_only(ctx))
+                .with_prepare_peak(MemoryFootprint::host_only(MemoryAmount::exact(ret)))
+                .with_retained(MemoryFootprint::host_only(MemoryAmount::exact(ret)))
+                .with_wall_ms(0)
+                .with_max_scaling_threads(1))
+        }
+        OperationKind::PrepareReference => {
+            let r = query.reference();
+            let props = validate_zensim_spec(r, metric.hdr)?;
+            let px = check_dims_and_limits(r.width(), r.height(), metric, query)?;
+            let (w, h) = (r.width() as usize, r.height() as usize);
+            if is_b {
+                let (lin_est, lin_bnd) = b_row_lin_bytes(w, &props, metric.hdr);
+                let ret =
+                    b_plan::retained_heap_bytes(w, h).ok_or_else(|| error(ErrorKind::Resource))?;
+                let (prep_est, prep_bnd) = b_plan::prepare_peak_bytes(w, h, lin_est, lin_bnd)
+                    .ok_or_else(|| error(ErrorKind::Resource))?;
+                let ctx = amount(B_MODEL_ONCE_EST + rayon_est, B_MODEL_ONCE_BND + rayon_bnd);
+                Ok(ResourcePlan::modeled(op)
+                    .with_context_init(MemoryFootprint::host_only(ctx))
+                    .with_prepare_peak(MemoryFootprint::host_only(amount(prep_est, prep_bnd)))
+                    .with_retained(MemoryFootprint::host_only(MemoryAmount::exact(ret)))
+                    .with_wall_ms(wall_ms(px, B_PREP_NS_PER_PX, 1))
+                    .with_max_scaling_threads(1))
+            } else {
+                let ret = crate::feature_v2::plan::a_retained_heap_bytes(w, h)
+                    .ok_or_else(|| error(ErrorKind::Resource))?;
+                let (prep_est, prep_bnd) = crate::feature_v2::plan::a_prepare_peak_bytes(
+                    w,
+                    h,
+                    est_t,
+                    bnd_t,
+                    props.srgb_u8,
+                    props.need_gamut,
+                )
+                .ok_or_else(|| error(ErrorKind::Resource))?;
+                let ctx = amount(A_MODEL_ONCE_EST + rayon_est, A_MODEL_ONCE_BND + rayon_bnd);
+                let scale_t = bnd_t.clamp(1, 16) as u16;
+                Ok(ResourcePlan::modeled(op)
+                    .with_context_init(MemoryFootprint::host_only(ctx))
+                    .with_prepare_peak(MemoryFootprint::host_only(amount(prep_est, prep_bnd)))
+                    .with_retained(MemoryFootprint::host_only(MemoryAmount::exact(ret)))
+                    .with_wall_ms(wall_ms(px, A_PREP_NS_PER_PX, est_t))
+                    .with_max_scaling_threads(scale_t))
+            }
+        }
+        OperationKind::WarmEvaluate | OperationKind::WarmRegionEvaluate { .. } => {
+            let c = query.effective_candidate();
+            let props = validate_zensim_spec(c, metric.hdr)?;
+            let px = check_dims_and_limits(c.width(), c.height(), metric, query)?;
+            if let Some((bw, bh)) = bound_size
+                && c.size() != (bw, bh)
+            {
+                return Err(error(ErrorKind::DimensionMismatch));
+            }
+            if matches!(op, OperationKind::WarmRegionEvaluate { .. })
+                && (c.width() < 8 || c.height() < 8)
+            {
+                return Err(error(ErrorKind::TooSmall));
+            }
+            let (w, h) = (c.width() as usize, c.height() as usize);
+            let map_bytes = if want_map {
+                px.checked_mul(4)
+                    .ok_or_else(|| error(ErrorKind::Resource))?
+            } else {
+                0
+            };
+
+            if is_b {
+                let (lin_est, lin_bnd) = b_row_lin_bytes(w, &props, metric.hdr);
+                let strip = b_plan::warm_compare_strip_bytes(w, h)
+                    .ok_or_else(|| error(ErrorKind::Resource))?;
+                let strips_vec = b_plan::warm_strips_vec_bytes();
+                let dm = if want_map {
+                    b_plan::warm_diffmap_scratch_bytes(w, h)
+                        .ok_or_else(|| error(ErrorKind::Resource))?
+                } else {
+                    0
+                };
+                let est_s = strips_vec
+                    .checked_add(strip)
+                    .and_then(|v| v.checked_add(lin_est))
+                    .and_then(|v| v.checked_add(dm))
+                    .and_then(|v| v.checked_add(B_SCORER_HEAP_EST))
+                    .ok_or_else(|| error(ErrorKind::Resource))?;
+                // Owned evaluation also holds the 288-f64 `ZensimResult::features`
+                // vector while `WarmBScratch` is live; include it in `bnd_s` so
+                // callers checking owned score-only peak against `eval_scratch`
+                // alone (like `verify_live_metric_plans`) also see zero misses.
+                let owned_feat_bnd = if delivery == OutputDelivery::Owned {
+                    B_FEATURES_BYTES
+                } else {
+                    0
+                };
+                let bnd_s = strips_vec
+                    .checked_add(strip)
+                    .and_then(|v| v.checked_add(lin_bnd))
+                    .and_then(|v| v.checked_add(dm))
+                    .and_then(|v| v.checked_add(B_SCORER_HEAP_BND))
+                    .and_then(|v| v.checked_add(owned_feat_bnd))
+                    .ok_or_else(|| error(ErrorKind::Resource))?;
+                let out_bytes = if delivery == OutputDelivery::Lending {
+                    0
+                } else {
+                    B_FEATURES_BYTES
+                        .checked_add(map_bytes)
+                        .ok_or_else(|| error(ErrorKind::Resource))?
+                };
+                let ctx = amount(B_MODEL_ONCE_EST + rayon_est, B_MODEL_ONCE_BND + rayon_bnd);
+                Ok(ResourcePlan::modeled(op)
+                    .with_context_init(MemoryFootprint::host_only(ctx))
+                    .with_eval_scratch(MemoryFootprint::host_only(amount(est_s, bnd_s)))
+                    .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out_bytes)))
+                    .with_wall_ms(wall_ms(px, B_EVAL_NS_PER_PX, 1))
+                    .with_max_scaling_threads(1)
+                    .with_concurrency(lanes))
+            } else {
+                let (est_s, bnd_s) = if want_map {
+                    crate::feature_v2::plan::a_warm_diffmap_scratch_bytes(
+                        w,
+                        h,
+                        est_t,
+                        bnd_t,
+                        props.srgb_u8,
+                        props.need_gamut,
+                        metric.hdr.is_some(),
+                        A_SCORER_HEAP_BND,
+                        A_FEATURES_BYTES,
+                    )
+                    .ok_or_else(|| error(ErrorKind::Resource))?
+                } else {
+                    crate::feature_v2::plan::a_walk_total_bytes(
+                        w,
+                        h,
+                        est_t,
+                        bnd_t,
+                        true,
+                        props.srgb_u8,
+                        props.need_gamut,
+                        metric.hdr.is_some(),
+                        A_SCORER_HEAP_EST,
+                        A_FEATURES_BYTES,
+                    )
+                    .ok_or_else(|| error(ErrorKind::Resource))?
+                };
+                let out_bytes = if delivery == OutputDelivery::Lending {
+                    0
+                } else {
+                    A_FEATURES_BYTES
+                        .checked_add(map_bytes)
+                        .ok_or_else(|| error(ErrorKind::Resource))?
+                };
+                let ctx = amount(A_MODEL_ONCE_EST + rayon_est, A_MODEL_ONCE_BND + rayon_bnd);
+                let scale_t = bnd_t.clamp(1, 16) as u16;
+                Ok(ResourcePlan::modeled(op)
+                    .with_context_init(MemoryFootprint::host_only(ctx))
+                    .with_eval_scratch(MemoryFootprint::host_only(amount(est_s, bnd_s)))
+                    .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out_bytes)))
+                    .with_wall_ms(wall_ms(px, A_EVAL_NS_PER_PX, est_t))
+                    .with_max_scaling_threads(scale_t)
+                    .with_concurrency(lanes))
+            }
+        }
+        OperationKind::Evaluate => {
+            let r = query.reference();
+            let r_props = validate_zensim_spec(r, metric.hdr)?;
+            let px = check_dims_and_limits(r.width(), r.height(), metric, query)?;
+            let c_props = if let Some(cand) = query.candidate() {
+                if cand.size() != r.size() {
+                    return Err(error(ErrorKind::DimensionMismatch));
+                }
+                validate_zensim_spec(cand, metric.hdr)?
+            } else {
+                SpecProps {
+                    srgb_u8: r_props.srgb_u8,
+                    need_gamut: r_props.need_gamut,
+                    is_planar: r_props.is_planar,
+                }
+            };
+            let (w, h) = (r.width() as usize, r.height() as usize);
+            let map_bytes = if want_map {
+                px.checked_mul(4)
+                    .ok_or_else(|| error(ErrorKind::Resource))?
+            } else {
+                0
+            };
+
+            if is_b {
+                let out_bytes = if delivery == OutputDelivery::Lending {
+                    0
+                } else {
+                    B_FEATURES_BYTES
+                        .checked_add(map_bytes)
+                        .ok_or_else(|| error(ErrorKind::Resource))?
+                };
+                let (est_s, bnd_s, scale_t) = if want_map {
+                    // Cold map falls back to `warm_reference` + `warm.evaluate`.
+                    let (r_lin_est, r_lin_bnd) = b_row_lin_bytes(w, &r_props, metric.hdr);
+                    let (c_lin_est, c_lin_bnd) = b_row_lin_bytes(w, &c_props, metric.hdr);
+                    let ret = b_plan::retained_heap_bytes(w, h)
+                        .ok_or_else(|| error(ErrorKind::Resource))?;
+                    let (prep_est, prep_bnd) =
+                        b_plan::prepare_peak_bytes(w, h, r_lin_est, r_lin_bnd)
+                            .ok_or_else(|| error(ErrorKind::Resource))?;
+                    let strip = b_plan::warm_compare_strip_bytes(w, h)
+                        .ok_or_else(|| error(ErrorKind::Resource))?;
+                    let strips_vec = b_plan::warm_strips_vec_bytes();
+                    let dm = b_plan::warm_diffmap_scratch_bytes(w, h)
+                        .ok_or_else(|| error(ErrorKind::Resource))?;
+                    let warm_est = strips_vec
+                        .checked_add(strip)
+                        .and_then(|v| v.checked_add(c_lin_est))
+                        .and_then(|v| v.checked_add(dm))
+                        .and_then(|v| v.checked_add(B_SCORER_HEAP_EST))
+                        .ok_or_else(|| error(ErrorKind::Resource))?;
+                    let warm_bnd = strips_vec
+                        .checked_add(strip)
+                        .and_then(|v| v.checked_add(c_lin_bnd))
+                        .and_then(|v| v.checked_add(dm))
+                        .and_then(|v| v.checked_add(B_SCORER_HEAP_BND))
+                        .ok_or_else(|| error(ErrorKind::Resource))?;
+                    let est = prep_est.max(
+                        ret.checked_add(warm_est)
+                            .ok_or_else(|| error(ErrorKind::Resource))?,
+                    );
+                    let bnd = prep_bnd.max(
+                        ret.checked_add(warm_bnd)
+                            .ok_or_else(|| error(ErrorKind::Resource))?,
+                    );
+                    (est, bnd, 1u16)
+                } else {
+                    let (r_lin_est, r_lin_bnd) = b_row_lin_bytes(w, &r_props, metric.hdr);
+                    let (c_lin_est, c_lin_bnd) = b_row_lin_bytes(w, &c_props, metric.hdr);
+                    let lin_est = r_lin_est.max(c_lin_est);
+                    let lin_bnd = r_lin_bnd.max(c_lin_bnd);
+                    let (tot_est, tot_bnd) = b_plan::cold_walk_total_bytes(
+                        w,
+                        h,
+                        lin_est,
+                        lin_bnd,
+                        est_t,
+                        bnd_t,
+                        B_SCORER_HEAP_BND,
+                        B_FEATURES_BYTES,
+                    )
+                    .ok_or_else(|| error(ErrorKind::Resource))?;
+                    // `total = eval_scratch + output`; subtract `out_bytes` so `eval_scratch + output`
+                    // equals the exact peak without double-counting `features`.
+                    let est = tot_est.saturating_sub(out_bytes);
+                    let bnd = tot_bnd.saturating_sub(out_bytes).max(est);
+                    let st = bnd_t.clamp(1, 16) as u16;
+                    (est, bnd, st)
+                };
+                let ctx = amount(B_MODEL_ONCE_EST + rayon_est, B_MODEL_ONCE_BND + rayon_bnd);
+                Ok(ResourcePlan::modeled(op)
+                    .with_context_init(MemoryFootprint::host_only(ctx))
+                    .with_eval_scratch(MemoryFootprint::host_only(amount(est_s, bnd_s)))
+                    .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out_bytes)))
+                    .with_wall_ms(wall_ms(px, B_COLD_NS_PER_PX, est_t))
+                    .with_max_scaling_threads(scale_t)
+                    .with_concurrency(lanes))
+            } else {
+                let out_bytes = if delivery == OutputDelivery::Lending {
+                    0
+                } else {
+                    A_FEATURES_BYTES
+                        .checked_add(map_bytes)
+                        .ok_or_else(|| error(ErrorKind::Resource))?
+                };
+                let (est_s, bnd_s) = if want_map || metric.hdr.is_some() {
+                    // Cold map or HDR Profile A falls back to `warm_reference` + `warm.evaluate`.
+                    let ret = crate::feature_v2::plan::a_retained_heap_bytes(w, h)
+                        .ok_or_else(|| error(ErrorKind::Resource))?;
+                    let (prep_est, prep_bnd) = crate::feature_v2::plan::a_prepare_peak_bytes(
+                        w,
+                        h,
+                        est_t,
+                        bnd_t,
+                        r_props.srgb_u8,
+                        r_props.need_gamut,
+                    )
+                    .ok_or_else(|| error(ErrorKind::Resource))?;
+                    let (warm_est, warm_bnd) = if want_map {
+                        crate::feature_v2::plan::a_warm_diffmap_scratch_bytes(
+                            w,
+                            h,
+                            est_t,
+                            bnd_t,
+                            c_props.srgb_u8,
+                            c_props.need_gamut,
+                            metric.hdr.is_some(),
+                            A_SCORER_HEAP_BND,
+                            A_FEATURES_BYTES,
+                        )
+                        .ok_or_else(|| error(ErrorKind::Resource))?
+                    } else {
+                        crate::feature_v2::plan::a_walk_total_bytes(
+                            w,
+                            h,
+                            est_t,
+                            bnd_t,
+                            true,
+                            c_props.srgb_u8,
+                            c_props.need_gamut,
+                            true,
+                            A_SCORER_HEAP_EST,
+                            A_FEATURES_BYTES,
+                        )
+                        .ok_or_else(|| error(ErrorKind::Resource))?
+                    };
+                    let est = prep_est.max(
+                        ret.checked_add(warm_est)
+                            .ok_or_else(|| error(ErrorKind::Resource))?,
+                    );
+                    let bnd = prep_bnd.max(
+                        ret.checked_add(warm_bnd)
+                            .ok_or_else(|| error(ErrorKind::Resource))?,
+                    );
+                    (est, bnd)
+                } else {
+                    let srgb_u8 = r_props.srgb_u8 && c_props.srgb_u8;
+                    let need_gamut = r_props.need_gamut || c_props.need_gamut;
+                    let (tot_est, tot_bnd) = crate::feature_v2::plan::a_walk_total_bytes(
+                        w,
+                        h,
+                        est_t,
+                        bnd_t,
+                        false,
+                        srgb_u8,
+                        need_gamut,
+                        false,
+                        A_SCORER_HEAP_EST,
+                        A_FEATURES_BYTES,
+                    )
+                    .ok_or_else(|| error(ErrorKind::Resource))?;
+                    let est = tot_est.saturating_sub(out_bytes);
+                    let bnd = tot_bnd.saturating_sub(out_bytes).max(est);
+                    (est, bnd)
+                };
+                let ctx = amount(A_MODEL_ONCE_EST + rayon_est, A_MODEL_ONCE_BND + rayon_bnd);
+                let scale_t = bnd_t.clamp(1, 16) as u16;
+                Ok(ResourcePlan::modeled(op)
+                    .with_context_init(MemoryFootprint::host_only(ctx))
+                    .with_eval_scratch(MemoryFootprint::host_only(amount(est_s, bnd_s)))
+                    .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out_bytes)))
+                    .with_wall_ms(wall_ms(px, A_COLD_NS_PER_PX, est_t))
+                    .with_max_scaling_threads(scale_t)
+                    .with_concurrency(lanes))
+            }
+        }
+        _ => Err(error(ErrorKind::UnsupportedRequest)),
+    }
+}
+
 impl Metric for ZenpsyMetric {
     type Output = ZenpsyEvaluation;
     fn id(&self) -> MetricId {
@@ -400,12 +1327,34 @@ impl Metric for ZenpsyMetric {
     fn min_size(&self) -> Option<(u32, u32)> {
         Some((1, 1))
     }
+    fn plan_resources(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        plan_zensim(self, OperationKind::Evaluate, query, None)
+    }
     fn evaluate(
         &mut self,
         reference: &FrameView<'_>,
         candidate: &FrameView<'_>,
         opts: EvalOpts<'_>,
     ) -> MetricResult<Self::Output> {
+        if !opts.diagnostics() {
+            let z = self.configured(opts)?;
+            let src = Source::new(reference, self.hdr, opts)?;
+            let dst = Source::new(candidate, self.hdr, opts)?;
+            if src.frame.size() != dst.frame.size() {
+                return Err(error(ErrorKind::DimensionMismatch));
+            }
+            if let Some(result) = z
+                .compute_cold_pulse(&src, &dst, opts.pulse())
+                .map_err(native)?
+            {
+                opts.checkpoint()?;
+                return Ok(ZenpsyEvaluation {
+                    result,
+                    map: Vec::new(),
+                    size: src.frame.size(),
+                });
+            }
+        }
         use how_far::{Complete, PhaseSpec, Total};
         let mut stages = Stages::new(
             opts.pulse(),
@@ -475,6 +1424,9 @@ impl PrepareReference for ZenpsyMetric {
             )?;
         }
         Some(ReferenceMemory::new(bytes, None))
+    }
+    fn plan_prepare(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        plan_zensim(self, OperationKind::PrepareReference, query, None)
     }
     fn warm_reference(
         &self,
@@ -582,12 +1534,29 @@ impl ZenpsyReference {
 }
 impl WarmReference for ZenpsyReference {
     type Output = ZenpsyEvaluation;
+    fn score_specs(&self) -> &[ScoreSpec] {
+        core::slice::from_ref(&SCORE)
+    }
+    fn map_specs(&self) -> &[ScoreSpec] {
+        core::slice::from_ref(&MAP)
+    }
     fn is_deterministic(&self) -> bool {
         true
     }
     fn release_scratch(&mut self) {
         self.scratch = ZensimScratch::new();
         self.map = Vec::new();
+    }
+    fn plan_eval(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        plan_zensim(
+            &self.factory,
+            OperationKind::WarmEvaluate,
+            query,
+            Some((
+                self.reference.width() as u32,
+                self.reference.height() as u32,
+            )),
+        )
     }
     fn evaluate(
         &mut self,
@@ -619,6 +1588,40 @@ impl PrepareRegion for ZenpsyReference {
     type Region<'a> = ZenpsyRegion<'a>;
     fn region_memory(&self, _w: u32, _h: u32) -> Option<ReferenceMemory> {
         Some(ReferenceMemory::new(0, None))
+    }
+    fn plan_region(
+        &self,
+        region: zp::PixelRect,
+        query: &ResourceQuery<'_>,
+    ) -> MetricResult<ResourcePlan> {
+        let warm = self
+            .reference
+            .b_ref
+            .as_deref()
+            .ok_or_else(|| error(ErrorKind::UnsupportedRequest))?;
+        let plan = plan_zensim(
+            &self.factory,
+            OperationKind::PrepareRegion { region },
+            query,
+            Some((
+                self.reference.width() as u32,
+                self.reference.height() as u32,
+            )),
+        )?;
+        warm.region((
+            region.x as usize,
+            region.y as usize,
+            region.width as usize,
+            region.height as usize,
+        ))
+        .map_err(|e| {
+            if e == ZensimError::InvalidRegion {
+                error(ErrorKind::UnsupportedRequest)
+            } else {
+                native(e)
+            }
+        })?;
+        Ok(plan)
     }
     fn warm_region<'a>(
         &'a self,
@@ -656,6 +1659,7 @@ impl PrepareRegion for ZenpsyReference {
         opts.checkpoint()?;
         Ok(ZenpsyRegion {
             factory: self.factory.clone(),
+            rect: r,
             view,
             scratch: ZensimScratch::new(),
         })
@@ -706,11 +1710,25 @@ impl ZenpsyRegion<'_> {
 }
 impl WarmReference for ZenpsyRegion<'_> {
     type Output = ZenpsyEvaluation;
+    fn score_specs(&self) -> &[ScoreSpec] {
+        core::slice::from_ref(&SCORE)
+    }
+    fn map_specs(&self) -> &[ScoreSpec] {
+        core::slice::from_ref(&MAP)
+    }
     fn is_deterministic(&self) -> bool {
         true
     }
     fn release_scratch(&mut self) {
         self.scratch = ZensimScratch::new();
+    }
+    fn plan_eval(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        plan_zensim(
+            &self.factory,
+            OperationKind::WarmRegionEvaluate { region: self.rect },
+            query,
+            Some((self.rect.width, self.rect.height)),
+        )
     }
     fn evaluate(
         &mut self,
@@ -754,6 +1772,9 @@ impl Metric for Zensim {
     fn min_size(&self) -> Option<(u32, u32)> {
         Some((1, 1))
     }
+    fn plan_resources(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        ZenpsyMetric::from(self.clone()).plan_resources(query)
+    }
     fn evaluate(
         &mut self,
         r: &FrameView<'_>,
@@ -767,6 +1788,9 @@ impl PrepareReference for Zensim {
     type Prepared = ZenpsyReference;
     fn reference_memory(&self, w: u32, h: u32) -> Option<ReferenceMemory> {
         ZenpsyMetric::from(self.clone()).reference_memory(w, h)
+    }
+    fn plan_prepare(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        ZenpsyMetric::from(self.clone()).plan_prepare(query)
     }
     fn warm_reference(&self, r: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Prepared> {
         ZenpsyMetric::from(self.clone()).warm_reference(r, o)

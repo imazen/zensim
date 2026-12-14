@@ -251,9 +251,11 @@ pub fn zensim::zenpsy::ZenpsyMetric::evaluate(&mut self, &zenpsy_api::frame::Fra
 pub fn zensim::zenpsy::ZenpsyMetric::id(&self) -> zenpsy_api::identity::MetricId
 pub fn zensim::zenpsy::ZenpsyMetric::map_specs(&self) -> &[zenpsy_api::eval::ScoreSpec]
 pub fn zensim::zenpsy::ZenpsyMetric::min_size(&self) -> core::option::Option<(u32, u32)>
+pub fn zensim::zenpsy::ZenpsyMetric::plan_resources(&self, &zenpsy_api::resource::ResourceQuery<'_>) -> zenpsy_api::error::MetricResult<zenpsy_api::resource::ResourcePlan>
 pub fn zensim::zenpsy::ZenpsyMetric::score_specs(&self) -> &[zenpsy_api::eval::ScoreSpec]
 impl zenpsy_api::metric::PrepareReference for zensim::zenpsy::ZenpsyMetric
 pub type zensim::zenpsy::ZenpsyMetric::Prepared = zensim::zenpsy::ZenpsyReference
+pub fn zensim::zenpsy::ZenpsyMetric::plan_prepare(&self, &zenpsy_api::resource::ResourceQuery<'_>) -> zenpsy_api::error::MetricResult<zenpsy_api::resource::ResourcePlan>
 pub fn zensim::zenpsy::ZenpsyMetric::reference_memory(&self, u32, u32) -> core::option::Option<zenpsy_api::metric::ReferenceMemory>
 pub fn zensim::zenpsy::ZenpsyMetric::warm_reference(&self, &zenpsy_api::frame::FrameView<'_>, zenpsy_api::metric::EvalOpts<'_>) -> zenpsy_api::error::MetricResult<Self::Prepared>
 pub struct zensim::zenpsy::ZenpsyReference
@@ -261,20 +263,27 @@ impl zensim::zenpsy::ZenpsyReference
 pub fn zensim::zenpsy::ZenpsyReference::persistent_bytes(&self) -> u64
 impl zenpsy_api::metric::PrepareRegion for zensim::zenpsy::ZenpsyReference
 pub type zensim::zenpsy::ZenpsyReference::Region<'a> = zensim::zenpsy::ZenpsyRegion<'a>
+pub fn zensim::zenpsy::ZenpsyReference::plan_region(&self, zenpixels::layout::PixelRect, &zenpsy_api::resource::ResourceQuery<'_>) -> zenpsy_api::error::MetricResult<zenpsy_api::resource::ResourcePlan>
 pub fn zensim::zenpsy::ZenpsyReference::region_memory(&self, u32, u32) -> core::option::Option<zenpsy_api::metric::ReferenceMemory>
 pub fn zensim::zenpsy::ZenpsyReference::warm_region<'a>(&'a self, zenpixels::layout::PixelRect, zenpsy_api::metric::EvalOpts<'_>) -> zenpsy_api::error::MetricResult<Self::Region>
 impl zenpsy_api::metric::WarmReference for zensim::zenpsy::ZenpsyReference
 pub type zensim::zenpsy::ZenpsyReference::Output = zensim::zenpsy::ZenpsyEvaluation
 pub fn zensim::zenpsy::ZenpsyReference::evaluate(&mut self, &zenpsy_api::frame::FrameView<'_>, zenpsy_api::metric::EvalOpts<'_>) -> zenpsy_api::error::MetricResult<Self::Output>
 pub fn zensim::zenpsy::ZenpsyReference::is_deterministic(&self) -> bool
+pub fn zensim::zenpsy::ZenpsyReference::map_specs(&self) -> &[zenpsy_api::eval::ScoreSpec]
+pub fn zensim::zenpsy::ZenpsyReference::plan_eval(&self, &zenpsy_api::resource::ResourceQuery<'_>) -> zenpsy_api::error::MetricResult<zenpsy_api::resource::ResourcePlan>
 pub fn zensim::zenpsy::ZenpsyReference::release_scratch(&mut self)
+pub fn zensim::zenpsy::ZenpsyReference::score_specs(&self) -> &[zenpsy_api::eval::ScoreSpec]
 pub fn zensim::zenpsy::ZenpsyReference::with_evaluation(&mut self, &zenpsy_api::frame::FrameView<'_>, zenpsy_api::metric::EvalOpts<'_>, &mut dyn core::ops::function::FnMut(&zenpsy_api::eval::EvaluationRef<'_>) -> zenpsy_api::error::MetricResult<()>) -> zenpsy_api::error::MetricResult<()>
 pub struct zensim::zenpsy::ZenpsyRegion<'a>
 impl zenpsy_api::metric::WarmReference for zensim::zenpsy::ZenpsyRegion<'_>
 pub type zensim::zenpsy::ZenpsyRegion<'_>::Output = zensim::zenpsy::ZenpsyEvaluation
 pub fn zensim::zenpsy::ZenpsyRegion<'_>::evaluate(&mut self, &zenpsy_api::frame::FrameView<'_>, zenpsy_api::metric::EvalOpts<'_>) -> zenpsy_api::error::MetricResult<Self::Output>
 pub fn zensim::zenpsy::ZenpsyRegion<'_>::is_deterministic(&self) -> bool
+pub fn zensim::zenpsy::ZenpsyRegion<'_>::map_specs(&self) -> &[zenpsy_api::eval::ScoreSpec]
+pub fn zensim::zenpsy::ZenpsyRegion<'_>::plan_eval(&self, &zenpsy_api::resource::ResourceQuery<'_>) -> zenpsy_api::error::MetricResult<zenpsy_api::resource::ResourcePlan>
 pub fn zensim::zenpsy::ZenpsyRegion<'_>::release_scratch(&mut self)
+pub fn zensim::zenpsy::ZenpsyRegion<'_>::score_specs(&self) -> &[zenpsy_api::eval::ScoreSpec]
 pub fn zensim::zenpsy::ZenpsyRegion<'_>::with_evaluation(&mut self, &zenpsy_api::frame::FrameView<'_>, zenpsy_api::metric::EvalOpts<'_>, &mut dyn core::ops::function::FnMut(&zenpsy_api::eval::EvaluationRef<'_>) -> zenpsy_api::error::MetricResult<()>) -> zenpsy_api::error::MetricResult<()>
 pub const zensim::zenpsy::MAP_KEY: &str
 pub const zensim::zenpsy::SCORE_KEY: &str
@@ -559,9 +568,11 @@ pub fn zensim::Zensim::evaluate(&mut self, &zenpsy_api::frame::FrameView<'_>, &z
 pub fn zensim::Zensim::id(&self) -> zenpsy_api::identity::MetricId
 pub fn zensim::Zensim::map_specs(&self) -> &[zenpsy_api::eval::ScoreSpec]
 pub fn zensim::Zensim::min_size(&self) -> core::option::Option<(u32, u32)>
+pub fn zensim::Zensim::plan_resources(&self, &zenpsy_api::resource::ResourceQuery<'_>) -> zenpsy_api::error::MetricResult<zenpsy_api::resource::ResourcePlan>
 pub fn zensim::Zensim::score_specs(&self) -> &[zenpsy_api::eval::ScoreSpec]
 impl zenpsy_api::metric::PrepareReference for zensim::Zensim
 pub type zensim::Zensim::Prepared = zensim::zenpsy::ZenpsyReference
+pub fn zensim::Zensim::plan_prepare(&self, &zenpsy_api::resource::ResourceQuery<'_>) -> zenpsy_api::error::MetricResult<zenpsy_api::resource::ResourcePlan>
 pub fn zensim::Zensim::reference_memory(&self, u32, u32) -> core::option::Option<zenpsy_api::metric::ReferenceMemory>
 pub fn zensim::Zensim::warm_reference(&self, &zenpsy_api::frame::FrameView<'_>, zenpsy_api::metric::EvalOpts<'_>) -> zenpsy_api::error::MetricResult<Self::Prepared>
 #[non_exhaustive] pub struct zensim::ZensimConfig

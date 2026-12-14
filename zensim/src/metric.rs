@@ -1104,6 +1104,81 @@ impl Zensim {
         Ok(result.with_profile(self.profile))
     }
 
+    /// Cold one-shot streaming score with `how_far::Pulse` progress/cancellation.
+    /// Returns `Ok(None)` when the caller should fall back to warm preparation
+    /// (e.g., HDR Profile A).
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn compute_cold_pulse(
+        &self,
+        source: &impl ImageSource,
+        distorted: &impl ImageSource,
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<Option<ZensimResult>, ZensimError> {
+        pulse.check()?;
+        if source.hdr_encoding() != distorted.hdr_encoding() {
+            return Err(ZensimError::UnsupportedPixelFormat);
+        }
+        if self.profile == ZensimProfile::B {
+            let res = if let Some(encoding) = source.hdr_encoding() {
+                crate::moments2::compute_b_hdr_pulse(
+                    self,
+                    source,
+                    distorted,
+                    encoding,
+                    self.parallel_now(),
+                    pulse,
+                )?
+            } else {
+                crate::moments2::compute_b_pulse(
+                    self,
+                    source,
+                    distorted,
+                    self.parallel_now(),
+                    pulse,
+                )?
+            };
+            return Ok(Some(res));
+        }
+        if source.hdr_encoding().is_some() {
+            return Ok(None);
+        }
+        let params = self.profile.params();
+        validate_pair(source, distorted)?;
+        check_within_max_pixels(source.width(), source.height(), self.max_pixels)?;
+        self.check_stop()?;
+        let config = config_from_params(params, self.parallel_now());
+        if config.revision() < crate::feature_defs::FormulaRevision::Rev5
+            || !crate::fold_engine::is_fold_backable(&config)
+        {
+            return Ok(None);
+        }
+        let plan = self.scoring_plan(params, &config);
+        let mut scratch = crate::feature_v2::V2Scratch::new();
+        let mut result = crate::fold_engine::compute_fold_backed_pulse(
+            source,
+            distorted,
+            &config,
+            params.weights,
+            &mut scratch,
+            plan.as_ref(),
+            pulse,
+        )?;
+        pulse.check()?;
+        self.check_stop()?;
+        if images_byte_identical(source, distorted) {
+            result.score = 100.0;
+            result.raw_distance = 0.0;
+            result = result.mark_identical();
+        }
+        apply_mlp_scoring_with_codec(
+            &mut result,
+            params,
+            source.width() as u32,
+            source.height() as u32,
+        )?;
+        Ok(Some(result.with_profile(self.profile)))
+    }
+
     /// Pre-compute reference image data for batch comparison.
     ///
     /// # Errors
