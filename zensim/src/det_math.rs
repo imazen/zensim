@@ -189,6 +189,7 @@ pub fn active_pow_form() -> PowForm {
 /// feeding it.
 pub trait DetPow: Copy {
     /// `self ^ n`, for the non-dyadic exponents the score mapping uses.
+    #[cfg(any(test, feature = "legacy-models"))]
     fn det_powf(self, n: Self, form: PowForm) -> Self;
     /// `e ^ self` — the bounded squash and every head sigmoid.
     #[cfg(test)]
@@ -199,6 +200,7 @@ pub trait DetPow: Copy {
 
 impl DetPow for f64 {
     #[inline(always)]
+    #[cfg(any(test, feature = "legacy-models"))]
     fn det_powf(self, n: Self, form: PowForm) -> Self {
         match form {
             PowForm::LibmPowf => self.powf(n),

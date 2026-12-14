@@ -239,7 +239,9 @@ pub fn zensim::zenpsy::ZenpsyEvaluation::maps(&self) -> impl core::iter::traits:
 pub fn zensim::zenpsy::ZenpsyEvaluation::scores(&self) -> impl core::iter::traits::iterator::Iterator<Item = zenpsy_api::eval::Score<'_>>
 pub struct zensim::zenpsy::ZenpsyMetric
 impl zensim::zenpsy::ZenpsyMetric
+pub fn zensim::zenpsy::ZenpsyMetric::for_rdo(zensim::profile::ZensimProfile) -> Self
 pub fn zensim::zenpsy::ZenpsyMetric::new(zensim::profile::ZensimProfile) -> Self
+pub fn zensim::zenpsy::ZenpsyMetric::with_diffmap_options(self, zensim::DiffmapOptions) -> Self
 pub fn zensim::zenpsy::ZenpsyMetric::with_hdr(self, zensim::HdrEncoding) -> Self
 impl core::convert::From<zensim::Zensim> for zensim::zenpsy::ZenpsyMetric
 pub fn zensim::zenpsy::ZenpsyMetric::from(zensim::Zensim) -> Self
@@ -589,9 +591,6 @@ impl core::default::Default for zensim::ZensimConfig
 pub fn zensim::ZensimConfig::default() -> Self
 pub struct zensim::ZensimResult
 impl zensim::ZensimResult
-pub fn zensim::ZensimResult::approx_butteraugli(&self) -> f64
-pub fn zensim::ZensimResult::approx_dssim(&self) -> f64
-pub fn zensim::ZensimResult::approx_ssim2(&self) -> f64
 pub fn zensim::ZensimResult::dissimilarity(&self) -> f64
 pub fn zensim::ZensimResult::features(&self) -> &[f64]
 pub fn zensim::ZensimResult::into_features(self) -> alloc::vec::Vec<f64>

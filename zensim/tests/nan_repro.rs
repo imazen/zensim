@@ -56,12 +56,12 @@ fn diffmap_nan_from_negative_linear_rgb() {
     let inf_count = diffmap.iter().filter(|v| v.is_infinite()).count();
 
     eprintln!(
-        "diffmap: len={} nan={} inf={} score={:.6} approx_bfly={:.6}",
+        "diffmap: len={} nan={} inf={} score={:.6} raw={:.6}",
         diffmap.len(),
         nan_count,
         inf_count,
         result.score(),
-        result.result().approx_butteraugli(),
+        result.result().raw_distance(),
     );
 
     assert_eq!(
@@ -73,6 +73,10 @@ fn diffmap_nan_from_negative_linear_rgb() {
         "{inf_count} Inf in diffmap from out-of-range linear RGB"
     );
     assert!(result.score().is_finite(), "score is not finite");
+    assert!(
+        result.result().raw_distance().is_finite(),
+        "raw_distance is not finite"
+    );
 }
 
 #[test]
@@ -153,14 +157,16 @@ fn diffmap_nan_from_realistic_encoder_output() {
     let nan_count = diffmap.iter().filter(|v| v.is_nan()).count();
     let inf_count = diffmap.iter().filter(|v| v.is_infinite()).count();
     let score = result.score();
-    let bfly = result.result().approx_butteraugli();
+    let raw = result.result().raw_distance();
+    let bfly = zensim::mapping::zensim_to_butteraugli(score);
 
     eprintln!(
-        "realistic: len={} nan={} inf={} score={:.6} bfly≈{:.6}",
+        "realistic: len={} nan={} inf={} score={:.6} raw={:.6} bfly≈{:.6}",
         diffmap.len(),
         nan_count,
         inf_count,
         score,
+        raw,
         bfly
     );
 
@@ -173,7 +179,11 @@ fn diffmap_nan_from_realistic_encoder_output() {
         "{inf_count} Inf in diffmap from realistic encoder output"
     );
     assert!(score.is_finite(), "score is not finite: {score}");
-    assert!(bfly.is_finite(), "approx_butteraugli is not finite: {bfly}");
+    assert!(raw.is_finite(), "raw_distance is not finite: {raw}");
+    assert!(
+        bfly.is_finite(),
+        "zensim_to_butteraugli is not finite: {bfly}"
+    );
 }
 
 /// The REV4VEC gate: every SIMD tier must suppress internally generated NaN
