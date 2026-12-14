@@ -178,11 +178,9 @@
 //!   weighted feature distance. Calibrated from 0–100 on 344k training
 //!   pairs; extreme distortions can score below 0.
 //!
-//! [`ZensimResult`] also provides [`approx_ssim2()`](ZensimResult::approx_ssim2),
-//! [`approx_dssim()`](ZensimResult::approx_dssim), and
-//! [`approx_butteraugli()`](ZensimResult::approx_butteraugli) for direct
-//! metric approximations. The [`mapping`] module has bidirectional interpolation
-//! tables for score-level conversions.
+//! The [`mapping`] module provides bidirectional interpolation tables for
+//! score-level conversions between zensim scores and SSIMULACRA2, DSSIM,
+//! Butteraugli, and JPEG quality scales.
 //!
 //! ## Determinism
 //!
