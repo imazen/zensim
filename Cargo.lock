@@ -2119,6 +2119,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "zenpixels"
+version = "0.6.0"
+source = "git+https://github.com/imazen/zenpixels.git?rev=9ffa42cea296873dfef0aadf81db8ae4c8620df9#9ffa42cea296873dfef0aadf81db8ae4c8620df9"
+dependencies = [
+ "bytemuck",
+ "whereat",
+ "zenhash",
+]
+
+[[package]]
 name = "zenpredict"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2156,27 +2166,25 @@ dependencies = [
 [[package]]
 name = "zenpsy-api"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40811def3a83be3378b79208ba38ead1adae5ca0d68f094646b0e2c44c8bbc32"
+source = "git+https://github.com/imazen/zenpixels.git?rev=9ffa42cea296873dfef0aadf81db8ae4c8620df9#9ffa42cea296873dfef0aadf81db8ae4c8620df9"
 dependencies = [
  "enough",
  "how-far",
  "whereat",
- "zenpixels 0.6.0",
+ "zenpixels 0.6.0 (git+https://github.com/imazen/zenpixels.git?rev=9ffa42cea296873dfef0aadf81db8ae4c8620df9)",
 ]
 
 [[package]]
 name = "zenpsy-testkit"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8051e89188e7a360591f1620c22d41afd1ea051333bb704d90bbcda088cdb4f"
+source = "git+https://github.com/imazen/zenpixels.git?rev=9ffa42cea296873dfef0aadf81db8ae4c8620df9#9ffa42cea296873dfef0aadf81db8ae4c8620df9"
 dependencies = [
  "bytemuck",
  "how-far",
  "how-far-along",
  "how-far-really",
  "whereat",
- "zenpixels 0.6.0",
+ "zenpixels 0.6.0 (git+https://github.com/imazen/zenpixels.git?rev=9ffa42cea296873dfef0aadf81db8ae4c8620df9)",
  "zenpsy-api",
 ]
 
@@ -2218,7 +2226,7 @@ dependencies = [
  "thiserror 2.0.21",
  "zenbench",
  "zenhash",
- "zenpixels 0.6.0",
+ "zenpixels 0.6.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "zenpredict 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "zenpredict-bake",
  "zenpsy-api",

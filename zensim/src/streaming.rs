@@ -210,6 +210,22 @@ fn diffmap_accum_hf(
     }
 }
 
+#[autoversion]
+fn diffmap_accum_dir(
+    out: &mut [f32],
+    src: &[f32],
+    dst: &[f32],
+    mu1: &[f32],
+    mu2: &[f32],
+    w: [f32; 3],
+) {
+    for i in 0..out.len() {
+        let (rs, rd) = (src[i] - mu1[i], dst[i] - mu2[i]);
+        let d = rs * rs - rd * rd;
+        out[i] += w[0] * d.max(0.0) + w[1] * (rs.abs() - rd.abs()).max(0.0) + w[2] * (-d).max(0.0);
+    }
+}
+
 /// Nearest-neighbor power-of-2 upsample with weighted accumulation into `dst`,
 /// in a single pass. Replaces the chain of `upsample_2x → clone → upsample_2x`
 /// used during diffmap multi-scale fusion. Each src pixel covers a
@@ -1431,6 +1447,14 @@ fn convert_source_to_xyb_observed(
 /// 2. SSIM channel (1-pass blur): fused H-blur → fused V-blur + all features
 /// 3. Edge-only channel (1-pass blur): separate H-blur → fused V-blur + features
 /// 4. Multi-pass blur fallback: separate blur + reduce (unchanged from original)
+type ScaleMapCfg = (
+    [bool; 3],
+    [PixelFeatureWeights; 3],
+    [PixelFeatureWeights; 3],
+);
+
+type StripMapTarget<'a> = ([Option<&'a mut [f32]>; 3], [PixelFeatureWeights; 2]);
+
 #[allow(clippy::too_many_arguments)]
 fn process_strip_channel(
     src_c: &[f32],
@@ -1445,7 +1469,7 @@ fn process_strip_channel(
     need_edge: bool,
     bufs: &mut ScaleBuffers,
     accum: &mut ScaleAccumulators,
-    mut diffmap: Option<(&mut [f32], PixelFeatureWeights)>,
+    mut diffmap: Option<StripMapTarget<'_>>,
 ) {
     // MSE-only path: no blur needed
     if !need_ssim && !need_edge {
@@ -1472,17 +1496,17 @@ fn process_strip_channel(
     if config.blur_passes == 1 {
         let strip_acc;
 
-        let dm_needs_edge = diffmap.as_ref().is_some_and(|(_, pw)| pw.needs_edge_mse());
-        let dm_needs_hf = diffmap.as_ref().is_some_and(|(_, pw)| pw.needs_hf());
-        let store_sd = diffmap.is_some() && need_ssim;
-        // Force mu1/mu2 storage when diffmap needs edge/MSE or HF features
-        // OR when IW features are required (mu1 is the reference plane for
-        // the IW weight's activity-map computation).
-        // With the extension fused into the sweep (`fused_ext`) nothing
-        // downstream reads the V-blurred mu planes for the masked/IW pools,
-        // so the two plane stores exist only for the diffmap/attribution
-        // readers that ask for them.
-        let store_mu = dm_needs_edge || dm_needs_hf;
+        let dm_needs_edge = diffmap
+            .as_ref()
+            .is_some_and(|(m, pw)| m[0].is_some() && pw[0].needs_edge_mse());
+        let dm_needs_hf = diffmap
+            .as_ref()
+            .is_some_and(|(m, pw)| m[0].is_some() && pw[0].needs_hf());
+        let has_dir = diffmap
+            .as_ref()
+            .is_some_and(|(m, _)| m[1].is_some() || m[2].is_some());
+        let store_sd = diffmap.as_ref().is_some_and(|(m, _)| m[0].is_some()) && need_ssim;
+        let store_mu = dm_needs_edge || dm_needs_hf || has_dir;
         if need_ssim {
             // Fused H-blur: src,dst → 4 H-blurred planes in one pass
             crate::blur::fused_blur_h_ssim_at_revision(
@@ -1542,34 +1566,42 @@ fn process_strip_channel(
             //
             // When edge/MSE is enabled, mu1 is in bufs.mask and mu2 is in bufs.mul_buf
             // (written by fused kernel when store_mu=true, not yet swapped).
-            if let Some((ref mut dm, pw)) = diffmap {
-                let inner_off = inner_start * width;
-                let inner_n = inner_h * width;
-                let dm = &mut dm[..inner_n];
-                if dm_needs_edge {
-                    diffmap_accum_edge_mse(
-                        dm,
-                        &bufs.temp_blur[inner_off..inner_off + inner_n],
-                        &src_c[inner_off..inner_off + inner_n],
-                        &dst_c[inner_off..inner_off + inner_n],
-                        &bufs.mask[inner_off..inner_off + inner_n],
-                        &bufs.mul_buf[inner_off..inner_off + inner_n],
-                        [pw.ssim, pw.art, pw.det, pw.mse],
-                    );
-                } else {
-                    diffmap_accum_ssim(dm, &bufs.temp_blur, inner_off, pw.ssim);
+            if let Some(([dm, det, art], [pw, dp])) = &mut diffmap {
+                let off = inner_start * width;
+                let n = inner_h * width;
+                let (s, d) = (&src_c[off..off + n], &dst_c[off..off + n]);
+                let (m1, m2) = (&bufs.mask[off..off + n], &bufs.mul_buf[off..off + n]);
+                if let Some(dm) = dm.as_deref_mut() {
+                    let dm = &mut dm[..n];
+                    if dm_needs_edge {
+                        let sd = &bufs.temp_blur[off..off + n];
+                        diffmap_accum_edge_mse(
+                            dm,
+                            sd,
+                            s,
+                            d,
+                            m1,
+                            m2,
+                            [pw.ssim, pw.art, pw.det, pw.mse],
+                        );
+                    } else {
+                        diffmap_accum_ssim(dm, &bufs.temp_blur, off, pw.ssim);
+                    }
+                    if dm_needs_hf {
+                        diffmap_accum_hf(dm, s, d, m1, m2, [pw.hf_loss, pw.hf_mag, pw.hf_gain]);
+                    }
                 }
-                // HF features: mu1 is in bufs.mask, mu2 is in bufs.mul_buf
-                // (stored by fused kernel when store_mu=true)
-                if dm_needs_hf {
-                    diffmap_accum_hf(
-                        dm,
-                        &src_c[inner_off..inner_off + inner_n],
-                        &dst_c[inner_off..inner_off + inner_n],
-                        &bufs.mask[inner_off..inner_off + inner_n],
-                        &bufs.mul_buf[inner_off..inner_off + inner_n],
-                        [pw.hf_loss, pw.hf_mag, pw.hf_gain],
-                    );
+                let det_w = [dp.det + dp.hf_loss, dp.hf_mag, 0.0];
+                if let Some(out) = det.as_deref_mut()
+                    && (det_w[0] != 0.0 || det_w[1] != 0.0)
+                {
+                    diffmap_accum_dir(&mut out[..n], s, d, m1, m2, det_w);
+                }
+                let art_w = dp.art + dp.hf_gain;
+                if let Some(out) = art.as_deref_mut()
+                    && art_w != 0.0
+                {
+                    diffmap_accum_dir(&mut out[..n], s, d, m1, m2, [0.0, 0.0, art_w]);
                 }
             }
 
@@ -1725,9 +1757,9 @@ fn process_scale_bands(
     config: &ZensimConfig,
     scale_idx: usize,
     weights: &[f64],
-    diffmap_weights: Option<[PixelFeatureWeights; 3]>,
+    diffmap_weights: Option<ScaleMapCfg>,
     stop: Option<&dyn enough::Stop>,
-) -> (ScaleStats, Option<Vec<f32>>) {
+) -> (ScaleStats, [Option<Vec<f32>>; 3]) {
     let (accum, diffmap) = process_scale_bands_into_accum(
         src_planes,
         dst_planes,
@@ -1779,7 +1811,7 @@ fn process_scale_bands_into_accum(
     config: &ZensimConfig,
     scale_idx: usize,
     weights: &[f64],
-    diffmap_weights: Option<[PixelFeatureWeights; 3]>,
+    diffmap_weights: Option<ScaleMapCfg>,
     inner_y_filter: Option<(usize, usize)>,
     outer_layout: Option<(usize, usize)>,
     // Cooperative cancellation (issue #48): checked once per band. A
@@ -1788,7 +1820,7 @@ fn process_scale_bands_into_accum(
     // point converts the abandoned walk into `ZensimError::Cancelled`,
     // so the partial results are never observable.
     stop: Option<&dyn enough::Stop>,
-) -> (ScaleAccumulators, Option<Vec<f32>>) {
+) -> (ScaleAccumulators, [Option<Vec<f32>>; 3]) {
     let r = config.blur_radius;
     let passes = config.blur_passes as usize;
     let overlap = passes * r;
@@ -1847,25 +1879,26 @@ fn process_scale_bands_into_accum(
         // band degenerates to an empty accumulator. The result is
         // discarded by the entry point's post-walk `check_stop`.
         if enough::Stop::should_stop(&stop) {
-            return (ScaleAccumulators::new(), None);
+            return (ScaleAccumulators::new(), [None, None, None]);
         }
         // Band in OUTER (full-image) coords:
         let outer_band_first_y = (band_idx * strips_per_band * STRIP_INNER).min(layout_h);
         let outer_band_end_y = (((band_idx + 1) * strips_per_band) * STRIP_INNER).min(layout_h);
         // Skip bands that don't overlap the strip:
         if outer_band_end_y <= strip_outer_y0 || outer_band_first_y >= strip_outer_y1 {
-            return (ScaleAccumulators::new(), None);
+            return (ScaleAccumulators::new(), [None, None, None]);
         }
         // Map band-inner to strip-local coords:
         let band_first_y = outer_band_first_y.saturating_sub(strip_outer_y0);
         let band_end_y = (outer_band_end_y - strip_outer_y0).min(height);
 
         if band_first_y >= band_end_y {
-            return (ScaleAccumulators::new(), None);
+            return (ScaleAccumulators::new(), [None, None, None]);
         }
 
         let band_rows = band_end_y - band_first_y;
-        let mut band_dm = diffmap_weights.map(|_| vec![0.0f32; band_rows * width]);
+        let want = diffmap_weights.map_or([false; 3], |(w, _, _)| w);
+        let mut band_dm = want.map(|w| w.then(|| vec![0.0f32; band_rows * width]));
 
         let mut accum = ScaleAccumulators::new();
         // bufs is provided externally (per-rayon-worker via map_init);
@@ -1948,13 +1981,14 @@ fn process_scale_bands_into_accum(
                 let Some((c, need_ssim, need_edge)) = *entry else {
                     continue;
                 };
-                let dm_info = match band_dm.as_mut() {
-                    Some(dm) if need_ssim => {
-                        let dm_w = diffmap_weights.unwrap();
-                        Some((&mut dm[dm_start..dm_start + dm_n], dm_w[c]))
-                    }
-                    _ => None,
-                };
+                let dm_info = diffmap_weights
+                    .filter(|_| need_ssim)
+                    .map(|(_, dm_w, dir_w)| {
+                        let slices = band_dm
+                            .each_mut()
+                            .map(|b| b.as_mut().map(|v| &mut v[dm_start..dm_start + dm_n]));
+                        (slices, [dm_w[c], dir_w[c]])
+                    });
                 process_strip_channel(
                     &src_planes[c][strip_top * width..strip_bot * width],
                     &dst_planes[c][strip_top * width..strip_bot * width],
@@ -2005,22 +2039,18 @@ fn process_scale_bands_into_accum(
     };
 
     let mut accum = ScaleAccumulators::new();
-    let mut diffmap = if diffmap_weights.is_some() {
-        Some(Vec::with_capacity(width * height))
-    } else {
-        None
-    };
-    for (band_accum, band_dm) in band_results {
+    let want = diffmap_weights.map_or([false; 3], |(w, _, _)| w);
+    let mut diffmap = want.map(|w| w.then(|| Vec::with_capacity(width * height)));
+    for (band_accum, bms) in band_results {
         accum.merge(&band_accum);
-        if let (Some(dm), Some(bdm)) = (&mut diffmap, band_dm) {
-            dm.extend_from_slice(&bdm);
+        for (dst, src) in diffmap.iter_mut().zip(bms) {
+            if let (Some(d), Some(s)) = (dst, src) {
+                d.extend_from_slice(&s);
+            }
         }
     }
-    // Cancelled mid-scale: skipped bands contributed no diffmap rows, so a
-    // partial map would be shape-invalid downstream. Drop it — the entry
-    // point's post-walk check discards the whole result anyway.
     if enough::Stop::should_stop(&stop) {
-        diffmap = None;
+        diffmap = [None, None, None];
     }
     (accum, diffmap)
 }
@@ -2858,10 +2888,11 @@ pub(crate) fn compute_map_with_ref_pulse(
     config: &ZensimConfig,
     weights: &[f64],
     channel_weights: &[[PixelFeatureWeights; 3]],
+    dir_cfg: Option<([bool; 3], &[[PixelFeatureWeights; 3]])>,
     blend: &[f32],
     guided: bool,
     pulse: &dyn how_far::Pulse,
-) -> Result<(crate::ZensimResult, Vec<f32>, usize), crate::ZensimError> {
+) -> Result<(crate::ZensimResult, [Vec<f32>; 3], usize), crate::ZensimError> {
     use how_far::{Complete, PhaseSpec, Total};
     let (width, height) = (distorted.width(), distorted.height());
     let padded = pyramid_plane_stride(width);
@@ -2900,6 +2931,7 @@ pub(crate) fn compute_map_with_ref_pulse(
                 config,
                 weights,
                 channel_weights,
+                dir_cfg,
                 blend,
                 guided,
                 if p.live().is_some() {
@@ -2941,7 +2973,7 @@ pub(crate) fn compute_zensim_streaming_with_ref_and_diffmap_linear_planar(
         config.revision(),
     );
 
-    compute_diffmap_from_xyb(
+    let (res, [dm, _, _], pw) = compute_diffmap_from_xyb(
         precomputed,
         dst_planes,
         width,
@@ -2950,11 +2982,13 @@ pub(crate) fn compute_zensim_streaming_with_ref_and_diffmap_linear_planar(
         config,
         weights,
         per_scale_channel_weights,
+        None,
         scale_blend_weights,
         guided_redistribution,
         stop,
         None,
-    )
+    );
+    (res, dm, pw)
 }
 
 /// Core diffmap pipeline: takes pre-converted XYB planes, runs multi-scale
@@ -2968,11 +3002,12 @@ fn compute_diffmap_from_xyb(
     config: &ZensimConfig,
     weights: &[f64],
     per_scale_channel_weights: &[[PixelFeatureWeights; 3]],
+    dir_cfg: Option<([bool; 3], &[[PixelFeatureWeights; 3]])>,
     scale_blend_weights: &[f32],
     guided_redistribution: bool,
     stop: Option<&dyn enough::Stop>,
     pulse: Option<&dyn how_far::Pulse>,
-) -> (crate::metric::ZensimResult, Vec<f32>, usize) {
+) -> (crate::metric::ZensimResult, [Vec<f32>; 3], usize) {
     let num_scales = config.num_scales.min(precomputed.scales.len());
     let parallel = config.allow_multithreading;
 
@@ -2983,8 +3018,8 @@ fn compute_diffmap_from_xyb(
 
     let mut pace = how_far::Paced::new(pulse.unwrap_or(&how_far::NoPulse), 1);
     let mut stats = Vec::with_capacity(num_scales);
-    // Collect per-scale diffmaps with their dimensions
-    let mut scale_diffmaps: Vec<(Vec<f32>, usize, usize)> = Vec::with_capacity(num_scales);
+    let (want, dir_w) = dir_cfg.map_or(([true, false, false], None), |(w, d)| (w, Some(d)));
+    let mut scale_maps: [Vec<(Vec<f32>, usize, usize)>; 3] = Default::default();
     let mut w = padded_width;
     let mut h = height;
 
@@ -3020,8 +3055,9 @@ fn compute_diffmap_from_xyb(
             .get(scale)
             .copied()
             .unwrap_or([eq; 3]);
+        let dw = dir_w.and_then(|d| d.get(scale).copied()).unwrap_or([eq; 3]);
         let dst_view: [&[f32]; 3] = [&dst_planes[0], &dst_planes[1], &dst_planes[2]];
-        let (scale_stat, dm) = process_scale_bands(
+        let (scale_stat, bms) = process_scale_bands(
             src_planes,
             dst_view,
             w,
@@ -3029,13 +3065,15 @@ fn compute_diffmap_from_xyb(
             config,
             scale,
             weights,
-            Some(ch_weights),
+            Some((want, ch_weights, dw)),
             stop,
         );
         stats.push(scale_stat);
 
-        if let Some(dm) = dm {
-            scale_diffmaps.push((dm, w, h));
+        for (slot, dm) in scale_maps.iter_mut().zip(bms) {
+            if let Some(dm) = dm {
+                slot.push((dm, w, h));
+            }
         }
 
         if scale < num_scales - 1 {
@@ -3053,20 +3091,10 @@ fn compute_diffmap_from_xyb(
     #[cfg(not(feature = "threads"))]
     drop(dst_planes);
 
-    // Fuse multi-scale diffmaps: scale 0 at full weight, coarser scales upsampled and blended
     let full_w = padded_width;
     let full_h = height;
-    let mut fused = vec![0.0f32; full_w * full_h];
-
-    // Guided redistribution: |scale-0 contribution plane| + ε. The
-    // scale-0 plane is the fold's own full-res localization signal; |·| makes
-    // it sign-robust under the signed ModelSensitivity weighting, and the
-    // per-cell normalization `g / Σ_cell g` cancels any global scaling (so the
-    // guide is independent of scale-0's blend weight). ε = 1e-6·mean|s0| +
-    // 1e-20 keeps `Σ_cell g > 0`; an all-zero plane degrades to exactly the
-    // uniform (NN) deposit.
-    let guide: Option<Vec<f32>> = if guided_redistribution && scale_diffmaps.len() > 1 {
-        scale_diffmaps
+    let guide: Option<Vec<f32>> = if guided_redistribution && scale_maps[0].len() > 1 {
+        scale_maps[0]
             .first()
             .filter(|(dm0, w0, h0)| *w0 == full_w && *h0 == full_h && dm0.len() >= full_w * full_h)
             .map(|(dm0, _, _)| {
@@ -3078,25 +3106,31 @@ fn compute_diffmap_from_xyb(
     } else {
         None
     };
-
-    for (scale, (dm, dm_w, dm_h)) in scale_diffmaps.iter().enumerate() {
-        let blend = scale_blend_weights.get(scale).copied().unwrap_or(0.0);
-        if blend <= 0.0 {
-            continue;
+    let fused = core::array::from_fn(|k| {
+        if !want[k] {
+            return Vec::new();
         }
-        // factor = 2^scale: scale 0 is identity (no upsample), scale s replicates each
-        // src pixel into a (2^s) × (2^s) block.
-        let factor = 1usize << scale;
-        match &guide {
-            Some(g) if factor > 1 => redistribute_pow2x_guided_add(
-                dm, *dm_w, *dm_h, &mut fused, full_w, full_h, factor, blend, g,
-            ),
-            _ => upsample_pow2x_add(dm, *dm_w, *dm_h, &mut fused, full_w, full_h, factor, blend),
+        let mut out = vec![0.0f32; full_w * full_h];
+        for (scale, (dm, dm_w, dm_h)) in scale_maps[k].iter().enumerate() {
+            let blend = scale_blend_weights.get(scale).copied().unwrap_or(0.0);
+            if blend <= 0.0 {
+                continue;
+            }
+            let factor = 1usize << scale;
+            match &guide {
+                Some(g) if k == 0 && factor > 1 => redistribute_pow2x_guided_add(
+                    dm, *dm_w, *dm_h, &mut out, full_w, full_h, factor, blend, g,
+                ),
+                _ => upsample_pow2x_add(dm, *dm_w, *dm_h, &mut out, full_w, full_h, factor, blend),
+            }
         }
-    }
-
-    let result = combine_scores(&stats, weights, config, mean_offset);
-    (result, fused, padded_width)
+        out
+    });
+    (
+        combine_scores(&stats, weights, config, mean_offset),
+        fused,
+        padded_width,
+    )
 }
 
 /// Entry point: compute zensim using streaming for scale 0, full-image for the rest.

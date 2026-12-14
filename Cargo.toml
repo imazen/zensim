@@ -31,3 +31,7 @@ zenpixels = { version = "0.6.0", default-features = false }
 codec-corpus = "1.0.3"
 zenbench = { version = "0.1.12", default-features = false }
 zenresize = { version = "0.3.1", default-features = false, features = ["std"] }
+
+[patch.crates-io]
+zenpsy-api = { git = "https://github.com/imazen/zenpixels.git", rev = "9ffa42cea296873dfef0aadf81db8ae4c8620df9" }
+zenpsy-testkit = { git = "https://github.com/imazen/zenpixels.git", rev = "9ffa42cea296873dfef0aadf81db8ae4c8620df9" }

@@ -3100,8 +3100,9 @@ pub(crate) fn compute_b_view_into(
     maps: bool,
     stop: Option<&dyn enough::Stop>,
 ) -> Result<ZensimResult, ZensimError> {
+    let opts = maps.then(|| (DiffmapOptions::default(), false));
     crate::progress::with_stop(stop, |pulse| {
-        compute_b_view_pulse(z, view, dst, scratch, maps, pulse)
+        compute_b_view_pulse(z, view, dst, scratch, opts, pulse)
     })
 }
 fn run_b_view_features_pulse(
@@ -3109,7 +3110,7 @@ fn run_b_view_features_pulse(
     view: &WarmRefView<'_>,
     dst: &impl ImageSource,
     scratch: &mut WarmBScratch,
-    maps: bool,
+    maps: Option<DiffmapOptions>,
     pulse: &dyn Pulse,
 ) -> Result<([f64; 288], [f64; 3]), ZensimError> {
     if dst.width() != view.geometry[0].width || dst.height() != view.geometry[0].height {
@@ -3123,7 +3124,7 @@ fn run_b_view_features_pulse(
         view: &'a WarmRefView<'r>,
         dst: &'a D,
         scratch: &'a mut WarmBScratch,
-        maps: bool,
+        maps: Option<DiffmapOptions>,
         pulse: &'a dyn Pulse,
     }
     impl<D: ImageSource> KernelCall<Result<([f64; 288], [f64; 3]), ZensimError>> for Call<'_, '_, D> {
@@ -3131,7 +3132,7 @@ fn run_b_view_features_pulse(
             &mut self,
             math: K,
         ) -> Result<([f64; 288], [f64; 3]), ZensimError> {
-            if !self.maps {
+            let Some(options) = self.maps else {
                 return run_warm_walk_into(
                     math,
                     self.view,
@@ -3140,14 +3141,13 @@ fn run_b_view_features_pulse(
                     false,
                     self.pulse,
                 );
-            }
+            };
             let g = self.view.geometry;
             let w = g[0].width;
             let h = g[0].height;
             self.scratch.ensure_strips(&g, 1);
             self.scratch.diffmap.resize(w * h, 0.0);
             self.scratch.diffmap.fill(0.0);
-            let options = DiffmapOptions::default();
             let cfg = WarmDiffmapWeights::from_options(options);
             let mut total = StripAcc::default();
             for r in strip_range_iter(w, h) {
@@ -3165,6 +3165,14 @@ fn run_b_view_features_pulse(
                     &mut self.scratch.diffmap[start..end],
                     self.pulse,
                 )?);
+            }
+            if let Some(strength) = options.masking_strength {
+                let dm = &mut self.scratch.diffmap;
+                apply_b_contrast_masking(dm, &self.view.y_scales[0], strength);
+                for v in dm {
+                    let x = if options.sqrt { v.max(0.0).sqrt() } else { *v };
+                    *v = if x.is_finite() && x >= 0.0 { x } else { 0.0 };
+                }
             }
             let inv = 1.0 / (w * h) as f64;
             let mut features = [0.0_f64; 288];
@@ -3193,10 +3201,20 @@ pub(crate) fn compute_b_view_pulse(
     view: &WarmRefView<'_>,
     dst: &impl ImageSource,
     scratch: &mut WarmBScratch,
-    maps: bool,
+    maps: Option<(DiffmapOptions, bool)>,
     pulse: &dyn Pulse,
 ) -> Result<ZensimResult, ZensimError> {
-    let (features, offset) = run_b_view_features_pulse(z, view, dst, scratch, maps, pulse)?;
+    let dm = maps.map(|(o, _)| o);
+    let (features, offset) = run_b_view_features_pulse(z, view, dst, scratch, dm, pulse)?;
+    if maps.is_some_and(|(_, skip)| skip) {
+        return Ok(ZensimResult::new(
+            0.0,
+            0.0,
+            Vec::new(),
+            crate::ZensimProfile::B,
+            offset,
+        ));
+    }
     finish_b_result_with_scorer(
         &mut scratch.b_scorer,
         features.to_vec(),
@@ -3213,10 +3231,14 @@ pub(crate) fn compute_b_view_score_pulse(
     view: &WarmRefView<'_>,
     dst: &impl ImageSource,
     scratch: &mut WarmBScratch,
-    maps: bool,
+    maps: Option<(DiffmapOptions, bool)>,
     pulse: &dyn Pulse,
 ) -> Result<f64, ZensimError> {
-    let (features, _) = run_b_view_features_pulse(z, view, dst, scratch, maps, pulse)?;
+    let dm = maps.map(|(o, _)| o);
+    let (features, _) = run_b_view_features_pulse(z, view, dst, scratch, dm, pulse)?;
+    if maps.is_some_and(|(_, skip)| skip) {
+        return Ok(0.0);
+    }
     if features.iter().all(|&v| v == 0.0) {
         return Ok(100.0);
     }
@@ -3235,7 +3257,7 @@ pub(crate) fn compute_b_retained_into(
     warm: &WarmRefMoments2,
     dst: &impl ImageSource,
     scratch: &mut WarmBScratch,
-    maps: bool,
+    maps: Option<(DiffmapOptions, bool)>,
     pulse: &dyn Pulse,
 ) -> Result<ZensimResult, ZensimError> {
     compute_b_view_pulse(z, &warm.view(), dst, scratch, maps, pulse)
@@ -3247,7 +3269,7 @@ pub(crate) fn compute_b_retained_score_into(
     warm: &WarmRefMoments2,
     dst: &impl ImageSource,
     scratch: &mut WarmBScratch,
-    maps: bool,
+    maps: Option<(DiffmapOptions, bool)>,
     pulse: &dyn Pulse,
 ) -> Result<f64, ZensimError> {
     compute_b_view_score_pulse(z, &warm.view(), dst, scratch, maps, pulse)
