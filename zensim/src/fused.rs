@@ -12,9 +12,10 @@
 )]
 
 use crate::ssim_form::{
-    ssim_direct_raw_scalar, ssim_direct8, ssim_direct16, ssim_dissim_raw_scalar, ssim_dissim8,
-    ssim_dissim16,
+    ssim_direct_raw_scalar, ssim_direct8, ssim_dissim_raw_scalar, ssim_dissim8,
 };
+#[cfg(target_arch = "x86_64")]
+use crate::ssim_form::{ssim_direct16, ssim_dissim16};
 #[cfg(target_arch = "x86_64")]
 use archmage::arcane;
 use archmage::incant;
@@ -3157,6 +3158,7 @@ impl VWin {
         }
     }
 
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline(always)]
     fn f64_states(&self) -> Option<[&[f64]; 4]> {
         match self {
@@ -3170,6 +3172,7 @@ impl VWin {
 // since the NEON canon body was enabled, aarch64 — f64x8 add/sub are plain
 // IEEE ops on NEON too). Only the F64Recurrence arm needs it; rev7's Local
 // window never reaches it.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 macro_rules! vwin_slide64x8 {
     ($win:expr, $token:expr, $y:expr, $p:expr) => {{
         match &mut $win {

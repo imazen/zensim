@@ -5,7 +5,6 @@
 [![crates.io](https://img.shields.io/crates/v/zensim?style=flat-square)](https://crates.io/crates/zensim)
 [![docs.rs](https://img.shields.io/docsrs/zensim/latest?style=flat-square)](https://docs.rs/zensim/latest/zensim/)
 [![MSRV](https://img.shields.io/badge/MSRV-1.93.0-52525b?style=flat-square)](https://github.com/imazen/zensim/blob/main/Cargo.toml)
-[![crates.io dependents](https://img.shields.io/crates/dependents/zensim?style=flat-square)](https://crates.io/crates/zensim/reverse_dependencies)
 [![crates.io downloads](https://img.shields.io/crates/d/zensim?style=flat-square)](https://crates.io/crates/zensim)
 <!-- crates.io:skip-end -->
 
@@ -20,6 +19,11 @@
 A fast perceptual image similarity metric: 100 means identical, lower means more visible
 damage. Use it to compare an image against a reference, or to steer an encoder to a target
 quality.
+
+```toml
+[dependencies]
+zensim = "0.3"
+```
 
 ```rust
 use zensim::{RgbSlice, Zensim, ZensimProfile};
@@ -56,13 +60,15 @@ moments and Haar coefficients so candidate scoring runs `1.484` box blurs per
 pixel (`0`-ULP bit-identical to cold `compute` and across thread counts).
 Neither guarantees correct ordering of every distorted-image pair; severe damage
 can score below 0.
-Training data and evaluation details: [docs/PROFILES.md](docs/PROFILES.md). How `A` works and how it was
-built: [docs/MODEL_A_REPORT.md](docs/MODEL_A_REPORT.md).
+Training data and evaluation details: [docs/PROFILES.md](https://github.com/imazen/zensim/blob/main/docs/PROFILES.md). How `A` works and how it was
+built: [docs/MODEL_A_REPORT.md](https://github.com/imazen/zensim/blob/main/docs/MODEL_A_REPORT.md).
+<!-- crates.io:skip-start -->
 Explore its features, score response and weights in the browser: [imazen.github.io/zensim](https://imazen.github.io/zensim/).
 Evaluations, scatter diagnostics and runtime benchmarks: [imazen.github.io/zensim/evaluations.html](https://imazen.github.io/zensim/evaluations.html).
+<!-- crates.io:skip-end -->
 
 The 0.1/0.2 linear models are available with the `legacy-models` feature. Extraction
-changes in 0.3 can shift their scores; see the [changelog](CHANGELOG.md).
+changes in 0.3 can shift their scores; see the [changelog](https://github.com/imazen/zensim/blob/main/CHANGELOG.md).
 
 ## Accuracy
 
@@ -83,7 +89,7 @@ trained on none of these collections.
 | NITS-IQA | 0.734 | 0.777 | 0.706 |
 | VCL@FER | 0.950 | 0.945 | 0.877 |
 
-A separate [registered frozen-A assessment](docs/FINAL_READ_A_2026-11-05.md) is complete on all eight populations.
+A separate [registered frozen-A assessment](https://github.com/imazen/zensim/blob/main/docs/FINAL_READ_A_2026-11-05.md) is complete on all eight populations.
 KADID TERMINAL failed both registered limits against two research models. CLIC 2022 majority agreement is
 0.747 for A, 0.736 for SSIMULACRA2 and 0.688 for butteraugli; the record gives intervals and exposure disclosures.
 
@@ -99,7 +105,7 @@ pixels in either dimension are reflect-padded.
 
 `compute_hdr` decodes declared linear, PQ or HLG input to absolute light and uses
 the anchored cube-root front end at a fixed 203 cd/m² SDR white, retaining brighter
-light without clipping. Details: [HDR input](docs/PROFILES.md#hdr-input).
+light without clipping. Details: [HDR input](https://github.com/imazen/zensim/blob/main/docs/PROFILES.md#hdr-input).
 
 ## Features
 
@@ -107,7 +113,18 @@ light without clipping. Details: [HDR input](docs/PROFILES.md#hdr-input).
 internals, `classification` the error-classification API used by `zensim-regress`, and
 `zenpixels` the `ZenpixelsSource` adapter. `zenpsy` enables typed metric, owned
 warm-reference, borrowed B region, and diagnostic lending adapters; see
-[prepared input and integration](docs/PROFILES.md#strided-planar-and-prepared-hdr-input).
+[prepared input and integration](https://github.com/imazen/zensim/blob/main/docs/PROFILES.md#strided-planar-and-prepared-hdr-input).
+
+### Production Supply Chain
+
+`zensim` compiles with `#![forbid(unsafe_code)]` and zero third-party image codec dependencies. Default-feature `[dependencies]` graph:
+
+- **Imazen-maintained:** `archmage`, `magetypes`, `linear-srgb`, `zenpredict`, `enough`, `how-far` (plus optional `zenpixels`, `zenpsy-api`, and transitive `archmage-macros`, `magemath`, `whereat`, `winarm-cpufeatures`).
+- **Audited external:** `bytemuck` (POD casting), `libm` (`no_std` math), `thiserror` (compile-time error derive), `imgref` + `rgb` (optional `imgref` feature), `rayon` (optional `threads` feature, bringing `rayon-core`, `either`, and `crossbeam-{deque,epoch,utils}`), and `lz4_flex` (pure-Rust LZ4 weight decompression via `zenpredict`).
+
+## AI-Generated Code Notice
+
+Developed with AI coding assistance. Not all code has been manually line-reviewed; review critical paths before production use.
 
 ## Repository history
 

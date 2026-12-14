@@ -1,6 +1,8 @@
 //! SIMD-accelerated element-wise operations for SSIM computation.
 
-use crate::ssim_form::{ssim_dissim_raw_scalar, ssim_dissim8, ssim_dissim16};
+#[cfg(target_arch = "x86_64")]
+use crate::ssim_form::ssim_dissim16;
+use crate::ssim_form::{ssim_dissim_raw_scalar, ssim_dissim8};
 #[cfg(target_arch = "x86_64")]
 use archmage::arcane;
 use archmage::incant;
@@ -8,6 +10,7 @@ use archmage::magetypes;
 #[cfg(target_arch = "x86_64")]
 use magetypes::simd::f32x8;
 use magetypes::simd::generic::f32x8 as GenericF32x8;
+#[cfg(target_arch = "x86_64")]
 use magetypes::simd::generic::f32x16;
 
 /// Element-wise multiply: out[i] = a[i] * b[i]

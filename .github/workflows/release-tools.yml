@@ -12,6 +12,7 @@ permissions:
 
 jobs:
   build:
+    if: github.repository_owner == 'imazen'
     strategy:
       fail-fast: false
       matrix:
@@ -27,12 +28,6 @@ jobs:
             target: aarch64-unknown-linux-musl
             binary: regress_report
             asset: regress_report-linux-arm64
-
-          - name: macos-x64
-            os: macos-15-intel
-            target: x86_64-apple-darwin
-            binary: regress_report
-            asset: regress_report-macos-x64
 
           - name: macos-arm64
             os: macos-latest
@@ -81,7 +76,7 @@ jobs:
   release:
     needs: [build]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.repository_owner == 'imazen' && startsWith(github.ref, 'refs/tags/')
     steps:
       - uses: actions/download-artifact@v8
         with:

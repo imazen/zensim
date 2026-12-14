@@ -726,6 +726,7 @@ fn dense_block_kernel_canon<P: crate::featcanon::Pool>(
 /// scalar mirror was written to era-2's `terms!`/`pools!`; this calls the
 /// same `*_v` helpers). All plain unfused ops — no `mul_add` anywhere —
 /// so every lane IS one scalar element's rounding.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn dense_terms32_v<V: Vf32>(
@@ -897,12 +898,14 @@ fn dense_elem_canon<P: crate::featcanon::Pool>(
 // RMW for LLVM to vectorize into gather/scatter.
 /// Chunks of eight columns the sixteen-lane dense pools buffer between pool
 /// updates (even, so a block starts on lanes 0..8; see the kernel below).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const DENSE_ILV: usize = 16;
 
 /// The dense pools revision 7 accumulates: all but `d²`, `d³` and `d⁴`
 /// (pools 1–3). From revision 5 on the SSIM deviation features read the
 /// central moments, and nothing reads those three raw sums, so revision 7
 /// leaves `sum_d2`, `sum_d3` and `sum_d4` at zero.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const DENSE_POOLS7: [usize; 26] = [
     0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
 ];
@@ -910,7 +913,7 @@ const DENSE_POOLS7: [usize; 26] = [
 /// Add the 29 dense pools' finished sums to a band's 35 sums (`[r 0..13 | kn,kd
 /// pairs | m,mw pairs | i,iw pairs]`; the mean-weight and importance-weight
 /// sums are each the denominator of four weighted pools). Revision 7
-/// (`rev7`) skips the raw `d²`, `d³`, `d⁴` pools ([`DENSE_POOLS7`]).
+/// (`rev7`) skips the raw `d²`, `d³`, `d⁴` pools (`DENSE_POOLS7`).
 #[inline(always)]
 fn dense_band_add<P: crate::featcanon::Pool>(band: &mut [f64; 35], pools: &[P; 29], rev7: bool) {
     for j in 0..13 {

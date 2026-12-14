@@ -103,6 +103,7 @@ impl LanesF64 {
     pub(crate) fn zero() -> Self {
         Self([0.0; 8])
     }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline(always)]
     pub(crate) fn add_chunk(&mut self, c: &[f32; 8]) {
         for (l, &v) in self.0.iter_mut().zip(c.iter()) {
@@ -176,6 +177,7 @@ pub(crate) const ROW_LANES_FOLD: usize = 4096;
 impl Lanes16F32 {
     /// Lanes `offset..offset + 8` (`offset` is 0 or 8; indexed by its bit 3,
     /// so the access needs no range check).
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline(always)]
     pub(crate) fn chunk8(&mut self, offset: usize) -> &mut [f32; 8] {
         debug_assert!(offset == 0 || offset == 8);
@@ -222,9 +224,11 @@ impl Pool for Lanes16F32 {
 
 /// Fixed f64 lane storage used by the existing vector kernels.
 pub(crate) trait Pool64: Pool {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn chunk8(&mut self, offset: usize) -> &mut [f64; 8];
 }
 impl Pool64 for LanesF64 {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline(always)]
     fn chunk8(&mut self, _offset: usize) -> &mut [f64; 8] {
         &mut self.0
@@ -233,6 +237,7 @@ impl Pool64 for LanesF64 {
 impl Pool64 for Lanes16F64 {
     /// Lanes `offset..offset + 8` (`offset` is 0 or 8; indexed by its bit 3,
     /// so the access needs no range check).
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline(always)]
     fn chunk8(&mut self, offset: usize) -> &mut [f64; 8] {
         debug_assert!(offset == 0 || offset == 8);

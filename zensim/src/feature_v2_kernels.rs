@@ -28,9 +28,12 @@ pub(crate) trait Vf32:
     type Tok: Copy;
     fn splat_t(token: Self::Tok, v: f32) -> Self;
     fn zero_t(token: Self::Tok) -> Self;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn abs(self) -> Self;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn sqrt(self) -> Self;
     fn simd_gt(self, other: Self) -> Self;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn simd_lt(self, other: Self) -> Self;
     fn blend(mask: Self, if_true: Self, if_false: Self) -> Self;
 }
@@ -47,10 +50,12 @@ macro_rules! impl_vf32 {
             fn zero_t(token: T) -> Self {
                 $ty::<T>::zero_t(token)
             }
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             #[inline(always)]
             fn abs(self) -> Self {
                 $ty::<T>::abs(self)
             }
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             #[inline(always)]
             fn sqrt(self) -> Self {
                 $ty::<T>::sqrt(self)
@@ -59,6 +64,7 @@ macro_rules! impl_vf32 {
             fn simd_gt(self, other: Self) -> Self {
                 $ty::<T>::simd_gt(self, other)
             }
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             #[inline(always)]
             fn simd_lt(self, other: Self) -> Self {
                 $ty::<T>::simd_lt(self, other)
@@ -77,6 +83,7 @@ impl_vf32!(GenericF32x16, F32x16Backend);
 /// `T`'s target features include AVX-512F (v4, v4x), so one register holds
 /// sixteen lanes. v3's sixteen-lane type is two 256-bit halves, and the wider
 /// step measured slower there (B at 2048², revision 7: 80.4 → 84.9 ms).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) const fn steps_sixteen<T: archmage::SimdToken>() -> bool {
     let f = T::TARGET_FEATURES.as_bytes();
     let pat = b"avx512f";
@@ -258,6 +265,7 @@ fn bounded_excess_pair_v<V: Vf32>(
 /// and `b − a` is exactly `−(a − b)`, so `|a − b| / (a + b + c)` selected by
 /// `a > b` (or `b > a`) is that quotient's bits; the other side is the `+0`
 /// that `0 / (a + b + c)` gives for the positive denominator.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 fn bounded_excess_split_v<V: Vf32>(token: V::Tok, a: V, b: V, c: V) -> (V, V) {
     let zero = V::zero_t(token);
@@ -1990,6 +1998,7 @@ fn gradient_block_kernel_canon<
     acc
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn gradient_terms32_v<V: Vf32>(

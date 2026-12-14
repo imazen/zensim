@@ -1,6 +1,6 @@
 //! Resource uploading with shell-based backends.
 //!
-//! Mirrors [`fetch`](crate::fetch) — trait + shell implementation using
+//! Mirrors [`crate::fetch`] — trait + shell implementation using
 //! rclone, AWS CLI, or s3cmd (whichever is available).
 
 use std::path::Path;
