@@ -37,7 +37,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use crate::lock::FileLockGuard;
 use crate::petname::try_memorable_name;
@@ -222,11 +222,9 @@ impl ManifestWriter {
         // the Mutex serializes across threads within this process.
         let _guard = FileLockGuard::try_acquire(&self.lock_path);
 
-        if let Ok(f) = self.inner.lock() {
-            let _ = (&*f).write_all(line.as_bytes());
-        }
-
-        drop(_guard);
+        // The guard holds an unbuffered append handle. Formatting happens above.
+        let f = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = (&*f).write_all(line.as_bytes());
     }
 }
 
@@ -370,9 +368,8 @@ impl ManifestDir {
     /// append — cheap compared to the test itself.
     pub fn write_entry(&self, entry: &ManifestEntry<'_>) {
         let line = format_entry_line(entry);
-        if let Ok(mut f) = self.file.lock() {
-            let _ = f.write_all(line.as_bytes());
-        }
+        let f = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = (&*f).write_all(line.as_bytes());
     }
 
     /// The path of this process's manifest file.
@@ -469,6 +466,41 @@ impl ManifestWrite for ManifestDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_writers_append_after_unwind() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ManifestWriter::create(dir.path().join("manifest.tsv")).unwrap();
+        let per_process = ManifestDir::open(dir.path()).unwrap();
+        let entry = ManifestEntry {
+            test_name: "after_unwind",
+            status: ManifestStatus::Novel,
+            actual_hash: "sea:0000111122223333",
+            baseline_hash: None,
+            actual_zdsim: None,
+            tolerance_zdsim: None,
+            diff_summary: None,
+        };
+
+        for (writer, file, path) in [
+            (&writer as &dyn ManifestWrite, &writer.inner, writer.path()),
+            (&per_process, &per_process.file, per_process.path()),
+        ] {
+            let panic = std::panic::catch_unwind(|| {
+                let _guard = file.lock().unwrap();
+                panic!("simulated unwind with append handle locked");
+            });
+            assert!(panic.is_err());
+            assert!(file.is_poisoned());
+
+            writer.write_entry(&entry);
+            let content = std::fs::read_to_string(path).unwrap();
+            assert_eq!(
+                content.lines().last(),
+                Some(format_entry_line(&entry).trim_end())
+            );
+        }
+    }
 
     #[test]
     fn manifest_status_strings() {

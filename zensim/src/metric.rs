@@ -2500,8 +2500,7 @@ fn apply_output_calibration_spline(x: f64, spline: &OutputCalibrationSpline) -> 
 }
 
 /// The parsed [`crate::mlp::Model`] of a `&'static` profile bake, interned by
-/// the bytes' data pointer and length — the same cache shape (and stability
-/// argument) as [`cached_bake_metadata`] and `fold_engine::cached_bake_pool_need`:
+/// the bytes' data pointer and length, like [`cached_bake_metadata`]:
 /// profile bake slices come from `&'static` slots via `ProfileParams`, so the
 /// key is stable and unique per slot. The cache holds one entry per distinct
 /// `&'static` bake slice: the built-in profiles, plus any loaders a caller
@@ -2520,14 +2519,16 @@ pub(crate) fn cached_profile_model(
     bytes: &'static [u8],
 ) -> Result<std::sync::Arc<crate::mlp::Model>, ZensimError> {
     use std::collections::HashMap;
-    use std::sync::{Arc, OnceLock, RwLock};
+    use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
     type Cache = RwLock<HashMap<(usize, usize), Arc<crate::mlp::Model>>>;
     static CACHE: OnceLock<Cache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
     let key = (bytes.as_ptr() as usize, bytes.len());
-    if let Ok(read) = cache.read()
-        && let Some(model) = read.get(&key)
+    if let Some(model) = cache
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
     {
         return Ok(Arc::clone(model));
     }
@@ -2536,12 +2537,9 @@ pub(crate) fn cached_profile_model(
             reason: "Model::from_bytes failed to parse the bake header or layer table",
         }
     })?);
-    if let Ok(mut write) = cache.write() {
-        // Another thread's parse of the same slot is equally valid; keep the first.
-        return Ok(Arc::clone(write.entry(key).or_insert(parsed)));
-    }
-    // Poisoned lock: serve the fresh parse uncached.
-    Ok(parsed)
+    // The lock only protects insertion of complete, immutable models.
+    let mut write = cache.write().unwrap_or_else(PoisonError::into_inner);
+    Ok(Arc::clone(write.entry(key).or_insert(parsed)))
 }
 
 /// Lookup the parsed metadata for `bytes` from the static interner,
@@ -2557,7 +2555,7 @@ fn cached_bake_metadata(
     model: &crate::mlp::Model,
 ) -> Result<std::sync::Arc<ScoreMetadata>, ZensimError> {
     use std::collections::HashMap;
-    use std::sync::{Arc, OnceLock, RwLock};
+    use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
     static CACHE: OnceLock<RwLock<HashMap<usize, Arc<ScoreMetadata>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
@@ -2565,26 +2563,18 @@ fn cached_bake_metadata(
 
     // Fast path: read-only lookup. Multiple readers can pass through
     // simultaneously — only the first-sight parse holds the write lock.
-    if let Ok(read) = cache.read()
-        && let Some(entry) = read.get(&key)
+    if let Some(entry) = cache
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
     {
         return Ok(Arc::clone(entry));
     }
 
-    // Slow path: parse + insert. Re-check after acquiring the write
-    // lock — another thread may have raced ahead of us.
-    let parsed = std::sync::Arc::new(parse_bake_metadata(model)?);
-
-    if let Ok(mut write) = cache.write() {
-        // Idempotent: another thread's parse for the same key is also
-        // valid; we just keep whichever Arc landed first.
-        let entry = write.entry(key).or_insert_with(|| Arc::clone(&parsed));
-        return Ok(Arc::clone(entry));
-    }
-    // Poisoned lock — return the freshly parsed bundle without
-    // caching. Forward correctness is preserved at the cost of one
-    // re-parse next call.
-    Ok(parsed)
+    // Parse before taking the write lock, then keep the first complete entry.
+    let parsed = Arc::new(parse_bake_metadata(model)?);
+    let mut write = cache.write().unwrap_or_else(PoisonError::into_inner);
+    Ok(Arc::clone(write.entry(key).or_insert(parsed)))
 }
 
 /// Same as [`forward_one_bake`] but accepts an optional codec hint
