@@ -63,6 +63,18 @@ const _: () = assert!(ADVANCE_ROWS.is_multiple_of(crate::streaming::DEFAULT_CONV
 /// a sum. `fold_engine_parity` already sweeps rayon pools 1/2/3/8/16, so with
 /// this function that sweep IS an advance sweep (64/64/128/256/256);
 /// `producer_windows_are_advance_invariant` pins the producer directly.
+/// Advance height for a given thread count (allocation-free planning helper).
+#[cfg(feature = "zenpsy")]
+pub(crate) fn advance_rows_for_threads(threads: usize, h0: usize) -> usize {
+    let want = threads
+        .max(1)
+        .saturating_mul(CONVERT_CHUNK_ROWS / 2)
+        .clamp(CONVERT_CHUNK_ROWS, ADVANCE_ROWS);
+    let a = want.div_ceil(CONVERT_CHUNK_ROWS) * CONVERT_CHUNK_ROWS;
+    let h_lattice = h0.max(1).div_ceil(CONVERT_CHUNK_ROWS) * CONVERT_CHUNK_ROWS;
+    a.min(h_lattice)
+}
+
 fn advance_rows_for(parallel: bool, h0: usize) -> usize {
     #[cfg(feature = "threads")]
     let threads = if parallel {
@@ -507,6 +519,11 @@ fn advance_cached_scale0(
 /// kernel strip + both halos + one production step + slack for the
 /// downscale-consumption floor. Exceeding it merely grows the buffer
 /// (correctness-safe); the C1 tests assert it is never exceeded.
+#[cfg(feature = "zenpsy")]
+pub(crate) fn scale_capacity_rows_for(scale: usize, plane_h: usize, advance_rows: usize) -> usize {
+    scale_capacity_rows(scale, plane_h, advance_rows)
+}
+
 fn scale_capacity_rows(scale: usize, plane_h: usize, advance_rows: usize) -> usize {
     let step = (advance_rows >> scale).max(2);
     (STRIP_ROWS + 2 * HALO_P + step + 32).min(plane_h.max(1) + 2 * HALO_P)

@@ -84,8 +84,13 @@ fn zensim_resource_plan_distinguishes_profiles_maps_and_hdr() {
         pb_map.eval_scratch().host().estimate_bytes().unwrap()
             > pb.eval_scratch().host().estimate_bytes().unwrap()
     );
-    assert_eq!(pb_map.output().host().estimate_bytes(), Some(256 * 192 * 4));
-    assert_eq!(pb_lend.output().host().estimate_bytes(), Some(0));
+    assert_eq!(
+        pb_map.output().host(),
+        zenpsy_api::MemoryAmount::exact(256 * 192 * 4 + 288 * 8)
+    );
+    assert_eq!(pb.output().host(), zenpsy_api::MemoryAmount::exact(288 * 8));
+    assert_eq!(pa.output().host(), zenpsy_api::MemoryAmount::exact(720 * 8));
+    assert_eq!(pb_lend.output().host(), zenpsy_api::MemoryAmount::ZERO);
 
     // HDR metric refuses SDR RGB8 pre-allocation.
     let hdr = ZenpsyMetric::new(ZensimProfile::B).with_hdr(zensim::HdrEncoding::Linear);

@@ -3796,6 +3796,567 @@ include!("feature_v2_tests.rs");
 
 include!("feature_v2_dense.rs");
 
+#[cfg(feature = "zenpsy")]
+pub(crate) mod plan {
+    use super::*;
+    use crate::feature_v2_stream::{advance_rows_for_threads, scale_capacity_rows_for};
+    use crate::streaming::{DEFAULT_CONVERT_CHUNK_ROWS, XybPyramidLevel};
+    use core::mem::size_of;
+
+    /// Pyramid dimensions for Profile A (Rev7, 4 scales, minimum 64×64).
+    pub(crate) fn a_dims(w: usize, h: usize) -> [(usize, usize); crate::NUM_SCALES] {
+        let mut pw = crate::blur::pyramid_plane_stride(w.max(crate::metric::MIN_PYRAMID_DIM));
+        let mut ph = h.max(crate::metric::MIN_PYRAMID_DIM);
+        let mut out = [(0usize, 0usize); crate::NUM_SCALES];
+        for slot in &mut out {
+            *slot = (pw, ph);
+            pw = FormulaRevision::Rev7.pyramid_half(pw);
+            ph = FormulaRevision::Rev7.pyramid_half(ph);
+        }
+        out
+    }
+
+    /// Exact heap bytes of the 4-scale XYB pyramid vectors + `Vec<XybPyramidLevel>` header.
+    pub(crate) fn a_pyramid_bytes(w: usize, h: usize) -> Option<u64> {
+        let dims = a_dims(w, h);
+        let mut bytes =
+            (crate::NUM_SCALES as u64).checked_mul(size_of::<XybPyramidLevel>() as u64)?;
+        for (sw, sh) in dims {
+            bytes = bytes.checked_add((sw as u64).checked_mul(sh as u64)?.checked_mul(3 * 4)?)?;
+        }
+        Some(bytes)
+    }
+
+    /// Heap bytes of `Arc<BlockPool>` constructed inside `ZensimScratch::new()`.
+    pub(crate) const fn arc_block_pool_bytes() -> u64 {
+        #[cfg(feature = "threads")]
+        {
+            (size_of::<crate::feature_v2_blocks::BlockPool>() + 2 * size_of::<usize>()) as u64
+        }
+        #[cfg(not(feature = "threads"))]
+        {
+            0
+        }
+    }
+
+    /// Exact heap bytes retained by `ZenpsyReference` for Profile A.
+    pub(crate) fn a_retained_heap_bytes(w: usize, h: usize) -> Option<u64> {
+        a_pyramid_bytes(w, h)?.checked_add(arc_block_pool_bytes())
+    }
+
+    /// Per-chunk scratch bytes inside `streaming::convert_source_to_xyb_observed`.
+    fn convert_chunk_bytes(
+        pw: usize,
+        chunk_h: usize,
+        srgb_u8: bool,
+        need_gamut: bool,
+    ) -> Option<u64> {
+        let pw = pw as u64;
+        let ch = chunk_h as u64;
+        if need_gamut {
+            pw.checked_mul(12)
+        } else if srgb_u8 {
+            ch.checked_mul(pw)?.checked_mul(3)
+        } else {
+            ch.checked_mul(pw)?
+                .checked_mul(12)?
+                .checked_add(pw.checked_mul(12)?)
+        }
+    }
+
+    /// Conversion scratch `(est, bnd)` for `convert_source_to_xyb_observed` over `rows` rows.
+    pub(crate) fn a_convert_scratch(
+        pw: usize,
+        rows: usize,
+        est_threads: usize,
+        bnd_threads: usize,
+        srgb_u8: bool,
+        need_gamut: bool,
+    ) -> Option<(u64, u64)> {
+        let chunk_rows = DEFAULT_CONVERT_CHUNK_ROWS;
+        let n_chunks = rows.div_ceil(chunk_rows).max(1);
+        let first_h = rows.min(chunk_rows);
+        let per_chunk = convert_chunk_bytes(pw, first_h, srgb_u8, need_gamut)?;
+        let chunk_vecs = (n_chunks as u64)
+            .checked_mul(3)?
+            .checked_mul(size_of::<&mut [f32]>() as u64)?;
+
+        let calc = |threads: usize, is_est: bool| -> Option<u64> {
+            let par = cfg!(feature = "threads") && threads > 1;
+            if !par && srgb_u8 && !need_gamut {
+                return Some(0);
+            }
+            if !par {
+                return chunk_vecs.checked_add(per_chunk);
+            }
+            let active = if is_est && srgb_u8 && !need_gamut {
+                n_chunks.min((threads / 2).max(1)) as u64
+            } else {
+                n_chunks.min(threads) as u64
+            };
+            chunk_vecs.checked_add(active.checked_mul(per_chunk)?)
+        };
+        let est = calc(est_threads, true)?;
+        let bnd = calc(bnd_threads, false)?.max(est);
+        Some((est, bnd))
+    }
+
+    /// Peak heap bytes during Profile A `PrecomputedReference::new_pulse`.
+    pub(crate) fn a_prepare_peak_bytes(
+        w: usize,
+        h: usize,
+        est_threads: usize,
+        bnd_threads: usize,
+        srgb_u8: bool,
+        need_gamut: bool,
+    ) -> Option<(u64, u64)> {
+        let retained = a_retained_heap_bytes(w, h)?;
+        let pyramid = a_pyramid_bytes(w, h)?;
+        let pw = w.max(crate::metric::MIN_PYRAMID_DIM);
+        let ph = h.max(crate::metric::MIN_PYRAMID_DIM);
+        let needs_pad = w < crate::metric::MIN_PYRAMID_DIM || h < crate::metric::MIN_PYRAMID_DIM;
+        let pad_bpp: u64 = if srgb_u8 { 3 } else { 16 };
+        let pad_img = if needs_pad {
+            (pw as u64).checked_mul(ph as u64)?.checked_mul(pad_bpp)?
+        } else {
+            0
+        };
+        let dims_vec = (crate::NUM_SCALES as u64).checked_mul(size_of::<(usize, usize)>() as u64)?;
+        let (conv_est, conv_bnd) =
+            a_convert_scratch(pw, ph, est_threads, bnd_threads, srgb_u8, need_gamut)?;
+
+        let est = pad_img
+            .checked_add(dims_vec)?
+            .checked_add(pyramid)?
+            .checked_add(conv_est)?
+            .max(retained);
+        let bnd = pad_img
+            .checked_add(dims_vec)?
+            .checked_add(pyramid)?
+            .checked_add(conv_bnd)?
+            .max(retained)
+            .max(est);
+        Some((est, bnd))
+    }
+
+    fn stream_channel_accums_bytes(n_band_slots: usize) -> u64 {
+        let cell = size_of::<DenseAccum>()
+            + size_of::<GradientAccum>()
+            + size_of::<V1BasicSums>()
+            + size_of::<(crate::featcanon::SumVar, crate::featcanon::SumVar)>();
+        let slots = n_band_slots.clamp(1, V1_BANDS_PER_STRIP);
+        (crate::NUM_SCALES * cell + slots * size_of::<FoldPoolScratch>()) as u64
+    }
+
+    /// Exact plane + fixed bytes for the `n_jobs` largest strip jobs in a Profile A walk.
+    #[cfg(feature = "threads")]
+    fn rev5_jobs_bytes(
+        dims: &[(usize, usize); crate::NUM_SCALES],
+        n_jobs: usize,
+        threads: usize,
+        worst_case_panel: bool,
+    ) -> Option<u64> {
+        let per_job_fixed =
+            (size_of::<Rev5StripJob>() as u64).checked_add(stream_channel_accums_bytes(1))?;
+        let mut total = (n_jobs as u64).checked_mul(size_of::<Rev5StripJob>() as u64)?;
+        let mut rem = n_jobs;
+        for &(sw, sh) in dims {
+            if rem == 0 {
+                break;
+            }
+            let scale_jobs = sh.div_ceil(STRIP_ROWS).checked_mul(3)?;
+            let take = rem.min(scale_jobs);
+            let max_strip_h = sh.min(STRIP_ROWS);
+            let wide_h = max_strip_h + 2 * HALO_P;
+            let n = (sw as u64).checked_mul(wide_h as u64)?;
+            let panel = if !worst_case_panel && threads >= 8 {
+                crate::blur::fused_panel_hbuf_len(sw, wide_h, BLUR_RADIUS, FormulaRevision::Rev7)
+                    .map(|v| v as u64)
+            } else {
+                None
+            };
+            let panel_act = panel.is_some() && (threads >= 12 || sw >= 2048);
+            let need_h01 = if panel_act { panel.unwrap() } else { n };
+            let need_h23 = panel.unwrap_or(n);
+            let planes = n
+                .checked_mul(7)?
+                .checked_add(need_h01.checked_mul(2)?)?
+                .checked_add(need_h23.checked_mul(2)?)?
+                .checked_mul(4)?;
+            let one = planes.checked_add(per_job_fixed)?;
+            total = total.checked_add((take as u64).checked_mul(one)?)?;
+            rem -= take;
+        }
+        Some(total)
+    }
+
+    /// Total peak heap bytes (including 720-f64 output `features`) for Profile A score-only walk.
+    #[allow(clippy::too_many_arguments)]
+    fn a_walk_single(
+        w: usize,
+        h: usize,
+        threads: usize,
+        warm_cached: bool,
+        srgb_u8: bool,
+        need_gamut: bool,
+        hdr: bool,
+        is_bound: bool,
+        scorer_bytes: u64,
+        features_bytes: u64,
+    ) -> Option<u64> {
+        let dims = a_dims(w, h);
+        let (pw, ph) = dims[0];
+        let needs_pad = w < crate::metric::MIN_PYRAMID_DIM || h < crate::metric::MIN_PYRAMID_DIM;
+        let pad_bpp: u64 = if srgb_u8 { 3 } else { 16 };
+        // Warm score-only reflect-pads distorted once; cold pads both source & distorted.
+        let pad_sides: u64 = if !needs_pad {
+            0
+        } else if warm_cached {
+            1
+        } else {
+            2
+        };
+        let pad_bytes = pad_sides
+            .checked_mul(pw as u64)?
+            .checked_mul(ph as u64)?
+            .checked_mul(pad_bpp)?;
+
+        let parallel = cfg!(feature = "threads")
+            && threads >= 2
+            && pw.saturating_mul(ph) >= PARALLEL_MIN_PIXELS;
+        let strip_max_n = (pw as u64).checked_mul((STRIP_ROWS + 2 * HALO_P) as u64)?;
+        let strip_max_n_usize = usize::try_from(strip_max_n).ok()?;
+
+        #[cfg(feature = "threads")]
+        let batch_limit = if parallel && ph > STRIP_ROWS {
+            let total_jobs: usize = dims
+                .iter()
+                .map(|&(_, sh)| sh.div_ceil(STRIP_ROWS) * 3)
+                .sum();
+            let cap16 = rev5_job_limit(strip_max_n_usize, 16, REV5_JOB_BUDGET_BYTES);
+            if total_jobs >= REV5_MIN_JOB_SLOTS && total_jobs <= cap16 {
+                total_jobs
+            } else {
+                rev5_job_limit(strip_max_n_usize, threads.max(4), REV5_JOB_BUDGET_BYTES)
+            }
+        } else {
+            0
+        };
+        #[cfg(not(feature = "threads"))]
+        let batch_limit = {
+            let _ = strip_max_n_usize;
+            0usize
+        };
+
+        let block_walk = cfg!(feature = "threads") && batch_limit > 0 && !warm_cached && !hdr;
+
+        // Fixed walk overhead: 3 * StreamChannelAccums + dense/blockiness row scratch + Vecs.
+        let band_slots = if block_walk || !parallel {
+            1
+        } else {
+            V1_BANDS_PER_STRIP
+        };
+        let accums_fixed = 3u64
+            .checked_mul(stream_channel_accums_bytes(band_slots))?
+            .checked_add(36_864)?
+            .checked_add((pw as u64).checked_mul(16)?)?;
+
+        let walk_bytes = if block_walk {
+            #[cfg(feature = "threads")]
+            {
+                use crate::feature_v2_blocks::CHUNK_ROWS;
+                let t = threads.max(2);
+                let ahead_chunks = if pw > 1600 { t.min(4) } else { t.min(8) };
+                let scratch_cap = if pw > 1600 {
+                    let per_job = (pw as u64)
+                        .checked_mul((STRIP_ROWS + 2 * HALO_P) as u64)?
+                        .checked_mul(7 * 4)?;
+                    let per_job_u = usize::try_from(per_job).unwrap_or(usize::MAX).max(1);
+                    (134_217_728usize / per_job_u).clamp(6, 12)
+                } else {
+                    12
+                };
+                let limit = batch_limit.min(scratch_cap);
+                let jobs = rev5_jobs_bytes(&dims, limit, t, is_bound && t < 12)?;
+
+                // Each chunk-side holds 3 channels across all 4 scales.
+                let mut one_chunk_side = 0u64;
+                for (s, &(sw, _)) in dims.iter().enumerate() {
+                    let rows = (CHUNK_ROWS >> s) as u64;
+                    one_chunk_side = one_chunk_side
+                        .checked_add(rows.checked_mul(sw as u64)?.checked_mul(3 * 4)?)?;
+                }
+                let n_chunks = ph.div_ceil(CHUNK_ROWS);
+                let chunk_sides = if is_bound {
+                    (2 * n_chunks).min(2 * (ahead_chunks * 2 + 4)) as u64
+                } else {
+                    (2 * n_chunks).min(2 * (ahead_chunks + 5)) as u64
+                };
+                let blocks = chunk_sides.checked_mul(one_chunk_side)?;
+
+                // Per-chunk conversion scratch inside `produce_chunk` (parallel=false per task).
+                let conv = if srgb_u8 && !need_gamut {
+                    0
+                } else {
+                    let per_c = convert_chunk_bytes(pw, CHUNK_ROWS.min(ph), srgb_u8, need_gamut)?;
+                    let prod_limit = 2 * ahead_chunks;
+                    let active = if is_bound {
+                        (2 * n_chunks).min(prod_limit).min(t) as u64
+                    } else {
+                        (2 * n_chunks).min(prod_limit).min((t / 2).max(1)) as u64
+                    };
+                    active.checked_mul(per_c)?
+                };
+                // Overhead for BlockPool Arcs, BTreeMap, VecDeques, channel msgs.
+                let queue_overhead = if is_bound {
+                    chunk_sides.checked_mul(4096)?.checked_add(16_384)?
+                } else {
+                    chunk_sides.checked_mul(1024)?
+                };
+                jobs.checked_add(blocks)?
+                    .checked_add(conv)?
+                    .checked_add(accums_fixed)?
+                    .checked_add(queue_overhead)?
+            }
+            #[cfg(not(feature = "threads"))]
+            {
+                0
+            }
+        } else {
+            let adv = advance_rows_for_threads(if parallel { threads } else { 1 }, ph);
+            let mut producer_bytes = 0u64;
+            for (s, &(sw, sh)) in dims.iter().enumerate() {
+                let cap_r = scale_capacity_rows_for(s, sh, adv) as u64;
+                producer_bytes = producer_bytes
+                    .checked_add((sw as u64).checked_mul(cap_r)?.checked_mul(6 * 4)?)?;
+            }
+            let n_new = adv.min(ph);
+            let sides: u64 = if warm_cached || !parallel { 1 } else { 2 };
+            let (conv_est, conv_bnd) = a_convert_scratch(
+                pw,
+                n_new,
+                if parallel { threads } else { 1 },
+                if parallel { threads } else { 1 },
+                srgb_u8,
+                need_gamut,
+            )?;
+            let conv = (if is_bound { conv_bnd } else { conv_est }).checked_mul(sides)?;
+
+            if batch_limit > 0 {
+                #[cfg(feature = "threads")]
+                {
+                    let strips = strip_max_n.checked_mul(3 * 2 * 4)?;
+                    let jobs =
+                        rev5_jobs_bytes(&dims, batch_limit, threads, is_bound && threads < 12)?;
+                    strips
+                        .checked_add(producer_bytes)?
+                        .checked_add(jobs)?
+                        .checked_add(conv)?
+                        .checked_add(accums_fixed)?
+                }
+                #[cfg(not(feature = "threads"))]
+                {
+                    0
+                }
+            } else {
+                // Serial / small-image walk: 3 * 14 = 42 planes in V2Scratch.strips.
+                let strips = strip_max_n.checked_mul(3 * 14 * 4)?;
+                strips
+                    .checked_add(producer_bytes)?
+                    .checked_add(conv)?
+                    .checked_add(accums_fixed)?
+            }
+        };
+
+        // Cold walks allocate a temporary `V2Scratch` including `Arc<BlockPool>`.
+        let cold_pool = if warm_cached {
+            0
+        } else {
+            arc_block_pool_bytes()
+        };
+        let post_score = features_bytes.checked_add(scorer_bytes)?;
+        let walk_total = pad_bytes.checked_add(cold_pool)?.checked_add(walk_bytes)?;
+        Some(walk_total.max(post_score))
+    }
+
+    /// Profile A score-only walk total peak bytes `(est, bnd)` (including 720-f64 output).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn a_walk_total_bytes(
+        w: usize,
+        h: usize,
+        est_threads: usize,
+        bnd_threads: usize,
+        warm_cached: bool,
+        srgb_u8: bool,
+        need_gamut: bool,
+        hdr: bool,
+        scorer_bytes: u64,
+        features_bytes: u64,
+    ) -> Option<(u64, u64)> {
+        let est = a_walk_single(
+            w,
+            h,
+            est_threads,
+            warm_cached,
+            srgb_u8,
+            need_gamut,
+            hdr,
+            false,
+            scorer_bytes,
+            features_bytes,
+        )?;
+        let mut bnd = a_walk_single(
+            w,
+            h,
+            bnd_threads,
+            warm_cached,
+            srgb_u8,
+            need_gamut,
+            hdr,
+            true,
+            scorer_bytes,
+            features_bytes,
+        )?;
+        // Also cover intermediate thread counts when a caller supplies a custom pool
+        // with fewer threads than `bnd_threads` (e.g. threads=8..11 where fused panel
+        // is partial, or serial fallback at threads=1).
+        if bnd_threads > 1 {
+            let ser = a_walk_single(
+                w,
+                h,
+                1,
+                warm_cached,
+                srgb_u8,
+                need_gamut,
+                hdr,
+                true,
+                scorer_bytes,
+                features_bytes,
+            )?;
+            bnd = bnd.max(ser);
+        }
+        // Small safety cushion on parallel nondeterministic scheduling.
+        if cfg!(feature = "threads") && bnd_threads > 1 {
+            let slack = (bnd / 25).max(8_192);
+            bnd = bnd.checked_add(slack)?;
+        } else {
+            bnd = bnd.checked_add(4_096)?;
+        }
+        bnd = bnd.max(est);
+        Some((est, bnd))
+    }
+
+    /// Profile A warm diffmap peak scratch bytes `(est, bnd)` (excluding owned `ZenpsyEvaluation`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn a_warm_diffmap_scratch_bytes(
+        w: usize,
+        h: usize,
+        est_threads: usize,
+        bnd_threads: usize,
+        srgb_u8: bool,
+        need_gamut: bool,
+        hdr: bool,
+        scorer_bytes: u64,
+        features_bytes: u64,
+    ) -> Option<(u64, u64)> {
+        let dims = a_dims(w, h);
+        let (pw, ph) = dims[0];
+        let needs_pad = w < crate::metric::MIN_PYRAMID_DIM || h < crate::metric::MIN_PYRAMID_DIM;
+        let pad_bpp: u64 = if srgb_u8 { 3 } else { 16 };
+        let pad_img = if needs_pad {
+            (pw as u64).checked_mul(ph as u64)?.checked_mul(pad_bpp)?
+        } else {
+            0
+        };
+        let map_padded = (pw as u64).checked_mul(ph as u64)?.checked_mul(4)?;
+        let map_orig = (w as u64).checked_mul(h as u64)?.checked_mul(4)?;
+
+        // Phase 1: `compute_map_with_ref_pulse`
+        // Peak occurs at whichever is largest of:
+        // (a) XYB conversion (`dst_planes + conv`),
+        // (b) band processing (`dst_planes + scale_dms + active_bands * ScaleBuffers`),
+        // (c) flattening scale-0 `band_dms` into `full_dm` (`dst_planes + 2 * map_padded`),
+        // (d) fusing `scale_dms` into `fused` while `dealloc_planes` may still hold
+        //     `dst_planes` on a background thread (`dst_planes + scale_dms + map_padded`).
+        let dst_planes = map_padded.checked_mul(3)?;
+        let mut scale_dms = 0u64;
+        for (sw, sh) in dims {
+            scale_dms =
+                scale_dms.checked_add((sw as u64).checked_mul(sh as u64)?.checked_mul(4)?)?;
+        }
+        let (conv_est, conv_bnd) =
+            a_convert_scratch(pw, ph, est_threads, bnd_threads, srgb_u8, need_gamut)?;
+        let n_bands = ph.div_ceil(32).max(1);
+        let one_band_bufs = (pw as u64).checked_mul(42 * 7 * 4)?;
+        let est_bands = if cfg!(feature = "threads") && est_threads > 1 {
+            n_bands.min(est_threads) as u64
+        } else {
+            1
+        };
+        let bnd_bands = if cfg!(feature = "threads") && bnd_threads > 1 {
+            n_bands.min(bnd_threads) as u64
+        } else {
+            1
+        };
+        let p1_flatten = dst_planes
+            .checked_add(map_padded)?
+            .checked_add(map_padded)?;
+        let p1_fuse_est = if cfg!(feature = "threads") {
+            dst_planes.checked_add(scale_dms)?.checked_add(map_padded)?
+        } else {
+            scale_dms.checked_add(map_padded)?
+        };
+        let p1_fuse_bnd = p1_fuse_est.checked_add(8_192)?;
+        let p1_est = pad_img.checked_add(
+            dst_planes
+                .checked_add(conv_est)?
+                .max(
+                    dst_planes
+                        .checked_add(scale_dms)?
+                        .checked_add(est_bands.checked_mul(one_band_bufs)?)?,
+                )
+                .max(p1_flatten)
+                .max(p1_fuse_est),
+        )?;
+        let p1_bnd = pad_img.checked_add(
+            dst_planes
+                .checked_add(conv_bnd)?
+                .max(
+                    dst_planes
+                        .checked_add(scale_dms)?
+                        .checked_add(bnd_bands.checked_mul(one_band_bufs)?)?,
+                )
+                .max(p1_flatten)
+                .max(p1_fuse_bnd),
+        )?;
+
+        // Phase 2: `diffmap_padded` stays live across `compute_with_ref_into_pulse`
+        // (which uses a fresh temporary `ZensimScratch::new()`, allocating `arc_block_pool_bytes()`).
+        let (walk_est, walk_bnd) = a_walk_total_bytes(
+            w,
+            h,
+            est_threads,
+            bnd_threads,
+            true,
+            srgb_u8,
+            need_gamut,
+            hdr,
+            scorer_bytes,
+            features_bytes,
+        )?;
+        let tmp_pool = arc_block_pool_bytes();
+        let p2_est = map_padded.checked_add(tmp_pool)?.checked_add(walk_est)?;
+        let p2_bnd = map_padded.checked_add(tmp_pool)?.checked_add(walk_bnd)?;
+
+        // Phase 3: `finish_diffmap` crops if padded.
+        let p3 = map_padded.checked_add(if needs_pad { map_orig } else { 0 })?;
+
+        let est = p1_est.max(p2_est).max(p3);
+        let bnd = p1_bnd.max(p2_bnd).max(p3).max(est);
+        Some((est, bnd))
+    }
+}
+
 #[cfg(test)]
 mod hdr_admission_tests {
     use super::*;
