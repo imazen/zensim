@@ -2667,10 +2667,28 @@ pub(crate) fn compute_b(
     distorted: &impl ImageSource,
     parallel: bool,
 ) -> Result<ZensimResult, ZensimError> {
+    crate::progress::with_stop(z.stop_ref(), |pulse| {
+        compute_b_pulse(z, source, distorted, parallel, pulse)
+    })
+}
+
+pub(crate) fn compute_b_pulse(
+    z: &Zensim,
+    source: &impl ImageSource,
+    distorted: &impl ImageSource,
+    parallel: bool,
+    pulse: &dyn Pulse,
+) -> Result<ZensimResult, ZensimError> {
+    pulse.check()?;
     crate::metric::validate_pair(source, distorted)?;
     crate::metric::check_within_max_pixels(source.width(), source.height(), z.max_pixels())?;
     z.check_stop()?;
     if images_byte_identical(source, distorted) {
+        crate::progress::stage(pulse, "candidate rows", 1, |p| {
+            p.check()?;
+            how_far::ProgressExt::step(p, 1)?;
+            Ok(())
+        })?;
         return finish_b_result(
             vec![0.0; 288],
             [0.0; 3],
@@ -2695,7 +2713,7 @@ pub(crate) fn compute_b(
             run_cold_walk(math, self.src, self.dst, self.parallel, self.pulse)
         }
     }
-    let (features, mean_offset) = crate::progress::with_stop(z.stop_ref(), |pulse| {
+    let (features, mean_offset) =
         crate::progress::stage(pulse, "candidate rows", source.height() as u64, |pulse| {
             let call = ColdCall {
                 src: native_feed(source),
@@ -2704,8 +2722,8 @@ pub(crate) fn compute_b(
                 pulse,
             };
             dispatch_with_kernels(call)
-        })
-    })?;
+        })?;
+    pulse.check()?;
     z.check_stop()?;
     finish_b_result(
         features,
@@ -2723,6 +2741,20 @@ pub(crate) fn compute_b_hdr(
     encoding: HdrEncoding,
     parallel: bool,
 ) -> Result<ZensimResult, ZensimError> {
+    crate::progress::with_stop(z.stop_ref(), |pulse| {
+        compute_b_hdr_pulse(z, source, distorted, encoding, parallel, pulse)
+    })
+}
+
+pub(crate) fn compute_b_hdr_pulse(
+    z: &Zensim,
+    source: &impl ImageSource,
+    distorted: &impl ImageSource,
+    encoding: HdrEncoding,
+    parallel: bool,
+    pulse: &dyn Pulse,
+) -> Result<ZensimResult, ZensimError> {
+    pulse.check()?;
     crate::feature_v2::validate_hdr_pair(
         source,
         distorted,
@@ -2734,6 +2766,11 @@ pub(crate) fn compute_b_hdr(
     )?;
     z.check_stop()?;
     if images_byte_identical_hdr(source, distorted, encoding) {
+        crate::progress::stage(pulse, "candidate rows", 1, |p| {
+            p.check()?;
+            how_far::ProgressExt::step(p, 1)?;
+            Ok(())
+        })?;
         return finish_b_result(
             vec![0.0; 288],
             [0.0; 3],
@@ -2759,7 +2796,7 @@ pub(crate) fn compute_b_hdr(
             run_cold_walk(math, self.src, self.dst, self.parallel, self.pulse)
         }
     }
-    let (features, mean_offset) = crate::progress::with_stop(z.stop_ref(), |pulse| {
+    let (features, mean_offset) =
         crate::progress::stage(pulse, "candidate rows", source.height() as u64, |pulse| {
             let call = HdrCall {
                 src: RowFeed::Hdr {
@@ -2776,8 +2813,8 @@ pub(crate) fn compute_b_hdr(
                 pulse,
             };
             dispatch_with_kernels(call)
-        })
-    })?;
+        })?;
+    pulse.check()?;
     z.check_stop()?;
     finish_b_result(
         features,
