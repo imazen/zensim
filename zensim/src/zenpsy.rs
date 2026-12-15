@@ -903,13 +903,27 @@ fn check_dims_and_limits(
     Ok(px)
 }
 
-/// Allocation-free query of default thread-pool width without initializing Rayon.
+/// Resolve the Rayon pool width without initializing the global pool.
 fn default_pool_threads() -> usize {
     #[cfg(feature = "threads")]
     {
-        std::thread::available_parallelism()
-            .map(core::num::NonZeroUsize::get)
-            .unwrap_or(1)
+        if rayon::current_thread_index().is_some() {
+            return rayon::current_num_threads();
+        }
+        let configured = std::env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .or_else(|| {
+                std::env::var("RAYON_RS_NUM_CPUS")
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+            });
+        configured
+            .filter(|&threads| threads != 0)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism().map_or(1, core::num::NonZeroUsize::get)
+            })
+            .min(rayon::max_num_threads())
     }
     #[cfg(not(feature = "threads"))]
     {
@@ -921,12 +935,9 @@ fn default_pool_threads() -> usize {
 fn rayon_pool_bytes(threads: usize) -> (u64, u64) {
     #[cfg(feature = "threads")]
     {
-        if threads <= 1 {
-            return (0, 0);
-        }
         let t = threads as u64;
-        let est = 4_096 + t * 7_500;
-        let bnd = 16_384 + t * 9_216;
+        let est = 4_096u64.saturating_add(t.saturating_mul(7_500));
+        let bnd = 16_384u64.saturating_add(t.saturating_mul(9_216));
         (est, bnd)
     }
     #[cfg(not(feature = "threads"))]
@@ -1010,7 +1021,9 @@ fn plan_zensim(
     let delivery = query.delivery();
     let (est_t, bnd_t) = resolve_threads(metric, query);
     let pool_t = default_pool_threads();
-    let (rayon_est, rayon_bnd) = if metric.metric.parallel() && bnd_t > 1 {
+    let (rayon_est, rayon_bnd) = if metric.metric.parallel()
+        && query.max_threads().is_none_or(|threads| threads.get() > 1)
+    {
         rayon_pool_bytes(pool_t)
     } else {
         (0, 0)

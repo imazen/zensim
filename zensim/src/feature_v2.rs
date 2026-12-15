@@ -4107,7 +4107,14 @@ pub(crate) mod plan {
                     };
                     active.checked_mul(per_c)?
                 };
-                // Overhead for BlockPool Arcs, BTreeMap, VecDeques, channel msgs.
+                // The block walk locks all scale pools. Apple std boxes a
+                // 64-byte pthread mutex at each first lock.
+                let mutexes = if cfg!(target_vendor = "apple") {
+                    (crate::NUM_SCALES * 64) as u64
+                } else {
+                    0
+                };
+                // Overhead for RowBlock Arcs, BTreeMap, VecDeques, channel msgs.
                 let queue_overhead = if is_bound {
                     chunk_sides.checked_mul(4096)?.checked_add(16_384)?
                 } else {
@@ -4116,6 +4123,7 @@ pub(crate) mod plan {
                 jobs.checked_add(blocks)?
                     .checked_add(conv)?
                     .checked_add(accums_fixed)?
+                    .checked_add(mutexes)?
                     .checked_add(queue_overhead)?
             }
             #[cfg(not(feature = "threads"))]
