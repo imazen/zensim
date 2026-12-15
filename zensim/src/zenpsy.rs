@@ -937,7 +937,15 @@ fn rayon_pool_bytes(threads: usize) -> (u64, u64) {
     {
         let t = threads as u64;
         let est = 4_096u64.saturating_add(t.saturating_mul(7_500));
-        let bnd = 16_384u64.saturating_add(t.saturating_mul(9_216));
+        // Beyond the pool's heap objects, allow resident stack and allocator
+        // pages for each native worker. B's cold residual grew by up to
+        // 1,312 KiB between one and 40 Rayon workers.
+        let native_worker = if cfg!(target_family = "wasm") {
+            0
+        } else {
+            48 * 1024
+        };
+        let bnd = 16_384u64.saturating_add(t.saturating_mul(9_216 + native_worker));
         (est, bnd)
     }
     #[cfg(not(feature = "threads"))]
@@ -1028,6 +1036,19 @@ fn plan_zensim(
     } else {
         (0, 0)
     };
+    // Single-worker cold Zensim-B measurements had up to 1,194 KiB of
+    // resident code and allocator overhead beyond the allocated buffers.
+    let b_runtime = if cfg!(target_family = "wasm") {
+        0
+    } else {
+        2 * 1024 * 1024
+    };
+    let b_context = amount(
+        B_MODEL_ONCE_EST.saturating_add(rayon_est),
+        B_MODEL_ONCE_BND
+            .saturating_add(rayon_bnd)
+            .saturating_add(b_runtime),
+    );
 
     if matches!(
         op,
@@ -1052,7 +1073,7 @@ fn plan_zensim(
             // Region preparation borrows the parent cache with zero heap allocation
             // aside from `ZensimScratch::new()` (`Arc<BlockPool>` when `threads` enabled).
             let ret = crate::feature_v2::plan::arc_block_pool_bytes();
-            let ctx = amount(B_MODEL_ONCE_EST + rayon_est, B_MODEL_ONCE_BND + rayon_bnd);
+            let ctx = b_context;
             Ok(ResourcePlan::modeled(op)
                 .with_context_init(MemoryFootprint::host_only(ctx))
                 .with_prepare_peak(MemoryFootprint::host_only(MemoryAmount::exact(ret)))
@@ -1071,7 +1092,7 @@ fn plan_zensim(
                     b_plan::retained_heap_bytes(w, h).ok_or_else(|| error(ErrorKind::Resource))?;
                 let (prep_est, prep_bnd) = b_plan::prepare_peak_bytes(w, h, lin_est, lin_bnd)
                     .ok_or_else(|| error(ErrorKind::Resource))?;
-                let ctx = amount(B_MODEL_ONCE_EST + rayon_est, B_MODEL_ONCE_BND + rayon_bnd);
+                let ctx = b_context;
                 Ok(ResourcePlan::modeled(op)
                     .with_context_init(MemoryFootprint::host_only(ctx))
                     .with_prepare_peak(MemoryFootprint::host_only(amount(prep_est, prep_bnd)))
@@ -1166,7 +1187,7 @@ fn plan_zensim(
                         .checked_add(map_bytes)
                         .ok_or_else(|| error(ErrorKind::Resource))?
                 };
-                let ctx = amount(B_MODEL_ONCE_EST + rayon_est, B_MODEL_ONCE_BND + rayon_bnd);
+                let ctx = b_context;
                 Ok(ResourcePlan::modeled(op)
                     .with_context_init(MemoryFootprint::host_only(ctx))
                     .with_eval_scratch(MemoryFootprint::host_only(amount(est_s, bnd_s)))
@@ -1316,7 +1337,7 @@ fn plan_zensim(
                     let st = bnd_t.clamp(1, 16) as u16;
                     (est, bnd, st)
                 };
-                let ctx = amount(B_MODEL_ONCE_EST + rayon_est, B_MODEL_ONCE_BND + rayon_bnd);
+                let ctx = b_context;
                 Ok(ResourcePlan::modeled(op)
                     .with_context_init(MemoryFootprint::host_only(ctx))
                     .with_eval_scratch(MemoryFootprint::host_only(amount(est_s, bnd_s)))
