@@ -783,6 +783,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "linear-srgb"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f0875925502bc058e2420f09a1bf5ec90f27f73837e8ba8f485c999f3933729"
+dependencies = [
+ "archmage",
+ "magemath",
+ "magetypes",
+ "num-traits",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2197,7 +2209,7 @@ dependencies = [
  "archmage",
  "imgref",
  "libm",
- "linear-srgb",
+ "linear-srgb 0.6.15",
  "magetypes",
  "rgb",
  "safe_unaligned_simd",
@@ -2218,7 +2230,7 @@ dependencies = [
  "image",
  "imgref",
  "libm",
- "linear-srgb",
+ "linear-srgb 0.7.1",
  "magetypes",
  "rayon",
  "rgb",

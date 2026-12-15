@@ -24,7 +24,7 @@ image = "0.25"
 rayon = "1.10"
 imgref = "1.12"
 rgb = { version = "0.8", default-features = false, features = ["bytemuck"] }
-linear-srgb = { version = "0.6.7", default-features = false, features = ["std"] }
+linear-srgb = { version = "0.7.1", default-features = false, features = ["std"] }
 enough = { version = "0.4.2", default-features = false, features = ["std"] }
 zenpredict = "0.2.0"
 zenpixels = { version = "0.6.0", default-features = false }
