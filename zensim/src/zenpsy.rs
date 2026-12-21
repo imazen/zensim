@@ -465,6 +465,11 @@ pub struct ZenpsyRegion<'a> {
     view: crate::moments2::WarmRefView<'a>,
     scratch: ZensimScratch,
 }
+/// Incremental full-frame or region patch session borrowing immutable B reference planes.
+pub struct ZenpsyPatchSession<'a> {
+    factory: ZenpsyMetric,
+    session: crate::moments2::patch::WarmBPatchSession<'a>,
+}
 /// Closed-form Profile B heap accounting (mirrors `crate::moments2` without
 /// touching `moments2/mod.rs`, preserving the `b-map-sync` source ledger).
 mod b_plan {
@@ -1052,7 +1057,10 @@ fn plan_zensim(
 
     if matches!(
         op,
-        OperationKind::PrepareRegion { .. } | OperationKind::WarmRegionEvaluate { .. }
+        OperationKind::PrepareRegion { .. }
+            | OperationKind::WarmRegionEvaluate { .. }
+            | OperationKind::PreparePatchSession
+            | OperationKind::PatchProbe { .. }
     ) && !is_b
     {
         return Err(error(ErrorKind::UnsupportedRequest));
@@ -1434,6 +1442,91 @@ fn plan_zensim(
                     .with_max_scaling_threads(scale_t)
                     .with_concurrency(lanes))
             }
+        }
+        OperationKind::PreparePatchSession => {
+            if want_map {
+                return Err(error(ErrorKind::UnsupportedRequest));
+            }
+            let c = query.effective_candidate();
+            let props = validate_zensim_spec(c, metric.hdr)?;
+            let px = check_dims_and_limits(c.width(), c.height(), metric, query)?;
+            if let Some((bw, bh)) = bound_size
+                && c.size() != (bw, bh)
+            {
+                return Err(error(ErrorKind::DimensionMismatch));
+            }
+            let (w, h) = (c.width() as usize, c.height() as usize);
+            let (lin_est, lin_bnd) = b_row_lin_bytes(w, &props, metric.hdr);
+            let ret = crate::moments2::patch::retained_bytes_estimate(w, h)
+                .ok_or_else(|| error(ErrorKind::Resource))?;
+            let row_xyb = (w
+                .checked_next_multiple_of(16)
+                .and_then(|v| v.checked_add(16))
+                .ok_or_else(|| error(ErrorKind::Resource))? as u64)
+                .checked_mul(3 * 4)
+                .ok_or_else(|| error(ErrorKind::Resource))?;
+            let prep_est = ret
+                .checked_add(row_xyb)
+                .and_then(|v| v.checked_add(lin_est))
+                .and_then(|v| v.checked_add(B_SCORER_HEAP_EST))
+                .ok_or_else(|| error(ErrorKind::Resource))?;
+            let prep_bnd = ret
+                .checked_add(row_xyb)
+                .and_then(|v| v.checked_add(lin_bnd))
+                .and_then(|v| v.checked_add(B_SCORER_HEAP_BND))
+                .ok_or_else(|| error(ErrorKind::Resource))?;
+            Ok(ResourcePlan::modeled(op)
+                .with_context_init(MemoryFootprint::host_only(b_context))
+                .with_prepare_peak(MemoryFootprint::host_only(amount(prep_est, prep_bnd)))
+                .with_retained(MemoryFootprint::host_only(MemoryAmount::exact(ret)))
+                .with_wall_ms(wall_ms(px, B_EVAL_NS_PER_PX, 1))
+                .with_max_scaling_threads(1))
+        }
+        OperationKind::PatchProbe { region } => {
+            if want_map {
+                return Err(error(ErrorKind::UnsupportedRequest));
+            }
+            let (bw, bh) = bound_size.unwrap_or_else(|| query.reference().size());
+            let _ = check_dims_and_limits(region.width, region.height, metric, query)?;
+            if region.x.checked_add(region.width).is_none_or(|e| e > bw)
+                || region.y.checked_add(region.height).is_none_or(|e| e > bh)
+            {
+                return Err(error(ErrorKind::DimensionMismatch));
+            }
+            let scratch_base = crate::moments2::patch::patch_scratch_bytes_estimate(
+                bw as usize,
+                bh as usize,
+                region.width as usize,
+                region.height as usize,
+            )
+            .ok_or_else(|| error(ErrorKind::Resource))?;
+            let est_s = scratch_base
+                .checked_add(B_SCORER_HEAP_EST)
+                .ok_or_else(|| error(ErrorKind::Resource))?;
+            let owned_feat_bnd = if delivery == OutputDelivery::Owned {
+                B_FEATURES_BYTES
+            } else {
+                0
+            };
+            let bnd_s = scratch_base
+                .checked_add(B_SCORER_HEAP_BND)
+                .and_then(|v| v.checked_add(owned_feat_bnd))
+                .ok_or_else(|| error(ErrorKind::Resource))?;
+            let out_bytes = if delivery == OutputDelivery::Lending {
+                0
+            } else {
+                B_FEATURES_BYTES
+            };
+            let halo_px = (u64::from(region.width) + 10)
+                .min(u64::from(bw))
+                .saturating_mul((u64::from(region.height) + 10).min(u64::from(bh)));
+            Ok(ResourcePlan::modeled(op)
+                .with_context_init(MemoryFootprint::host_only(b_context))
+                .with_eval_scratch(MemoryFootprint::host_only(amount(est_s, bnd_s)))
+                .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out_bytes)))
+                .with_wall_ms(wall_ms(halo_px, B_EVAL_NS_PER_PX, 1))
+                .with_max_scaling_threads(1)
+                .with_concurrency(lanes))
         }
         _ => Err(error(ErrorKind::UnsupportedRequest)),
     }
@@ -1953,6 +2046,341 @@ impl WarmReference for ZenpsyRegion<'_> {
         }))
     }
 }
+impl ZenpsyPatchSession<'_> {
+    #[inline]
+    fn size(&self) -> (u32, u32) {
+        let (w, h) = self.session.size();
+        (w as u32, h as u32)
+    }
+
+    fn check_patch_opts(&self, opts: EvalOpts<'_>) -> MetricResult<()> {
+        let _ = self.factory.configured(opts)?;
+        if opts.diagnostics() {
+            return Err(error(ErrorKind::UnsupportedRequest));
+        }
+        Ok(())
+    }
+}
+
+impl PreparePatchSession for ZenpsyReference {
+    type Session<'a> = ZenpsyPatchSession<'a>;
+
+    fn patch_session_memory(&self) -> Option<ReferenceMemory> {
+        self.reference.b_ref.as_deref()?;
+        let ret = crate::moments2::patch::retained_bytes_estimate(
+            self.reference.width(),
+            self.reference.height(),
+        )?;
+        Some(ReferenceMemory::new(ret, None))
+    }
+
+    fn patch_halo_pixels(&self) -> Option<u32> {
+        self.reference
+            .b_ref
+            .as_ref()
+            .map(|_| crate::moments2::patch::PATCH_HALO_PIXELS)
+    }
+
+    fn plan_patch_session(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        let _ = self
+            .reference
+            .b_ref
+            .as_deref()
+            .ok_or_else(|| error(ErrorKind::UnsupportedRequest))?;
+        plan_zensim(
+            &self.factory,
+            OperationKind::PreparePatchSession,
+            query,
+            Some((
+                self.reference.width() as u32,
+                self.reference.height() as u32,
+            )),
+        )
+    }
+
+    fn warm_patch_session<'a>(
+        &'a self,
+        baseline: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Session<'a>> {
+        let z = self.factory.configured(opts)?;
+        if opts.diagnostics() {
+            return Err(error(ErrorKind::UnsupportedRequest));
+        }
+        let warm = self
+            .reference
+            .b_ref
+            .as_deref()
+            .ok_or_else(|| error(ErrorKind::UnsupportedRequest))?;
+        let source = Source::new(baseline, self.factory.hdr, opts)?;
+        crate::metric::check_within_max_pixels(source.width(), source.height(), z.max_pixels())
+            .map_err(native)?;
+        let session =
+            crate::moments2::patch::WarmBPatchSession::new(warm.view(), &source, opts.pulse())
+                .map_err(native)?;
+        opts.checkpoint()?;
+        Ok(ZenpsyPatchSession {
+            factory: self.factory.clone(),
+            session,
+        })
+    }
+}
+
+impl PreparePatchSession for ZenpsyRegion<'_> {
+    type Session<'a>
+        = ZenpsyPatchSession<'a>
+    where
+        Self: 'a;
+
+    fn patch_session_memory(&self) -> Option<ReferenceMemory> {
+        let ret = crate::moments2::patch::retained_bytes_estimate(
+            self.rect.width as usize,
+            self.rect.height as usize,
+        )?;
+        Some(ReferenceMemory::new(ret, None))
+    }
+
+    fn patch_halo_pixels(&self) -> Option<u32> {
+        Some(crate::moments2::patch::PATCH_HALO_PIXELS)
+    }
+
+    fn plan_patch_session(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        plan_zensim(
+            &self.factory,
+            OperationKind::PreparePatchSession,
+            query,
+            Some((self.rect.width, self.rect.height)),
+        )
+    }
+
+    fn warm_patch_session<'a>(
+        &'a self,
+        baseline: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Session<'a>> {
+        let z = self.factory.configured(opts)?;
+        if opts.diagnostics() {
+            return Err(error(ErrorKind::UnsupportedRequest));
+        }
+        let source = Source::new(baseline, self.factory.hdr, opts)?;
+        crate::metric::check_within_max_pixels(source.width(), source.height(), z.max_pixels())
+            .map_err(native)?;
+        let session =
+            crate::moments2::patch::WarmBPatchSession::new(self.view, &source, opts.pulse())
+                .map_err(native)?;
+        opts.checkpoint()?;
+        Ok(ZenpsyPatchSession {
+            factory: self.factory.clone(),
+            session,
+        })
+    }
+}
+
+impl PatchSession for ZenpsyPatchSession<'_> {
+    type Output = ZenpsyEvaluation;
+
+    fn is_deterministic(&self) -> bool {
+        true
+    }
+
+    fn release_scratch(&mut self) {
+        self.session.release_scratch();
+    }
+
+    fn plan_patch(
+        &self,
+        region: zp::PixelRect,
+        query: &ResourceQuery<'_>,
+    ) -> MetricResult<ResourcePlan> {
+        plan_zensim(
+            &self.factory,
+            OperationKind::PatchProbe { region },
+            query,
+            Some(self.size()),
+        )
+    }
+
+    fn with_current(
+        &self,
+        consumer: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
+    ) -> MetricResult<()> {
+        consumer(&EvaluationRef::new(&BorrowedEvaluation {
+            score: Some(self.session.current_score()),
+            maps: [&[], &[], &[]],
+            size: self.size(),
+        }))
+    }
+
+    fn reset_candidate(
+        &mut self,
+        baseline: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Output> {
+        self.check_patch_opts(opts)?;
+        let source = Source::new(baseline, self.factory.hdr, opts)?;
+        let result = self
+            .session
+            .reset_candidate(&source, opts.pulse())
+            .map_err(native)?;
+        opts.checkpoint()?;
+        Ok(ZenpsyEvaluation {
+            result,
+            map: Vec::new(),
+            dir_maps: Default::default(),
+            size: self.size(),
+            emit_score: true,
+        })
+    }
+
+    fn probe_patch(
+        &mut self,
+        region: zp::PixelRect,
+        patch: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Output> {
+        self.check_patch_opts(opts)?;
+        let source = Source::new(patch, self.factory.hdr, opts)?;
+        let staged = self
+            .session
+            .stage_patch(
+                region.x as usize,
+                region.y as usize,
+                region.width as usize,
+                region.height as usize,
+                &source,
+                opts.pulse(),
+            )
+            .map_err(native)?;
+        opts.checkpoint()?;
+        Ok(ZenpsyEvaluation {
+            result: staged.into_result(),
+            map: Vec::new(),
+            dir_maps: Default::default(),
+            size: self.size(),
+            emit_score: true,
+        })
+    }
+
+    fn with_probe_patch(
+        &mut self,
+        region: zp::PixelRect,
+        patch: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+        consumer: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
+    ) -> MetricResult<()> {
+        self.check_patch_opts(opts)?;
+        let source = Source::new(patch, self.factory.hdr, opts)?;
+        let staged = self
+            .session
+            .stage_patch(
+                region.x as usize,
+                region.y as usize,
+                region.width as usize,
+                region.height as usize,
+                &source,
+                opts.pulse(),
+            )
+            .map_err(native)?;
+        opts.checkpoint()?;
+        consumer(&EvaluationRef::new(&BorrowedEvaluation {
+            score: Some(staged.score()),
+            maps: [&[], &[], &[]],
+            size: self.size(),
+        }))
+    }
+
+    fn apply_patch(
+        &mut self,
+        region: zp::PixelRect,
+        patch: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Output> {
+        self.check_patch_opts(opts)?;
+        let source = Source::new(patch, self.factory.hdr, opts)?;
+        let staged = self
+            .session
+            .stage_patch(
+                region.x as usize,
+                region.y as usize,
+                region.width as usize,
+                region.height as usize,
+                &source,
+                opts.pulse(),
+            )
+            .map_err(native)?;
+        opts.checkpoint()?;
+        self.session.commit_staged(&staged);
+        Ok(ZenpsyEvaluation {
+            result: staged.into_result(),
+            map: Vec::new(),
+            dir_maps: Default::default(),
+            size: self.size(),
+            emit_score: true,
+        })
+    }
+
+    fn with_apply_patch(
+        &mut self,
+        region: zp::PixelRect,
+        patch: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+        consumer: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
+    ) -> MetricResult<()> {
+        self.check_patch_opts(opts)?;
+        let source = Source::new(patch, self.factory.hdr, opts)?;
+        let staged = self
+            .session
+            .stage_patch(
+                region.x as usize,
+                region.y as usize,
+                region.width as usize,
+                region.height as usize,
+                &source,
+                opts.pulse(),
+            )
+            .map_err(native)?;
+        opts.checkpoint()?;
+        self.session.commit_staged(&staged);
+        consumer(&EvaluationRef::new(&BorrowedEvaluation {
+            score: Some(staged.score()),
+            maps: [&[], &[], &[]],
+            size: self.size(),
+        }))
+    }
+
+    fn try_patch(
+        &mut self,
+        region: zp::PixelRect,
+        patch: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+        decide: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<PatchDecision>,
+    ) -> MetricResult<PatchDecision> {
+        self.check_patch_opts(opts)?;
+        let source = Source::new(patch, self.factory.hdr, opts)?;
+        let staged = self
+            .session
+            .stage_patch(
+                region.x as usize,
+                region.y as usize,
+                region.width as usize,
+                region.height as usize,
+                &source,
+                opts.pulse(),
+            )
+            .map_err(native)?;
+        opts.checkpoint()?;
+        let decision = decide(&EvaluationRef::new(&BorrowedEvaluation {
+            score: Some(staged.score()),
+            maps: [&[], &[], &[]],
+            size: self.size(),
+        }))?;
+        if decision == PatchDecision::Commit {
+            self.session.commit_staged(&staged);
+        }
+        Ok(decision)
+    }
+}
+
 // Zensim itself is the SDR convenience factory. Explicit HDR display conditions
 // live on ZenpsyMetric rather than being inferred from transfer tags.
 impl Metric for Zensim {
