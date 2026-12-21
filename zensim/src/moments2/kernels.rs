@@ -28,10 +28,44 @@ use magetypes::simd::{
     generic::f32x16,
 };
 
+#[cfg(feature = "zenpsy")]
+use super::y_tap;
 use super::{
     C_FRAG, DEFAULT_HAAR_LUMA_MASK_K, MAX_LANES, MOMENTS_ULTRA, PANEL, PANEL_RAW, PixelStencil,
     RADIUS, RowTotals, TAPS, UltraMoments,
 };
+
+#[cfg(feature = "zenpsy")]
+pub(super) struct HaloSliceArgs<'a> {
+    pub(super) ref_pixels: &'a [f32],
+    pub(super) ref_pixel_stride: usize,
+    pub(super) ref_mean_a: &'a [f32],
+    pub(super) ref_sa: &'a [f32],
+    pub(super) ref_padded: usize,
+    pub(super) ref_x_off: usize,
+    pub(super) ref_y_off: usize,
+    pub(super) ref_parent_h: usize,
+
+    pub(super) comm_pixels: &'a [f32],
+    pub(super) comm_pixel_stride: usize,
+    pub(super) comm_hm1: &'a [f32],
+    pub(super) comm_padded: usize,
+
+    pub(super) staged_pixels: &'a [f32],
+    pub(super) staged_pix_stride: usize,
+    pub(super) staged_hm1: &'a [f32],
+    pub(super) staged_hm1_stride: usize,
+    pub(super) my0: usize,
+    pub(super) my1: usize,
+
+    pub(super) hx0: usize,
+    pub(super) hx1: usize,
+    pub(super) hy0: usize,
+    pub(super) hy1: usize,
+    pub(super) full_width: usize,
+    pub(super) full_height: usize,
+    pub(super) channel: usize,
+}
 
 const K_M00: f32 = 0.30;
 const K_M02: f32 = 0.078;
@@ -761,8 +795,18 @@ macro_rules! define_row_math {
             }
 
             #[inline(always)]
-            fn vertical_slice_sum(self, taps: &[&[f32]; TAPS], x: usize) -> $V<T> {
-                let load = |k: usize| self.load(taps[k], x);
+            fn vertical_slice_sum<const BOUNDED: bool>(
+                self,
+                taps: &[&[f32]; TAPS],
+                x: usize,
+            ) -> $V<T> {
+                let load = |k: usize| {
+                    if BOUNDED {
+                        self.load_tail(taps[k], x)
+                    } else {
+                        self.load(taps[k], x)
+                    }
+                };
                 (((load(0) + load(1)) + (load(2) + load(3)))
                     + ((load(4) + load(5)) + (load(6) + load(7))))
                     + ((load(8) + load(9)) + load(10))
@@ -975,7 +1019,7 @@ macro_rules! define_row_math {
                 let mut acc_ga = zero;
 
                 for x in (0..padded).step_by($W) {
-                    let m0 = self.vertical_slice_sum(taps_m0, x);
+                    let m0 = self.vertical_slice_sum::<false>(taps_m0, x);
                     let mean_a = m0 * self.splat(MEAN) + offset;
                     self.store(mean_a, out_mean_a, x);
 
@@ -1019,32 +1063,216 @@ macro_rules! define_row_math {
                 dm_row: &mut [f32],
                 dm_weights: [f32; 4], // [mean_w, edge_w, mse_w, hf_w]
             ) {
+                let full_width = pixels.width;
+                self.vertical_and_terms_warm_span_math::<EMIT_DIFFMAP, false>(
+                    taps_bc,
+                    mean_a_row,
+                    sa_row,
+                    pixels,
+                    0,
+                    full_width,
+                    channel,
+                    rows,
+                    dm_row,
+                    dm_weights,
+                );
+            }
+
+            #[cfg(feature = "zenpsy")]
+            #[inline(always)]
+            pub(super) fn vertical_and_terms_warm_halo_math(
+                self,
+                args: &HaloSliceArgs<'_>,
+                rows: &mut RowTotals,
+            ) {
+                let span_w = args.hx1 - args.hx0;
+                let span_padded = span_w.next_multiple_of($W);
+                let fast_load = args.hx0 + span_padded <= args.comm_padded
+                    && args.ref_x_off + args.hx0 + span_padded <= args.ref_padded
+                    && (args.my0 == args.my1 || span_padded <= args.staged_hm1_stride);
+                let has_staged = args.my0 < args.my1;
+                match (fast_load, has_staged) {
+                    (true, true) => self.vertical_and_terms_warm_halo_inner::<true, true>(args, rows),
+                    (true, false) => self.vertical_and_terms_warm_halo_inner::<true, false>(args, rows),
+                    (false, true) => self.vertical_and_terms_warm_halo_inner::<false, true>(args, rows),
+                    (false, false) => self.vertical_and_terms_warm_halo_inner::<false, false>(args, rows),
+                }
+            }
+
+            #[cfg(feature = "zenpsy")]
+            #[inline(always)]
+            fn vertical_and_terms_warm_halo_inner<const FAST_LOAD: bool, const HAS_STAGED: bool>(
+                self,
+                args: &HaloSliceArgs<'_>,
+                rows: &mut RowTotals,
+            ) {
+                let span_w = args.hx1 - args.hx0;
+                let hx0 = args.hx0;
+                let hx1 = args.hx1;
+                let ref_x = args.ref_x_off + hx0;
+                let my0 = args.my0;
+                let my1 = args.my1;
+                let h = args.full_height;
+                for y in args.hy0..args.hy1 {
+                    let center = y as isize;
+                    let taps_bc = core::array::from_fn::<_, TAPS, _>(|i| {
+                        let ry = y_tap(center + i as isize - RADIUS as isize, h);
+                        if HAS_STAGED && ry >= my0 && ry < my1 {
+                            let off = (ry - my0) * args.staged_hm1_stride;
+                            if FAST_LOAD {
+                                &args.staged_hm1[off..off + args.staged_hm1_stride]
+                            } else {
+                                &args.staged_hm1[off..off + span_w]
+                            }
+                        } else {
+                            let base = ry * args.comm_padded;
+                            if FAST_LOAD {
+                                &args.comm_hm1[base + hx0..base + args.comm_padded]
+                            } else {
+                                &args.comm_hm1[base + hx0..base + hx1]
+                            }
+                        }
+                    });
+                    let dst_row = |ry: usize| -> &[f32] {
+                        if HAS_STAGED && ry >= my0 && ry < my1 {
+                            let off = (ry - my0) * args.staged_pix_stride;
+                            &args.staged_pixels[off..off + args.staged_pix_stride]
+                        } else {
+                            let base = ry * args.comm_pixel_stride;
+                            &args.comm_pixels[base + hx0..base + args.comm_pixel_stride]
+                        }
+                    };
+                    let ref_pix = |delta: isize| -> &[f32] {
+                        let py = y_tap((args.ref_y_off + y) as isize + delta, args.ref_parent_h);
+                        let base = py * args.ref_pixel_stride;
+                        &args.ref_pixels[base + ref_x..base + args.ref_pixel_stride]
+                    };
+                    let ref_m_base = (args.ref_y_off + y) * args.ref_padded;
+                    let mean_a_row = if FAST_LOAD {
+                        &args.ref_mean_a[ref_m_base + ref_x..ref_m_base + args.ref_padded]
+                    } else {
+                        &args.ref_mean_a[ref_m_base + ref_x..ref_m_base + ref_x + span_w]
+                    };
+                    let sa_row = if FAST_LOAD {
+                        &args.ref_sa[ref_m_base + ref_x..ref_m_base + args.ref_padded]
+                    } else {
+                        &args.ref_sa[ref_m_base + ref_x..ref_m_base + ref_x + span_w]
+                    };
+                    let y_b = y_tap(center - 1, h);
+                    let y_a = y_tap(center + 1, h);
+                    let pixels = PixelStencil {
+                        before: [ref_pix(-1), dst_row(y_b)],
+                        center: [ref_pix(0), dst_row(y)],
+                        after: [ref_pix(1), dst_row(y_a)],
+                        width: span_w,
+                        height: h,
+                        y,
+                    };
+                    let mut row_acc = [self.splat(0.0); 19];
+                    self.vertical_and_terms_warm_span_acc::<false, FAST_LOAD>(
+                        &taps_bc,
+                        mean_a_row,
+                        sa_row,
+                        pixels,
+                        hx0,
+                        args.full_width,
+                        args.channel,
+                        &mut row_acc,
+                        &mut [],
+                        [0.0; 4],
+                    );
+                    for k in 0..19 {
+                        rows.mom_acc[k] += f64::from(row_acc[k].reduce_add());
+                    }
+                }
+            }
+
+            #[inline(always)]
+            #[allow(clippy::too_many_arguments)]
+            pub(super) fn vertical_and_terms_warm_span_math<
+                const EMIT_DIFFMAP: bool,
+                const FAST_LOAD: bool,
+            >(
+                self,
+                taps_bc: &[&[f32]; TAPS],
+                mean_a_row: &[f32],
+                sa_row: &[f32],
+                pixels: PixelStencil<'_>,
+                x_offset: usize,
+                full_width: usize,
+                channel: usize,
+                rows: &mut RowTotals,
+                dm_row: &mut [f32],
+                dm_weights: [f32; 4], // [mean_w, edge_w, mse_w, hf_w]
+            ) {
+                let mut acc = [self.splat(0.0); 19];
+                self.vertical_and_terms_warm_span_acc::<EMIT_DIFFMAP, FAST_LOAD>(
+                    taps_bc,
+                    mean_a_row,
+                    sa_row,
+                    pixels,
+                    x_offset,
+                    full_width,
+                    channel,
+                    &mut acc,
+                    dm_row,
+                    dm_weights,
+                );
+                for k in 0..19 {
+                    rows.mom_acc[k] += f64::from(acc[k].reduce_add());
+                }
+            }
+
+            #[inline(always)]
+            #[allow(clippy::too_many_arguments)]
+            fn vertical_and_terms_warm_span_acc<
+                const EMIT_DIFFMAP: bool,
+                const FAST_LOAD: bool,
+            >(
+                self,
+                taps_bc: &[&[f32]; TAPS],
+                mean_a_row: &[f32],
+                sa_row: &[f32],
+                pixels: PixelStencil<'_>,
+                x_offset: usize,
+                full_width: usize,
+                channel: usize,
+                acc: &mut [$V<T>; 19],
+                dm_row: &mut [f32],
+                dm_weights: [f32; 4], // [mean_w, edge_w, mse_w, hf_w]
+            ) {
                 let zero = self.splat(0.0);
                 let one = self.splat(1.0);
                 let c2 = self.splat(C2);
                 let c_hf = self.splat(1e-4);
                 let c_peak = self.splat(0.05);
 
-                let mut acc = [zero; 19];
                 let width = pixels.width;
                 let offset = self.splat(OFFSETS[channel]);
                 let phase_y = pixels.y % 8 == 7 && pixels.y + 1 < pixels.height;
 
-                let block_mask_even =
-                    $V::from_array_t(self.0, core::array::from_fn(|i| f32::from(i % 8 == 7)));
+                let block_mask_even = $V::from_array_t(
+                    self.0,
+                    core::array::from_fn(|i| f32::from((x_offset + i) % 8 == 7)),
+                );
                 let block_mask_odd4 = $V::from_array_t(
                     self.0,
-                    core::array::from_fn(|i| f32::from((4 + i) % 8 == 7)),
+                    core::array::from_fn(|i| f32::from((x_offset + 4 + i) % 8 == 7)),
                 );
-                let safe_end = width.saturating_sub(1) / $W * $W;
+                let safe_end = full_width
+                    .saturating_sub(1)
+                    .saturating_sub(x_offset)
+                    .min(width)
+                    / $W
+                    * $W;
 
                 macro_rules! eval_warm_chunk {
-                    ($x:expr, $block_x:expr, $n_valid:expr, $masked:expr, $live:expr) => {{
+                    ($x:expr, $block_x:expr, $n_valid:expr, $bounded_load:expr, $masked:expr, $live:expr) => {{
                         let x = $x;
                         let block_x = $block_x;
-                        let mean_a = if $masked { self.load_tail(mean_a_row, x) } else { self.load(mean_a_row, x) };
-                        let sa = if $masked { self.load_tail(sa_row, x) } else { self.load(sa_row, x) };
-                        let m1 = self.vertical_slice_sum(taps_bc, x);
+                        let mean_a = if $bounded_load { self.load_tail(mean_a_row, x) } else { self.load(mean_a_row, x) };
+                        let sa = if $bounded_load { self.load_tail(sa_row, x) } else { self.load(sa_row, x) };
+                        let m1 = self.vertical_slice_sum::<$bounded_load>(taps_bc, x);
                         let mean_b = m1 * self.splat(MEAN) + offset;
                         let mean_e = mean_a - mean_b;
                         let l = (mean_e
@@ -1053,9 +1281,9 @@ macro_rules! define_row_math {
                         .min(one);
 
                         let (a, _, ba, ra) =
-                            self.spatial_ultra_side::<$masked>(&pixels, 0, x, block_x, phase_y, false);
+                            self.spatial_ultra_side::<$bounded_load>(&pixels, 0, x, block_x, phase_y, false);
                         let (b, _, bb, rb) =
-                            self.spatial_ultra_side::<$masked>(&pixels, 1, x, block_x, phase_y, false);
+                            self.spatial_ultra_side::<$bounded_load>(&pixels, 1, x, block_x, phase_y, false);
 
                         let rae = (a - b).abs();
                         let rg = (ra - rb).abs();
@@ -1147,27 +1375,30 @@ macro_rules! define_row_math {
                     } else {
                         block_mask_even
                     };
-                    eval_warm_chunk!(x, bx, $W, false, one);
+                    eval_warm_chunk!(x, bx, $W, false, false, one);
                 }
                 for x in (safe_end..width).step_by($W) {
                     let bx = $V::from_array_t(
                         self.0,
-                        core::array::from_fn(|i| f32::from((x + i) % 8 == 7 && x + i + 1 < width)),
+                        core::array::from_fn(|i| {
+                            let gx = x_offset + x + i;
+                            f32::from(gx % 8 == 7 && gx + 1 < full_width)
+                        }),
                     );
                     if width - x >= $W {
-                        eval_warm_chunk!(x, bx, $W, false, one);
+                        eval_warm_chunk!(x, bx, $W, false, false, one);
                     } else {
                         let rem = width - x;
                         let live = $V::from_array_t(
                             self.0,
                             core::array::from_fn(|i| f32::from(i < rem)),
                         );
-                        eval_warm_chunk!(x, bx, rem, true, live);
+                        if FAST_LOAD {
+                            eval_warm_chunk!(x, bx, rem, false, true, live);
+                        } else {
+                            eval_warm_chunk!(x, bx, rem, true, true, live);
+                        }
                     }
-                }
-
-                for k in 0..19 {
-                    rows.mom_acc[k] += f64::from(acc[k].reduce_add());
                 }
             }
 
@@ -1674,6 +1905,19 @@ pub(super) trait Moments2Kernels: Copy + Send + Sync {
         dm_row: &mut [f32],
         dm_weights: [f32; 4],
     );
+    #[cfg(feature = "zenpsy")]
+    fn horizontal_dist_1m_rows(
+        self,
+        b_rows: &[f32],
+        b_stride: usize,
+        center: f32,
+        out_rows: &mut [f32],
+        out_stride: usize,
+        n_rows: usize,
+        padded: usize,
+    );
+    #[cfg(feature = "zenpsy")]
+    fn vertical_and_terms_warm_halo(self, args: &HaloSliceArgs<'_>, rows: &mut RowTotals);
     #[allow(clippy::too_many_arguments)]
     fn downsample_haar_chroma_row(
         self,
@@ -1929,6 +2173,50 @@ macro_rules! impl_moments2_kernels {
                 inner::<EMIT_DIFFMAP>(
                     self, taps_bc, mean_a_row, sa_row, pixels, channel, rows, dm_row, dm_weights,
                 );
+            }
+
+            #[cfg(feature = "zenpsy")]
+            fn horizontal_dist_1m_rows(
+                self,
+                b_rows: &[f32],
+                b_stride: usize,
+                center: f32,
+                out_rows: &mut [f32],
+                out_stride: usize,
+                n_rows: usize,
+                padded: usize,
+            ) {
+                $(#[$attr])?
+                fn inner(
+                    token: $tok,
+                    b_rows: &[f32],
+                    b_stride: usize,
+                    center: f32,
+                    out_rows: &mut [f32],
+                    out_stride: usize,
+                    n_rows: usize,
+                    padded: usize,
+                ) {
+                    let m = $math(token);
+                    for r in 0..n_rows {
+                        m.horizontal_dist_1m_math(
+                            &b_rows[r * b_stride..(r + 1) * b_stride],
+                            center,
+                            &mut out_rows[r * out_stride..(r + 1) * out_stride],
+                            padded,
+                        );
+                    }
+                }
+                inner(self, b_rows, b_stride, center, out_rows, out_stride, n_rows, padded);
+            }
+
+            #[cfg(feature = "zenpsy")]
+            fn vertical_and_terms_warm_halo(self, args: &HaloSliceArgs<'_>, rows: &mut RowTotals) {
+                $(#[$attr])?
+                fn inner(token: $tok, args: &HaloSliceArgs<'_>, rows: &mut RowTotals) {
+                    $math(token).vertical_and_terms_warm_halo_math(args, rows);
+                }
+                inner(self, args, rows);
             }
 
             fn downsample_haar_chroma_row(
