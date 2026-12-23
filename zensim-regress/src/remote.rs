@@ -97,6 +97,18 @@ impl ReferenceStorage {
         }
     }
 
+    pub(crate) fn evict_reference(&self, checksum_id: &str) -> Result<(), RegressError> {
+        let filename = Self::remote_filename(checksum_id);
+        // A name parsed from a checksums file must not select a path outside the cache.
+        if Path::new(&filename).file_name() != Some(filename.as_ref()) {
+            return Err(RegressError::io(
+                filename,
+                std::io::ErrorKind::InvalidInput.into(),
+            ));
+        }
+        self.fetcher.remove(&filename)
+    }
+
     /// Upload a reference image to remote storage.
     ///
     /// No-op if uploads are disabled or no upload prefix is configured.
