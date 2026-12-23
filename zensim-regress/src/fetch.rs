@@ -32,6 +32,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::atomic_file::write_atomic;
 use crate::error::RegressError;
 
 /// Trait for downloading a URL to a local file.
@@ -141,27 +142,15 @@ impl Default for ShellFetcher {
 
 impl ResourceFetcher for ShellFetcher {
     fn fetch(&self, url: &str, dest: &Path) -> Result<(), RegressError> {
-        // Ensure parent directory exists
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| RegressError::io(parent, e))?;
-        }
-
-        let result = self
-            .try_curl(url, dest)
-            .or_else(|_| self.try_wget(url, dest))
-            .or_else(|_| self.try_powershell(url, dest));
-
-        match result {
-            Ok(()) => Ok(()),
-            Err(msg) => {
-                // Clean up partial download
-                let _ = std::fs::remove_file(dest);
-                Err(RegressError::Fetch {
+        write_atomic(dest, |tmp| {
+            self.try_curl(url, tmp)
+                .or_else(|_| self.try_wget(url, tmp))
+                .or_else(|_| self.try_powershell(url, tmp))
+                .map_err(|message| RegressError::Fetch {
                     url: url.to_string(),
-                    message: msg,
+                    message,
                 })
-            }
-        }
+        })
     }
 }
 
@@ -204,14 +193,11 @@ impl<F: ResourceFetcher> CachedFetcher<F> {
     /// Returns the path to the cached file.
     pub fn ensure(&self, url: &str, filename: &str) -> Result<PathBuf, RegressError> {
         let dest = self.cache_dir.join(filename);
-        if dest.exists() {
+        if dest.is_file() {
             return Ok(dest);
         }
 
-        std::fs::create_dir_all(&self.cache_dir)
-            .map_err(|e| RegressError::io(&self.cache_dir, e))?;
-
-        self.inner.fetch(url, &dest)?;
+        write_atomic(&dest, |tmp| self.inner.fetch(url, tmp))?;
         Ok(dest)
     }
 
@@ -231,10 +217,11 @@ impl<F: ResourceFetcher> CachedFetcher<F> {
     /// Remove a cached file if it exists.
     pub fn remove(&self, filename: &str) -> Result<(), RegressError> {
         let path = self.cache_dir.join(filename);
-        if path.exists() {
-            std::fs::remove_file(&path).map_err(|e| RegressError::io(&path, e))?;
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(RegressError::io(path, e)),
         }
-        Ok(())
     }
 }
 
@@ -268,12 +255,47 @@ mod tests {
     struct FailFetcher;
 
     impl ResourceFetcher for FailFetcher {
-        fn fetch(&self, url: &str, _dest: &Path) -> Result<(), RegressError> {
+        fn fetch(&self, url: &str, dest: &Path) -> Result<(), RegressError> {
+            std::fs::write(dest, b"partial").unwrap();
             Err(RegressError::Fetch {
                 url: url.to_string(),
                 message: "mock failure".to_string(),
             })
         }
+    }
+
+    #[test]
+    fn concurrent_cache_miss_never_exposes_a_partial_download() {
+        use std::sync::mpsc;
+
+        struct SlowFetcher(mpsc::Sender<mpsc::Sender<()>>);
+
+        impl ResourceFetcher for SlowFetcher {
+            fn fetch(&self, _: &str, dest: &Path) -> Result<(), RegressError> {
+                std::fs::write(dest, b"part").unwrap();
+                let (resume, wait) = mpsc::channel();
+                self.0.send(resume).unwrap();
+                wait.recv().unwrap();
+                std::fs::write(dest, b"complete").unwrap();
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ready, paused) = mpsc::channel();
+        let slow = CachedFetcher::with_fetcher(SlowFetcher(ready), dir.path());
+        let fast = CachedFetcher::with_fetcher(MockFetcher::new(b"complete"), dir.path());
+        std::thread::scope(|scope| {
+            let first = scope.spawn(move || slow.ensure("url", "ref.png").unwrap());
+            let resume = paused.recv().unwrap();
+            let path = fast.ensure("url", "ref.png").unwrap();
+            let observed = std::fs::read(&path).unwrap();
+            resume.send(()).unwrap();
+            assert_eq!(first.join().unwrap(), path);
+            assert_eq!(observed, b"complete");
+            assert_eq!(std::fs::read(path).unwrap(), b"complete");
+        });
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
     }
 
     #[test]
@@ -348,6 +370,7 @@ mod tests {
 
         // File should not exist after failed download.
         assert!(!dir.path().join("fail.txt").exists());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
     }
 
     #[test]
