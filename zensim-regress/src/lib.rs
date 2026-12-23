@@ -29,6 +29,7 @@
 
 /// CPU architecture detection and tag matching.
 pub mod arch;
+mod atomic_file;
 /// Checksum file management, hash comparison, and the primary `ChecksumManager` API.
 pub mod checksums;
 /// Amplified difference images and side-by-side comparison montages.

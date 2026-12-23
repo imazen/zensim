@@ -39,6 +39,7 @@ use std::sync::Arc;
 
 use zensim::{ImageSource, PixelFormat, RgbaSlice, Zensim, ZensimProfile};
 
+use crate::atomic_file::write_atomic;
 use crate::diff_image::{AnnotationText, MontageOptions};
 use crate::diff_summary::{format_diff_summary, format_tolerance_shorthand};
 use crate::error::RegressError;
@@ -1274,13 +1275,12 @@ impl ChecksumManager {
 
             if let Some(ref authoritative) = anchor_name {
                 // Hash mismatch — load reference and compare
-                let ref_path =
-                    self.find_reference_image(module, test_name, detail_name, Some(authoritative));
-                let (ref_rgba, rw, rh) = match ref_path.and_then(|p| {
-                    decode_reference_png(&p)
-                        .map_err(|e| eprintln!("Warning: failed to decode reference image: {e}"))
-                        .ok()
-                }) {
+                let (ref_rgba, rw, rh) = match self.load_reference_image(
+                    module,
+                    test_name,
+                    detail_name,
+                    authoritative,
+                ) {
                     Some(decoded) => decoded,
                     None => {
                         // No reference image — can't do pixel comparison
@@ -1525,6 +1525,50 @@ impl ChecksumManager {
 
     // ─── Reference image helpers ────────────────────────────────────────
 
+    /// Older versions could leave truncated PNGs in either location.
+    /// Retry once, even if the first decode used a freshly copied cache hit.
+    fn load_reference_image(
+        &self,
+        module: &str,
+        test_name: &str,
+        detail_name: &str,
+        authoritative: &str,
+    ) -> Option<(Vec<u8>, u32, u32)> {
+        let find = || self.find_reference_image(module, test_name, detail_name, authoritative);
+        let path = find()?;
+        match decode_reference_png(&path) {
+            Ok(image) => return Some(image),
+            // A transient open or read failure is not evidence of corruption.
+            Err(RegressError::Image {
+                source: image::ImageError::IoError(e),
+                ..
+            }) if !matches!(
+                e.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData
+            ) =>
+            {
+                eprintln!("Warning: failed to read {}: {e}", path.display());
+                return None;
+            }
+            Err(e) => eprintln!("Warning: failed to decode reference image: {e}"),
+        }
+
+        let remote = self.remote.as_ref()?;
+        if let Err(e) = std::fs::remove_file(&path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("Warning: failed to remove {}: {e}", path.display());
+            return None;
+        }
+        if let Err(e) = remote.evict_reference(authoritative) {
+            eprintln!("Warning: failed to evict cached reference: {e}");
+            return None;
+        }
+        decode_reference_png(&find()?)
+            .inspect_err(|e| eprintln!("Warning: failed to decode replacement reference: {e}"))
+            .ok()
+    }
+
     /// Try to find a reference image for a test.
     ///
     /// 1. Looks locally at `{checksums_dir}/images/{module}/{test}_{detail}.png`
@@ -1534,29 +1578,28 @@ impl ChecksumManager {
         module: &str,
         test_name: &str,
         detail_name: &str,
-        authoritative_name: Option<&str>,
+        authoritative_name: &str,
     ) -> Option<PathBuf> {
         let images_dir = self.checksums_dir.join("images").join(module);
         let flat_name = flat_test_name(test_name, detail_name);
         let local_path = images_dir.join(format!("{flat_name}.png"));
-        if local_path.exists() {
+        if local_path.is_file() {
             return Some(local_path);
         }
 
-        // Try remote download by authoritative petname
-        if let (Some(remote), Some(auth_name)) = (&self.remote, authoritative_name) {
-            match remote.download_reference(auth_name) {
-                Ok(Some(cached_path)) => {
-                    let _ = std::fs::create_dir_all(&images_dir);
-                    let _ = std::fs::copy(&cached_path, &local_path);
-                    return Some(local_path);
-                }
-                Ok(None) => {}
-                Err(e) => eprintln!("Warning: remote download failed: {e}"),
-            }
-        }
-
-        None
+        let cached = self
+            .remote
+            .as_ref()?
+            .download_reference(authoritative_name)
+            .inspect_err(|e| eprintln!("Warning: remote download failed: {e}"))
+            .ok()??;
+        write_atomic(&local_path, |tmp| {
+            std::fs::copy(&cached, tmp).map_err(|e| RegressError::io(&local_path, e))?;
+            Ok(())
+        })
+        .inspect_err(|e| eprintln!("Warning: failed to copy reference image: {e}"))
+        .ok()?;
+        Some(local_path)
     }
 
     /// Save a reference image for future comparisons.
@@ -1570,8 +1613,6 @@ impl ChecksumManager {
         height: u32,
     ) -> Result<PathBuf, RegressError> {
         let images_dir = self.checksums_dir.join("images").join(module);
-        std::fs::create_dir_all(&images_dir).map_err(|e| RegressError::io(&images_dir, e))?;
-
         let flat_name = flat_test_name(test_name, detail_name);
         let path = images_dir.join(format!("{flat_name}.png"));
 
@@ -1587,7 +1628,10 @@ impl ChecksumManager {
                 ),
             }
         })?;
-        img.save(&path).map_err(|e| RegressError::image(&path, e))?;
+        write_atomic(&path, |tmp| {
+            img.save_with_format(tmp, image::ImageFormat::Png)
+                .map_err(|e| RegressError::image(&path, e))
+        })?;
         Ok(path)
     }
 
@@ -2282,6 +2326,101 @@ tolerance d:0 s:100
     }
 
     // ─── ChecksumManager ─────────────────────────────────────────────
+
+    #[test]
+    fn save_reference_replaces_the_file_without_mutating_old_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = ChecksumManager::with_modes(dir.path(), false);
+        let path = mgr
+            .save_reference_image("trim", "test", "", &[1; 16], 2, 2)
+            .unwrap();
+        let old = dir.path().join("old.png");
+        std::fs::hard_link(&path, &old).unwrap();
+        mgr.save_reference_image("trim", "test", "", &[2; 16], 2, 2)
+            .unwrap();
+        assert_eq!(decode_reference_png(&old).unwrap(), (vec![1; 16], 2, 2));
+        assert_eq!(decode_reference_png(&path).unwrap(), (vec![2; 16], 2, 2));
+        assert_eq!(path.parent().unwrap().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_reference_copy_does_not_return_a_path_or_leave_a_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::write(cache.join("ref.png"), b"cached").unwrap();
+        let mgr = ChecksumManager::with_modes(dir.path(), false)
+            .with_remote_storage(ReferenceStorage::new("unused", None, false, cache));
+        let images = dir.path().join("images/trim");
+        // A directory at the destination forces rename to fail on every platform.
+        std::fs::create_dir_all(images.join("test.png")).unwrap();
+        assert!(
+            mgr.find_reference_image("trim", "test", "", "ref")
+                .is_none()
+        );
+        assert_eq!(images.read_dir().unwrap().count(), 1);
+        assert!(images.join("test.png").is_dir());
+    }
+
+    #[test]
+    fn corrupt_reference_is_refetched_and_compared() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cache = root.join("custom-cache");
+        let name = "sunny-crab-a4839:sea";
+        let filename = ReferenceStorage::remote_filename(name);
+        let pixels = vec![[30, 40, 50, 255]; 64 * 64];
+        let actual = RgbaSlice::new(&pixels, 64, 64);
+        let mgr = ChecksumManager::with_modes(root, false);
+        let path = mgr
+            .save_reference_image("trim", "test", "pad", pixels.as_flattened(), 64, 64)
+            .unwrap();
+        let png = std::fs::read(&path).unwrap();
+        std::fs::write(root.join(&filename), &png).unwrap();
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::write(cache.join(&filename), &png[..24]).unwrap();
+        std::fs::write(&path, &png[..24]).unwrap();
+        std::fs::write(
+            mgr.module_path("trim"),
+            format!("## test pad\n= {name}  x86_64  @abc1234  verified\n"),
+        )
+        .unwrap();
+
+        // With no remote configured, leave local files alone.
+        assert!(
+            mgr.load_reference_image("trim", "test", "pad", name)
+                .is_none()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), &png[..24]);
+
+        // Exercise the shell backend without a network connection.
+        let base = root
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replace(' ', "%20");
+        let url = format!("file:///{}", base.trim_start_matches('/'));
+        let mgr = mgr.with_remote_storage(ReferenceStorage::new(url, None, false, &cache));
+        let check = || {
+            mgr.check_hash_with_image("trim", "test", "pad", "sea:1111111111111111", &actual, None)
+                .unwrap()
+        };
+        let result = check();
+        assert!(
+            matches!(result, CheckResult::WithinTolerance { .. }),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read(cache.join(&filename)).unwrap(), png);
+        assert_eq!(std::fs::read(&path).unwrap(), png);
+        assert_eq!(cache.read_dir().unwrap().count(), 1);
+        assert_eq!(path.parent().unwrap().read_dir().unwrap().count(), 1);
+
+        // A corrupt cache hit and a bad replacement must still fail comparison.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(cache.join(&filename), &png[..24]).unwrap();
+        std::fs::write(root.join(filename), &png[..32]).unwrap();
+        assert!(matches!(check(), CheckResult::Failed { report: None, .. }));
+        assert_eq!(std::fs::read(&path).unwrap(), &png[..32]);
+    }
 
     #[test]
     fn manager_no_baseline_no_auto() {
