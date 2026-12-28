@@ -13,6 +13,8 @@
 
 use crate::progress::Stages;
 mod kernels;
+#[cfg(feature = "zenpsy")]
+pub(crate) mod patch;
 
 use core::ops::Range;
 use how_far::{Complete, Paced, PhaseSpec, Pulse, Total};
@@ -80,14 +82,14 @@ impl RowTotals {
 }
 
 #[derive(Clone, Copy, Default)]
-struct StripAcc {
-    groups: [[RowTotals; 3]; 4],
-    src_xyb_sum: [f64; 3],
-    dst_xyb_sum: [f64; 3],
+pub(super) struct StripAcc {
+    pub(super) groups: [[RowTotals; 3]; 4],
+    pub(super) src_xyb_sum: [f64; 3],
+    pub(super) dst_xyb_sum: [f64; 3],
 }
 
 impl StripAcc {
-    fn merge(&mut self, other: &Self) {
+    pub(super) fn merge(&mut self, other: &Self) {
         for s in 0..4 {
             for c in 0..3 {
                 self.groups[s][c].merge(&other.groups[s][c]);
@@ -101,9 +103,9 @@ impl StripAcc {
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-struct Geometry {
-    width: usize,
-    height: usize,
+pub(super) struct Geometry {
+    pub(super) width: usize,
+    pub(super) height: usize,
 }
 
 impl Geometry {
@@ -143,7 +145,7 @@ fn strip_ranges(width: usize, height: usize) -> Vec<Range<usize>> {
 }
 
 #[inline(always)]
-fn reflect_101(i: isize, len: usize) -> usize {
+pub(super) fn reflect_101(i: isize, len: usize) -> usize {
     if len <= 1 {
         return 0;
     }
@@ -153,7 +155,7 @@ fn reflect_101(i: isize, len: usize) -> usize {
 }
 
 #[inline(always)]
-fn y_tap(y: isize, height: usize) -> usize {
+pub(super) fn y_tap(y: isize, height: usize) -> usize {
     if (y as usize) < height {
         y as usize
     } else {
@@ -161,7 +163,7 @@ fn y_tap(y: isize, height: usize) -> usize {
     }
 }
 
-fn mirror_plane(plane: &mut [f32], width: usize) {
+pub(super) fn mirror_plane(plane: &mut [f32], width: usize) {
     let right_end = RADIUS + width + 2 * RADIUS;
     if width > RADIUS {
         for k in 0..RADIUS {
@@ -193,7 +195,7 @@ fn planes<const N: usize>(len: usize) -> [Vec<f32>; N] {
 // Input row adapters (`ImageSource` SDR, `LinearPlanar`, `Hdr`)
 // ---------------------------------------------------------------------------
 
-enum RowFeed<'a, S: ImageSource> {
+pub(super) enum RowFeed<'a, S: ImageSource> {
     Sdr(&'a S),
     LinearPlanar {
         planes: [&'a [f32]; 3],
@@ -235,7 +237,7 @@ impl<'a, S: ImageSource> RowFeed<'a, S> {
     }
 }
 
-fn native_feed<S: ImageSource>(src: &S) -> RowFeed<'_, S> {
+pub(super) fn native_feed<S: ImageSource>(src: &S) -> RowFeed<'_, S> {
     match src.hdr_encoding() {
         Some(encoding) => RowFeed::Hdr {
             src,
@@ -247,7 +249,7 @@ fn native_feed<S: ImageSource>(src: &S) -> RowFeed<'_, S> {
 }
 
 #[derive(Default)]
-struct RowConvertScratch {
+pub(super) struct RowConvertScratch {
     rgb8: Vec<[u8; 3]>,
     lin: Vec<[f32; 3]>,
 }
@@ -530,7 +532,7 @@ fn pack_288_cold(acc: &StripAcc, g: &[Geometry; 4]) -> Vec<f64> {
     out
 }
 
-fn pack_288_warm_into(
+pub(super) fn pack_288_warm_into(
     acc: &StripAcc,
     g: &[Geometry; 4],
     scale_frag: &[[f64; 3]; 4],
@@ -1517,69 +1519,109 @@ fn prepare_warm_impl<K: Moments2Kernels, S: ImageSource>(
 
 /// Borrowed parent context: no cloned planes or reference recomputation.
 #[derive(Clone, Copy)]
-struct YView<'a> {
+pub(super) struct YView<'a> {
     cache: &'a CachedYScale,
     x: usize,
     y: usize,
-    geometry: Geometry,
+    pub(super) geometry: Geometry,
 }
+#[cfg(feature = "zenpsy")]
+pub(super) struct RefHaloParts<'a> {
+    pub(super) pixels: &'a [f32],
+    pub(super) pixel_stride: usize,
+    pub(super) mean_a: &'a [f32],
+    pub(super) sa: &'a [f32],
+    pub(super) padded: usize,
+    pub(super) x_off: usize,
+    pub(super) y_off: usize,
+    pub(super) parent_h: usize,
+}
+
 impl YView<'_> {
-    fn pixel_neighbor(&self, y: usize, delta: isize) -> &[f32] {
+    #[cfg(feature = "zenpsy")]
+    pub(super) fn raw_halo_parts(&self) -> RefHaloParts<'_> {
+        RefHaloParts {
+            pixels: &self.cache.pixels,
+            pixel_stride: self.cache.pixel_stride,
+            mean_a: &self.cache.mean_a,
+            sa: &self.cache.sa_proxy,
+            padded: self.cache.padded,
+            x_off: self.x,
+            y_off: self.y,
+            parent_h: self.cache.geometry.height,
+        }
+    }
+    pub(super) fn pixel_neighbor(&self, y: usize, delta: isize) -> &[f32] {
         let parent_y = y_tap((self.y + y) as isize + delta, self.cache.geometry.height);
         &self.cache.pixel_row(parent_y)[self.x..]
     }
-    fn pixel_row(&self, y: usize) -> &[f32] {
+    pub(super) fn pixel_row(&self, y: usize) -> &[f32] {
         &self.cache.pixel_row(y + self.y)[self.x..]
     }
-    fn mean_row(&self, y: usize) -> &[f32] {
+    pub(super) fn mean_row(&self, y: usize) -> &[f32] {
         &self.cache.mean_row(y + self.y)[self.x..]
     }
-    fn sa_row(&self, y: usize) -> &[f32] {
+    pub(super) fn sa_row(&self, y: usize) -> &[f32] {
         &self.cache.sa_row(y + self.y)[self.x..]
     }
 }
 #[derive(Clone, Copy)]
-struct SubView<'a> {
+pub(super) struct SubView<'a> {
     cache: &'a CachedSubScale2M,
     x: usize,
     y: usize,
 }
 impl SubView<'_> {
-    fn pixel_neighbor(&self, c: usize, y: usize, delta: isize) -> &[f32] {
+    #[cfg(feature = "zenpsy")]
+    pub(super) fn raw_halo_parts(&self, c: usize) -> RefHaloParts<'_> {
+        RefHaloParts {
+            pixels: &self.cache.pixels[c],
+            pixel_stride: self.cache.pixel_stride,
+            mean_a: &self.cache.mean_a[c],
+            sa: &self.cache.sa_proxy[c],
+            padded: self.cache.padded,
+            x_off: self.x,
+            y_off: self.y,
+            parent_h: self.cache.geometry.height,
+        }
+    }
+    pub(super) fn pixel_neighbor(&self, c: usize, y: usize, delta: isize) -> &[f32] {
         let parent_y = y_tap((self.y + y) as isize + delta, self.cache.geometry.height);
         &self.cache.pixel_row(c, parent_y)[self.x..]
     }
-    fn pixel_row(&self, c: usize, y: usize) -> &[f32] {
+    pub(super) fn pixel_row(&self, c: usize, y: usize) -> &[f32] {
         &self.cache.pixel_row(c, y + self.y)[self.x..]
     }
-    fn mean_row(&self, c: usize, y: usize) -> &[f32] {
+    pub(super) fn mean_row(&self, c: usize, y: usize) -> &[f32] {
         &self.cache.mean_row(c, y + self.y)[self.x..]
     }
-    fn sa_row(&self, c: usize, y: usize) -> &[f32] {
+    pub(super) fn sa_row(&self, c: usize, y: usize) -> &[f32] {
         &self.cache.sa_row(c, y + self.y)[self.x..]
     }
 }
-struct HaarView<'a> {
-    stride: usize,
-    ha: [&'a [f32]; 2],
-    va: [&'a [f32]; 2],
-    da: [&'a [f32]; 2],
-    ymask: &'a [f32],
+#[derive(Clone, Copy)]
+pub(super) struct HaarView<'a> {
+    pub(super) stride: usize,
+    pub(super) ha: [&'a [f32]; 2],
+    pub(super) va: [&'a [f32]; 2],
+    pub(super) da: [&'a [f32]; 2],
+    pub(super) ymask: &'a [f32],
 }
+#[derive(Clone, Copy)]
 pub(crate) struct WarmRefView<'a> {
-    geometry: [Geometry; 4],
-    y_scales: [YView<'a>; 2],
-    subs: [SubView<'a>; 2],
-    haar: [HaarView<'a>; 2],
-    scale_fragility: [[f64; 3]; 4],
-    ref_xyb_sums: [f64; 3],
-    encoding: Option<HdrEncoding>,
+    pub(super) geometry: [Geometry; 4],
+    pub(super) y_scales: [YView<'a>; 2],
+    pub(super) subs: [SubView<'a>; 2],
+    pub(super) haar: [HaarView<'a>; 2],
+    pub(super) scale_fragility: [[f64; 3]; 4],
+    pub(super) ref_xyb_sums: [f64; 3],
+    pub(super) encoding: Option<HdrEncoding>,
 }
 impl WarmRefMoments2 {
     pub(crate) fn encoding(&self) -> Option<HdrEncoding> {
         self.encoding
     }
-    fn view(&self) -> WarmRefView<'_> {
+    pub(crate) fn view(&self) -> WarmRefView<'_> {
         self.slice(0, 0, self.geometry[0].width, self.geometry[0].height)
     }
     /// Origins preserve all four dyadic phases. Extents must preserve the final

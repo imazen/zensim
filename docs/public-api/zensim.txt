@@ -260,6 +260,19 @@ pub type zensim::zenpsy::ZenpsyMetric::Prepared = zensim::zenpsy::ZenpsyReferenc
 pub fn zensim::zenpsy::ZenpsyMetric::plan_prepare(&self, &zenpsy_api::resource::ResourceQuery<'_>) -> zenpsy_api::error::MetricResult<zenpsy_api::resource::ResourcePlan>
 pub fn zensim::zenpsy::ZenpsyMetric::reference_memory(&self, u32, u32) -> core::option::Option<zenpsy_api::metric::ReferenceMemory>
 pub fn zensim::zenpsy::ZenpsyMetric::warm_reference(&self, &zenpsy_api::frame::FrameView<'_>, zenpsy_api::metric::EvalOpts<'_>) -> zenpsy_api::error::MetricResult<Self::Prepared>
+pub struct zensim::zenpsy::ZenpsyPatchSession<'a>
+impl zenpsy_api::patch::PatchSession for zensim::zenpsy::ZenpsyPatchSession<'_>
+pub type zensim::zenpsy::ZenpsyPatchSession<'_>::Output = zensim::zenpsy::ZenpsyEvaluation
+pub fn zensim::zenpsy::ZenpsyPatchSession<'_>::apply_patch(&mut self, zenpixels::layout::PixelRect, &zenpsy_api::frame::FrameView<'_>, zenpsy_api::metric::EvalOpts<'_>) -> zenpsy_api::error::MetricResult<Self::Output>
+pub fn zensim::zenpsy::ZenpsyPatchSession<'_>::is_deterministic(&self) -> bool
+pub fn zensim::zenpsy::ZenpsyPatchSession<'_>::plan_patch(&self, zenpixels::layout::PixelRect, &zenpsy_api::resource::ResourceQuery<'_>) -> zenpsy_api::error::MetricResult<zenpsy_api::resource::ResourcePlan>
+pub fn zensim::zenpsy::ZenpsyPatchSession<'_>::probe_patch(&mut self, zenpixels::layout::PixelRect, &zenpsy_api::frame::FrameView<'_>, zenpsy_api::metric::EvalOpts<'_>) -> zenpsy_api::error::MetricResult<Self::Output>
+pub fn zensim::zenpsy::ZenpsyPatchSession<'_>::release_scratch(&mut self)
+pub fn zensim::zenpsy::ZenpsyPatchSession<'_>::reset_candidate(&mut self, &zenpsy_api::frame::FrameView<'_>, zenpsy_api::metric::EvalOpts<'_>) -> zenpsy_api::error::MetricResult<Self::Output>
+pub fn zensim::zenpsy::ZenpsyPatchSession<'_>::try_patch(&mut self, zenpixels::layout::PixelRect, &zenpsy_api::frame::FrameView<'_>, zenpsy_api::metric::EvalOpts<'_>, &mut dyn core::ops::function::FnMut(&zenpsy_api::eval::EvaluationRef<'_>) -> zenpsy_api::error::MetricResult<zenpsy_api::patch::PatchDecision>) -> zenpsy_api::error::MetricResult<zenpsy_api::patch::PatchDecision>
+pub fn zensim::zenpsy::ZenpsyPatchSession<'_>::with_apply_patch(&mut self, zenpixels::layout::PixelRect, &zenpsy_api::frame::FrameView<'_>, zenpsy_api::metric::EvalOpts<'_>, &mut dyn core::ops::function::FnMut(&zenpsy_api::eval::EvaluationRef<'_>) -> zenpsy_api::error::MetricResult<()>) -> zenpsy_api::error::MetricResult<()>
+pub fn zensim::zenpsy::ZenpsyPatchSession<'_>::with_current(&self, &mut dyn core::ops::function::FnMut(&zenpsy_api::eval::EvaluationRef<'_>) -> zenpsy_api::error::MetricResult<()>) -> zenpsy_api::error::MetricResult<()>
+pub fn zensim::zenpsy::ZenpsyPatchSession<'_>::with_probe_patch(&mut self, zenpixels::layout::PixelRect, &zenpsy_api::frame::FrameView<'_>, zenpsy_api::metric::EvalOpts<'_>, &mut dyn core::ops::function::FnMut(&zenpsy_api::eval::EvaluationRef<'_>) -> zenpsy_api::error::MetricResult<()>) -> zenpsy_api::error::MetricResult<()>
 pub struct zensim::zenpsy::ZenpsyReference
 impl zensim::zenpsy::ZenpsyReference
 pub fn zensim::zenpsy::ZenpsyReference::persistent_bytes(&self) -> u64
@@ -277,6 +290,12 @@ pub fn zensim::zenpsy::ZenpsyReference::plan_eval(&self, &zenpsy_api::resource::
 pub fn zensim::zenpsy::ZenpsyReference::release_scratch(&mut self)
 pub fn zensim::zenpsy::ZenpsyReference::score_specs(&self) -> &[zenpsy_api::eval::ScoreSpec]
 pub fn zensim::zenpsy::ZenpsyReference::with_evaluation(&mut self, &zenpsy_api::frame::FrameView<'_>, zenpsy_api::metric::EvalOpts<'_>, &mut dyn core::ops::function::FnMut(&zenpsy_api::eval::EvaluationRef<'_>) -> zenpsy_api::error::MetricResult<()>) -> zenpsy_api::error::MetricResult<()>
+impl zenpsy_api::patch::PreparePatchSession for zensim::zenpsy::ZenpsyReference
+pub type zensim::zenpsy::ZenpsyReference::Session<'a> = zensim::zenpsy::ZenpsyPatchSession<'a>
+pub fn zensim::zenpsy::ZenpsyReference::patch_halo_pixels(&self) -> core::option::Option<u32>
+pub fn zensim::zenpsy::ZenpsyReference::patch_session_memory(&self) -> core::option::Option<zenpsy_api::metric::ReferenceMemory>
+pub fn zensim::zenpsy::ZenpsyReference::plan_patch_session(&self, &zenpsy_api::resource::ResourceQuery<'_>) -> zenpsy_api::error::MetricResult<zenpsy_api::resource::ResourcePlan>
+pub fn zensim::zenpsy::ZenpsyReference::warm_patch_session<'a>(&'a self, &zenpsy_api::frame::FrameView<'_>, zenpsy_api::metric::EvalOpts<'_>) -> zenpsy_api::error::MetricResult<Self::Session>
 pub struct zensim::zenpsy::ZenpsyRegion<'a>
 impl zenpsy_api::metric::WarmReference for zensim::zenpsy::ZenpsyRegion<'_>
 pub type zensim::zenpsy::ZenpsyRegion<'_>::Output = zensim::zenpsy::ZenpsyEvaluation
@@ -287,6 +306,12 @@ pub fn zensim::zenpsy::ZenpsyRegion<'_>::plan_eval(&self, &zenpsy_api::resource:
 pub fn zensim::zenpsy::ZenpsyRegion<'_>::release_scratch(&mut self)
 pub fn zensim::zenpsy::ZenpsyRegion<'_>::score_specs(&self) -> &[zenpsy_api::eval::ScoreSpec]
 pub fn zensim::zenpsy::ZenpsyRegion<'_>::with_evaluation(&mut self, &zenpsy_api::frame::FrameView<'_>, zenpsy_api::metric::EvalOpts<'_>, &mut dyn core::ops::function::FnMut(&zenpsy_api::eval::EvaluationRef<'_>) -> zenpsy_api::error::MetricResult<()>) -> zenpsy_api::error::MetricResult<()>
+impl zenpsy_api::patch::PreparePatchSession for zensim::zenpsy::ZenpsyRegion<'_>
+pub type zensim::zenpsy::ZenpsyRegion<'_>::Session<'a> where Self: 'a = zensim::zenpsy::ZenpsyPatchSession<'a>
+pub fn zensim::zenpsy::ZenpsyRegion<'_>::patch_halo_pixels(&self) -> core::option::Option<u32>
+pub fn zensim::zenpsy::ZenpsyRegion<'_>::patch_session_memory(&self) -> core::option::Option<zenpsy_api::metric::ReferenceMemory>
+pub fn zensim::zenpsy::ZenpsyRegion<'_>::plan_patch_session(&self, &zenpsy_api::resource::ResourceQuery<'_>) -> zenpsy_api::error::MetricResult<zenpsy_api::resource::ResourcePlan>
+pub fn zensim::zenpsy::ZenpsyRegion<'_>::warm_patch_session<'a>(&'a self, &zenpsy_api::frame::FrameView<'_>, zenpsy_api::metric::EvalOpts<'_>) -> zenpsy_api::error::MetricResult<Self::Session>
 pub const zensim::zenpsy::MAP_KEY: &str
 pub const zensim::zenpsy::SCORE_KEY: &str
 pub enum zensim::AlphaMode

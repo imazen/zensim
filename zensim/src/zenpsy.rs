@@ -195,12 +195,164 @@ impl Evaluation for BorrowedEvaluation<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PackedKind {
+    /// Zero-copy `row_bytes` (`Srgb8Rgb`, `Srgb8Rgba`, `Srgb8Bgra`, `Srgb16Rgba`).
+    NativeBytes(PixelFormat),
+    /// `read_f32_rgb_row` decodes `RGB16` sRGB via `crate::color::srgb_u16_to_linear`.
+    Rgb16Srgb,
+    /// `read_f32_rgb_row` decodes `RGBF32` sRGB via `linear_srgb::precise::srgb_to_linear`.
+    RgbF32Srgb,
+    /// `read_f32_rgb_row` reads packed `RGBF32` directly (Linear/PQ/HLG).
+    RgbF32Direct,
+    /// `read_f32_rgb_row` normalizes u8 `[0, 1]` PQ/HLG code values (`RGB8`).
+    Rgb8Hdr,
+    /// `read_f32_rgb_row` normalizes u8 `[0, 1]` PQ/HLG code values (`RGBA8`/`RGBX8`).
+    Rgba8Hdr,
+    /// `read_f32_rgb_row` normalizes u8 `[0, 1]` PQ/HLG code values (`BGRA8`/`BGRX8`).
+    Bgra8Hdr,
+    /// `read_f32_rgb_row` normalizes u16 `[0, 1]` PQ/HLG code values (`RGB16`).
+    Rgb16Hdr,
+}
+
+fn classify_color_and_primaries(
+    color: &zp::ColorSpace,
+) -> MetricResult<(
+    zp::Transfer,
+    zp::AlphaMode,
+    Option<zp::DiffuseWhite>,
+    ColorPrimaries,
+)> {
+    let zp::ColorSpace::Rgb {
+        primaries,
+        transfer,
+        range,
+        alpha,
+        diffuse_white,
+        ..
+    } = color
+    else {
+        return Err(error(ErrorKind::UnsupportedInput));
+    };
+    if *range != zp::SignalRange::Full {
+        return Err(error(ErrorKind::UnsupportedInput));
+    }
+    let primaries = match primaries {
+        zp::Primaries::Bt709 => ColorPrimaries::Srgb,
+        zp::Primaries::DisplayP3 => ColorPrimaries::DisplayP3,
+        zp::Primaries::Bt2020 => ColorPrimaries::Bt2020,
+        _ => return Err(error(ErrorKind::UnsupportedInput)),
+    };
+    Ok((*transfer, *alpha, *diffuse_white, primaries))
+}
+
+fn classify_packed(
+    format: &zp::PixelFormat,
+    hdr: Option<HdrEncoding>,
+) -> MetricResult<(PackedKind, ColorPrimaries)> {
+    let (transfer, alpha, diffuse_white, primaries) = classify_color_and_primaries(format.color())?;
+    let layout = format.layout();
+    let alpha_ok = match layout {
+        zp::SampleLayout::RGB8 | zp::SampleLayout::RGB16 | zp::SampleLayout::RGBF32 => {
+            alpha == zp::AlphaMode::None
+        }
+        zp::SampleLayout::RGBA8 | zp::SampleLayout::BGRA8 | zp::SampleLayout::RGBA16 => {
+            alpha == zp::AlphaMode::Opaque
+        }
+        zp::SampleLayout::RGBX8 | zp::SampleLayout::BGRX8 => matches!(
+            alpha,
+            zp::AlphaMode::Undefined | zp::AlphaMode::Opaque | zp::AlphaMode::None
+        ),
+        _ => return Err(error(ErrorKind::UnsupportedInput)),
+    };
+    if !alpha_ok {
+        return Err(error(ErrorKind::UnsupportedInput));
+    }
+    let kind = match hdr {
+        None => {
+            if diffuse_white.is_some() {
+                return Err(error(ErrorKind::UnsupportedInput));
+            }
+            match (layout, transfer) {
+                (zp::SampleLayout::RGB8, zp::Transfer::Srgb) => {
+                    PackedKind::NativeBytes(PixelFormat::Srgb8Rgb)
+                }
+                (zp::SampleLayout::RGBA8 | zp::SampleLayout::RGBX8, zp::Transfer::Srgb) => {
+                    PackedKind::NativeBytes(PixelFormat::Srgb8Rgba)
+                }
+                (zp::SampleLayout::BGRA8 | zp::SampleLayout::BGRX8, zp::Transfer::Srgb) => {
+                    PackedKind::NativeBytes(PixelFormat::Srgb8Bgra)
+                }
+                (zp::SampleLayout::RGBA16, zp::Transfer::Srgb) => {
+                    PackedKind::NativeBytes(PixelFormat::Srgb16Rgba)
+                }
+                (zp::SampleLayout::RGB16, zp::Transfer::Srgb) => PackedKind::Rgb16Srgb,
+                (zp::SampleLayout::RGBF32, zp::Transfer::Srgb) => PackedKind::RgbF32Srgb,
+                (zp::SampleLayout::RGBF32, zp::Transfer::Linear) => PackedKind::RgbF32Direct,
+                _ => return Err(error(ErrorKind::UnsupportedInput)),
+            }
+        }
+        Some(HdrEncoding::Linear) => {
+            if diffuse_white.is_some()
+                || layout != zp::SampleLayout::RGBF32
+                || transfer != zp::Transfer::Linear
+            {
+                return Err(error(ErrorKind::UnsupportedInput));
+            }
+            PackedKind::RgbF32Direct
+        }
+        Some(HdrEncoding::Pq { .. }) | Some(HdrEncoding::Hlg { .. }) => {
+            let transfer_ok = match hdr {
+                Some(HdrEncoding::Pq { .. }) => transfer == zp::Transfer::Pq,
+                Some(HdrEncoding::Hlg { .. }) => {
+                    matches!(transfer, zp::Transfer::Hlg(zp::HlgMode::Scene))
+                }
+                _ => unreachable!(),
+            };
+            if !transfer_ok {
+                return Err(error(ErrorKind::UnsupportedInput));
+            }
+            match layout {
+                zp::SampleLayout::RGB8 => PackedKind::Rgb8Hdr,
+                zp::SampleLayout::RGBA8 | zp::SampleLayout::RGBX8 => PackedKind::Rgba8Hdr,
+                zp::SampleLayout::BGRA8 | zp::SampleLayout::BGRX8 => PackedKind::Bgra8Hdr,
+                zp::SampleLayout::RGB16 => PackedKind::Rgb16Hdr,
+                zp::SampleLayout::RGBA16 => PackedKind::NativeBytes(PixelFormat::Srgb16Rgba),
+                zp::SampleLayout::RGBF32 => PackedKind::RgbF32Direct,
+                _ => return Err(error(ErrorKind::UnsupportedInput)),
+            }
+        }
+    };
+    Ok((kind, primaries))
+}
+
+fn classify_planar_color(
+    color: &zp::ColorSpace,
+    hdr: Option<HdrEncoding>,
+) -> MetricResult<ColorPrimaries> {
+    let (transfer, alpha, diffuse_white, primaries) = classify_color_and_primaries(color)?;
+    if alpha != zp::AlphaMode::None {
+        return Err(error(ErrorKind::UnsupportedInput));
+    }
+    let agrees = match hdr {
+        None | Some(HdrEncoding::Linear) => {
+            transfer == zp::Transfer::Linear && diffuse_white.is_none()
+        }
+        Some(HdrEncoding::Pq { .. }) => transfer == zp::Transfer::Pq,
+        Some(HdrEncoding::Hlg { .. }) => matches!(transfer, zp::Transfer::Hlg(zp::HlgMode::Scene)),
+    };
+    if !agrees {
+        return Err(error(ErrorKind::UnsupportedInput));
+    }
+    Ok(primaries)
+}
+
 /// Borrowed packed/planar interpretation; only a single row may be assembled.
 struct Source<'a, 'p> {
     frame: &'a FrameView<'p>,
     primaries: ColorPrimaries,
     hdr: Option<HdrEncoding>,
-    srgb: bool,
+    packed: Option<PackedKind>,
 }
 impl<'a, 'p> Source<'a, 'p> {
     fn new(
@@ -219,17 +371,16 @@ impl<'a, 'p> Source<'a, 'p> {
         {
             return Err(error(ErrorKind::Resource));
         }
-        let color = match frame {
+        if hdr.is_none() && !frame.hdr().is_empty() {
+            return Err(error(ErrorKind::UnsupportedInput));
+        }
+        let (packed, primaries) = match frame {
             FrameView::Packed(p) => {
                 if !p.orientation().is_identity() {
                     return Err(error(ErrorKind::UnsupportedInput));
                 }
-                if p.format().layout() != zp::SampleLayout::RGB8
-                    && p.format().layout() != zp::SampleLayout::RGBF32
-                {
-                    return Err(error(ErrorKind::UnsupportedInput));
-                }
-                p.format().color()
+                let (kind, prim) = classify_packed(p.format(), hdr)?;
+                (Some(kind), prim)
             }
             FrameView::Planar(p) => {
                 if !p.orientation().is_identity()
@@ -254,57 +405,18 @@ impl<'a, 'p> Source<'a, 'p> {
                         return Err(error(ErrorKind::UnsupportedInput));
                     }
                 }
-                p.color()
-                    .ok_or_else(|| error(ErrorKind::UnsupportedInput))?
+                let c = p
+                    .color()
+                    .ok_or_else(|| error(ErrorKind::UnsupportedInput))?;
+                (None, classify_planar_color(c, hdr)?)
             }
             _ => return Err(error(ErrorKind::UnsupportedInput)),
         };
-        let zp::ColorSpace::Rgb {
-            primaries,
-            transfer,
-            range,
-            alpha,
-            diffuse_white,
-            ..
-        } = color
-        else {
-            return Err(error(ErrorKind::UnsupportedInput));
-        };
-        if *range != zp::SignalRange::Full || *alpha != zp::AlphaMode::None {
-            return Err(error(ErrorKind::UnsupportedInput));
-        }
-        let primaries = match primaries {
-            zp::Primaries::Bt709 => ColorPrimaries::Srgb,
-            zp::Primaries::DisplayP3 => ColorPrimaries::DisplayP3,
-            zp::Primaries::Bt2020 => ColorPrimaries::Bt2020,
-            _ => return Err(error(ErrorKind::UnsupportedInput)),
-        };
-        let srgb =
-            matches!(frame,FrameView::Packed(p) if p.format().layout()==zp::SampleLayout::RGB8);
-        let agrees = match hdr {
-            None => {
-                if srgb {
-                    *transfer == zp::Transfer::Srgb && diffuse_white.is_none()
-                } else {
-                    *transfer == zp::Transfer::Linear && diffuse_white.is_none()
-                }
-            }
-            Some(HdrEncoding::Linear) => {
-                !srgb && *transfer == zp::Transfer::Linear && diffuse_white.is_none()
-            }
-            Some(HdrEncoding::Pq { .. }) => !srgb && *transfer == zp::Transfer::Pq,
-            Some(HdrEncoding::Hlg { .. }) => {
-                !srgb && matches!(transfer, zp::Transfer::Hlg(zp::HlgMode::Scene))
-            }
-        };
-        if !agrees {
-            return Err(error(ErrorKind::UnsupportedInput));
-        }
         let source = Self {
             frame,
             primaries,
             hdr,
-            srgb,
+            packed,
         };
         if let Some(enc) = hdr {
             crate::feature_v2::validate_hdr_pair(
@@ -318,7 +430,12 @@ impl<'a, 'p> Source<'a, 'p> {
             )
             .map_err(native)?;
         }
-        if !srgb {
+        let is_f32 = packed.is_none()
+            || matches!(
+                packed,
+                Some(PackedKind::RgbF32Srgb | PackedKind::RgbF32Direct)
+            );
+        if is_f32 {
             // Reject invalid active samples without allocating; padding is not read.
             match frame {
                 FrameView::Packed(p) => {
@@ -388,10 +505,9 @@ impl ImageSource for Source<'_, '_> {
         self.frame.size().1 as usize
     }
     fn pixel_format(&self) -> PixelFormat {
-        if self.srgb {
-            PixelFormat::Srgb8Rgb
-        } else {
-            PixelFormat::LinearF32Rgba
+        match self.packed {
+            Some(PackedKind::NativeBytes(fmt)) => fmt,
+            _ => PixelFormat::LinearF32Rgba,
         }
     }
     fn alpha_mode(&self) -> AlphaMode {
@@ -404,8 +520,8 @@ impl ImageSource for Source<'_, '_> {
         self.hdr
     }
     fn row_bytes(&self, y: usize) -> &[u8] {
-        match self.frame {
-            FrameView::Packed(p) if self.srgb => p.row(y as u32),
+        match (self.frame, self.packed) {
+            (FrameView::Packed(p), Some(PackedKind::NativeBytes(_))) => p.row(y as u32),
             _ => &[],
         }
     }
@@ -420,23 +536,74 @@ impl ImageSource for Source<'_, '_> {
         ])
     }
     fn read_f32_rgb_row(&self, y: usize, out: &mut [[f32; 3]]) -> bool {
-        if self.srgb {
-            return false;
-        }
-        match self.frame {
-            FrameView::Packed(p) => {
-                for (pixel, bytes) in out[..self.width()]
-                    .iter_mut()
-                    .zip(p.row(y as u32).as_chunks::<12>().0)
-                {
+        let w = self.width();
+        match (self.frame, self.packed) {
+            (_, Some(PackedKind::NativeBytes(_))) => return false,
+            (FrameView::Packed(p), Some(PackedKind::Rgb16Srgb)) => {
+                for (pixel, bytes) in out[..w].iter_mut().zip(p.row(y as u32).as_chunks::<6>().0) {
+                    *pixel = core::array::from_fn(|c| {
+                        crate::color::srgb_u16_to_linear(u16::from_ne_bytes([
+                            bytes[c * 2],
+                            bytes[c * 2 + 1],
+                        ]))
+                    });
+                }
+            }
+            (FrameView::Packed(p), Some(PackedKind::RgbF32Srgb)) => {
+                for (pixel, bytes) in out[..w].iter_mut().zip(p.row(y as u32).as_chunks::<12>().0) {
+                    *pixel = core::array::from_fn(|c| {
+                        linear_srgb::precise::srgb_to_linear(
+                            f32::from_ne_bytes(bytes[c * 4..c * 4 + 4].try_into().unwrap())
+                                .clamp(0.0, 1.0),
+                        )
+                    });
+                }
+            }
+            (FrameView::Packed(p), Some(PackedKind::RgbF32Direct)) => {
+                for (pixel, bytes) in out[..w].iter_mut().zip(p.row(y as u32).as_chunks::<12>().0) {
                     *pixel = core::array::from_fn(|c| {
                         f32::from_ne_bytes(bytes[c * 4..c * 4 + 4].try_into().unwrap())
                     });
                 }
             }
-            FrameView::Planar(p) => {
+            (FrameView::Packed(p), Some(PackedKind::Rgb8Hdr)) => {
+                for (pixel, bytes) in out[..w].iter_mut().zip(p.row(y as u32).as_chunks::<3>().0) {
+                    *pixel = [
+                        f32::from(bytes[0]) / 255.0,
+                        f32::from(bytes[1]) / 255.0,
+                        f32::from(bytes[2]) / 255.0,
+                    ];
+                }
+            }
+            (FrameView::Packed(p), Some(PackedKind::Rgba8Hdr)) => {
+                for (pixel, bytes) in out[..w].iter_mut().zip(p.row(y as u32).as_chunks::<4>().0) {
+                    *pixel = [
+                        f32::from(bytes[0]) / 255.0,
+                        f32::from(bytes[1]) / 255.0,
+                        f32::from(bytes[2]) / 255.0,
+                    ];
+                }
+            }
+            (FrameView::Packed(p), Some(PackedKind::Bgra8Hdr)) => {
+                for (pixel, bytes) in out[..w].iter_mut().zip(p.row(y as u32).as_chunks::<4>().0) {
+                    *pixel = [
+                        f32::from(bytes[2]) / 255.0,
+                        f32::from(bytes[1]) / 255.0,
+                        f32::from(bytes[0]) / 255.0,
+                    ];
+                }
+            }
+            (FrameView::Packed(p), Some(PackedKind::Rgb16Hdr)) => {
+                const INV: f32 = 1.0 / 65535.0;
+                for (pixel, bytes) in out[..w].iter_mut().zip(p.row(y as u32).as_chunks::<6>().0) {
+                    *pixel = core::array::from_fn(|c| {
+                        f32::from(u16::from_ne_bytes([bytes[c * 2], bytes[c * 2 + 1]])) * INV
+                    });
+                }
+            }
+            (FrameView::Planar(p), None) => {
                 for (c, plane) in p.planes().iter().enumerate() {
-                    for (pixel, bytes) in out[..self.width()]
+                    for (pixel, bytes) in out[..w]
                         .iter_mut()
                         .zip(plane.row(y as u32).as_chunks::<4>().0)
                     {
@@ -464,6 +631,11 @@ pub struct ZenpsyRegion<'a> {
     rect: zp::PixelRect,
     view: crate::moments2::WarmRefView<'a>,
     scratch: ZensimScratch,
+}
+/// Incremental full-frame or region patch session borrowing immutable B reference planes.
+pub struct ZenpsyPatchSession<'a> {
+    factory: ZenpsyMetric,
+    session: crate::moments2::patch::WarmBPatchSession<'a>,
 }
 /// Closed-form Profile B heap accounting (mirrors `crate::moments2` without
 /// touching `moments2/mod.rs`, preserving the `b-map-sync` source ledger).
@@ -769,15 +941,17 @@ fn validate_zensim_spec(spec: &FrameSpec, hdr: Option<HdrEncoding>) -> MetricRes
     if w == 0 || h == 0 {
         return Err(error(ErrorKind::InvalidInput));
     }
-    if spec.orientation() != zp::Orientation::Identity {
+    if spec.orientation() != zp::Orientation::Identity || (hdr.is_none() && spec.has_hdr()) {
         return Err(error(ErrorKind::UnsupportedInput));
     }
-    let (color, srgb, is_planar) = match spec.layout() {
+    let (srgb_u8, primaries, is_planar) = match spec.layout() {
         FrameLayoutSpec::Packed(fmt) => {
-            if fmt.layout() != zp::SampleLayout::RGB8 && fmt.layout() != zp::SampleLayout::RGBF32 {
-                return Err(error(ErrorKind::UnsupportedInput));
-            }
-            (fmt.color(), fmt.layout() == zp::SampleLayout::RGB8, false)
+            let (kind, prim) = classify_packed(fmt, hdr)?;
+            (
+                matches!(kind, PackedKind::NativeBytes(PixelFormat::Srgb8Rgb)),
+                prim,
+                false,
+            )
         }
         FrameLayoutSpec::Planar(p) => {
             let roles = [zp::PlaneRole::R, zp::PlaneRole::G, zp::PlaneRole::B];
@@ -795,46 +969,13 @@ fn validate_zensim_spec(spec: &FrameSpec, hdr: Option<HdrEncoding>) -> MetricRes
             let c = p
                 .color()
                 .ok_or_else(|| error(ErrorKind::UnsupportedInput))?;
-            (c, false, true)
+            (false, classify_planar_color(c, hdr)?, true)
         }
         _ => return Err(error(ErrorKind::UnsupportedInput)),
     };
-    let zp::ColorSpace::Rgb {
-        primaries,
-        transfer,
-        range,
-        alpha,
-        diffuse_white,
-        ..
-    } = color
-    else {
-        return Err(error(ErrorKind::UnsupportedInput));
-    };
-    if *range != zp::SignalRange::Full
-        || *alpha != zp::AlphaMode::None
-        || !matches!(
-            primaries,
-            zp::Primaries::Bt709 | zp::Primaries::DisplayP3 | zp::Primaries::Bt2020
-        )
-    {
-        return Err(error(ErrorKind::UnsupportedInput));
-    }
-    let agrees = match hdr {
-        None if srgb => *transfer == zp::Transfer::Srgb && diffuse_white.is_none(),
-        None | Some(HdrEncoding::Linear) => {
-            !srgb && *transfer == zp::Transfer::Linear && diffuse_white.is_none()
-        }
-        Some(HdrEncoding::Pq { .. }) => !srgb && *transfer == zp::Transfer::Pq,
-        Some(HdrEncoding::Hlg { .. }) => {
-            !srgb && matches!(transfer, zp::Transfer::Hlg(zp::HlgMode::Scene))
-        }
-    };
-    if !agrees {
-        return Err(error(ErrorKind::UnsupportedInput));
-    }
     Ok(SpecProps {
-        srgb_u8: srgb,
-        need_gamut: *primaries != zp::Primaries::Bt709,
+        srgb_u8,
+        need_gamut: primaries != ColorPrimaries::Srgb,
         is_planar,
     })
 }
@@ -1052,7 +1193,10 @@ fn plan_zensim(
 
     if matches!(
         op,
-        OperationKind::PrepareRegion { .. } | OperationKind::WarmRegionEvaluate { .. }
+        OperationKind::PrepareRegion { .. }
+            | OperationKind::WarmRegionEvaluate { .. }
+            | OperationKind::PreparePatchSession
+            | OperationKind::PatchProbe { .. }
     ) && !is_b
     {
         return Err(error(ErrorKind::UnsupportedRequest));
@@ -1434,6 +1578,96 @@ fn plan_zensim(
                     .with_max_scaling_threads(scale_t)
                     .with_concurrency(lanes))
             }
+        }
+        OperationKind::PreparePatchSession => {
+            if want_map {
+                return Err(error(ErrorKind::UnsupportedRequest));
+            }
+            let c = query.effective_candidate();
+            let props = validate_zensim_spec(c, metric.hdr)?;
+            let px = check_dims_and_limits(c.width(), c.height(), metric, query)?;
+            if let Some((bw, bh)) = bound_size
+                && c.size() != (bw, bh)
+            {
+                return Err(error(ErrorKind::DimensionMismatch));
+            }
+            let (w, h) = (c.width() as usize, c.height() as usize);
+            let (lin_est, lin_bnd) = b_row_lin_bytes(w, &props, metric.hdr);
+            let ret = crate::moments2::patch::retained_bytes_estimate(w, h)
+                .ok_or_else(|| error(ErrorKind::Resource))?;
+            let row_xyb = (w
+                .checked_next_multiple_of(16)
+                .and_then(|v| v.checked_add(16))
+                .ok_or_else(|| error(ErrorKind::Resource))? as u64)
+                .checked_mul(3 * 4)
+                .ok_or_else(|| error(ErrorKind::Resource))?;
+            let prep_est = ret
+                .checked_add(row_xyb)
+                .and_then(|v| v.checked_add(lin_est))
+                .and_then(|v| v.checked_add(B_SCORER_HEAP_EST))
+                .ok_or_else(|| error(ErrorKind::Resource))?;
+            let prep_bnd = ret
+                .checked_add(row_xyb)
+                .and_then(|v| v.checked_add(lin_bnd))
+                .and_then(|v| v.checked_add(B_SCORER_HEAP_BND))
+                .ok_or_else(|| error(ErrorKind::Resource))?;
+            Ok(ResourcePlan::modeled(op)
+                .with_context_init(MemoryFootprint::host_only(b_context))
+                .with_prepare_peak(MemoryFootprint::host_only(amount(prep_est, prep_bnd)))
+                .with_retained(MemoryFootprint::host_only(MemoryAmount::exact(ret)))
+                .with_wall_ms(wall_ms(px, B_EVAL_NS_PER_PX, 1))
+                .with_max_scaling_threads(1))
+        }
+        OperationKind::PatchProbe { region } => {
+            if want_map {
+                return Err(error(ErrorKind::UnsupportedRequest));
+            }
+            let (bw, bh) = bound_size.unwrap_or_else(|| query.reference().size());
+            let c = query.effective_candidate();
+            let _ = validate_zensim_spec(c, metric.hdr)?;
+            let _ = check_dims_and_limits(region.width, region.height, metric, query)?;
+            if region.x.checked_add(region.width).is_none_or(|e| e > bw)
+                || region.y.checked_add(region.height).is_none_or(|e| e > bh)
+                || query
+                    .candidate()
+                    .is_some_and(|cand| cand.size() != (region.width, region.height))
+            {
+                return Err(error(ErrorKind::DimensionMismatch));
+            }
+            let scratch_base = crate::moments2::patch::patch_scratch_bytes_estimate(
+                bw as usize,
+                bh as usize,
+                region.width as usize,
+                region.height as usize,
+            )
+            .ok_or_else(|| error(ErrorKind::Resource))?;
+            let est_s = scratch_base
+                .checked_add(B_SCORER_HEAP_EST)
+                .ok_or_else(|| error(ErrorKind::Resource))?;
+            let owned_feat_bnd = if delivery == OutputDelivery::Owned {
+                B_FEATURES_BYTES
+            } else {
+                0
+            };
+            let bnd_s = scratch_base
+                .checked_add(B_SCORER_HEAP_BND)
+                .and_then(|v| v.checked_add(owned_feat_bnd))
+                .ok_or_else(|| error(ErrorKind::Resource))?;
+            let out_bytes = if delivery == OutputDelivery::Lending {
+                0
+            } else {
+                B_FEATURES_BYTES
+            };
+            let halo_px = (u64::from(region.width) + 10)
+                .min(u64::from(bw))
+                .saturating_mul((u64::from(region.height) + 10).min(u64::from(bh)));
+            Ok(ResourcePlan::modeled(op)
+                .with_context_init(MemoryFootprint::host_only(b_context))
+                .with_eval_scratch(MemoryFootprint::host_only(amount(est_s, bnd_s)))
+                .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out_bytes)))
+                .with_wall_ms(wall_ms(halo_px, B_EVAL_NS_PER_PX, 1))
+                .with_max_scaling_threads(1)
+                .with_concurrency(lanes))
         }
         _ => Err(error(ErrorKind::UnsupportedRequest)),
     }
@@ -1953,6 +2187,341 @@ impl WarmReference for ZenpsyRegion<'_> {
         }))
     }
 }
+impl ZenpsyPatchSession<'_> {
+    #[inline]
+    fn size(&self) -> (u32, u32) {
+        let (w, h) = self.session.size();
+        (w as u32, h as u32)
+    }
+
+    fn check_patch_opts(&self, opts: EvalOpts<'_>) -> MetricResult<()> {
+        let _ = self.factory.configured(opts)?;
+        if opts.diagnostics() {
+            return Err(error(ErrorKind::UnsupportedRequest));
+        }
+        Ok(())
+    }
+}
+
+impl PreparePatchSession for ZenpsyReference {
+    type Session<'a> = ZenpsyPatchSession<'a>;
+
+    fn patch_session_memory(&self) -> Option<ReferenceMemory> {
+        self.reference.b_ref.as_deref()?;
+        let ret = crate::moments2::patch::retained_bytes_estimate(
+            self.reference.width(),
+            self.reference.height(),
+        )?;
+        Some(ReferenceMemory::new(ret, None))
+    }
+
+    fn patch_halo_pixels(&self) -> Option<u32> {
+        self.reference
+            .b_ref
+            .as_ref()
+            .map(|_| crate::moments2::patch::PATCH_HALO_PIXELS)
+    }
+
+    fn plan_patch_session(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        let _ = self
+            .reference
+            .b_ref
+            .as_deref()
+            .ok_or_else(|| error(ErrorKind::UnsupportedRequest))?;
+        plan_zensim(
+            &self.factory,
+            OperationKind::PreparePatchSession,
+            query,
+            Some((
+                self.reference.width() as u32,
+                self.reference.height() as u32,
+            )),
+        )
+    }
+
+    fn warm_patch_session<'a>(
+        &'a self,
+        baseline: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Session<'a>> {
+        let z = self.factory.configured(opts)?;
+        if opts.diagnostics() {
+            return Err(error(ErrorKind::UnsupportedRequest));
+        }
+        let warm = self
+            .reference
+            .b_ref
+            .as_deref()
+            .ok_or_else(|| error(ErrorKind::UnsupportedRequest))?;
+        let source = Source::new(baseline, self.factory.hdr, opts)?;
+        crate::metric::check_within_max_pixels(source.width(), source.height(), z.max_pixels())
+            .map_err(native)?;
+        let session =
+            crate::moments2::patch::WarmBPatchSession::new(warm.view(), &source, opts.pulse())
+                .map_err(native)?;
+        opts.checkpoint()?;
+        Ok(ZenpsyPatchSession {
+            factory: self.factory.clone(),
+            session,
+        })
+    }
+}
+
+impl PreparePatchSession for ZenpsyRegion<'_> {
+    type Session<'a>
+        = ZenpsyPatchSession<'a>
+    where
+        Self: 'a;
+
+    fn patch_session_memory(&self) -> Option<ReferenceMemory> {
+        let ret = crate::moments2::patch::retained_bytes_estimate(
+            self.rect.width as usize,
+            self.rect.height as usize,
+        )?;
+        Some(ReferenceMemory::new(ret, None))
+    }
+
+    fn patch_halo_pixels(&self) -> Option<u32> {
+        Some(crate::moments2::patch::PATCH_HALO_PIXELS)
+    }
+
+    fn plan_patch_session(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        plan_zensim(
+            &self.factory,
+            OperationKind::PreparePatchSession,
+            query,
+            Some((self.rect.width, self.rect.height)),
+        )
+    }
+
+    fn warm_patch_session<'a>(
+        &'a self,
+        baseline: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Session<'a>> {
+        let z = self.factory.configured(opts)?;
+        if opts.diagnostics() {
+            return Err(error(ErrorKind::UnsupportedRequest));
+        }
+        let source = Source::new(baseline, self.factory.hdr, opts)?;
+        crate::metric::check_within_max_pixels(source.width(), source.height(), z.max_pixels())
+            .map_err(native)?;
+        let session =
+            crate::moments2::patch::WarmBPatchSession::new(self.view, &source, opts.pulse())
+                .map_err(native)?;
+        opts.checkpoint()?;
+        Ok(ZenpsyPatchSession {
+            factory: self.factory.clone(),
+            session,
+        })
+    }
+}
+
+impl PatchSession for ZenpsyPatchSession<'_> {
+    type Output = ZenpsyEvaluation;
+
+    fn is_deterministic(&self) -> bool {
+        true
+    }
+
+    fn release_scratch(&mut self) {
+        self.session.release_scratch();
+    }
+
+    fn plan_patch(
+        &self,
+        region: zp::PixelRect,
+        query: &ResourceQuery<'_>,
+    ) -> MetricResult<ResourcePlan> {
+        plan_zensim(
+            &self.factory,
+            OperationKind::PatchProbe { region },
+            query,
+            Some(self.size()),
+        )
+    }
+
+    fn with_current(
+        &self,
+        consumer: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
+    ) -> MetricResult<()> {
+        consumer(&EvaluationRef::new(&BorrowedEvaluation {
+            score: Some(self.session.current_score()),
+            maps: [&[], &[], &[]],
+            size: self.size(),
+        }))
+    }
+
+    fn reset_candidate(
+        &mut self,
+        baseline: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Output> {
+        self.check_patch_opts(opts)?;
+        let source = Source::new(baseline, self.factory.hdr, opts)?;
+        let result = self
+            .session
+            .reset_candidate(&source, opts.pulse())
+            .map_err(native)?;
+        opts.checkpoint()?;
+        Ok(ZenpsyEvaluation {
+            result,
+            map: Vec::new(),
+            dir_maps: Default::default(),
+            size: self.size(),
+            emit_score: true,
+        })
+    }
+
+    fn probe_patch(
+        &mut self,
+        region: zp::PixelRect,
+        patch: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Output> {
+        self.check_patch_opts(opts)?;
+        let source = Source::new(patch, self.factory.hdr, opts)?;
+        let staged = self
+            .session
+            .stage_patch(
+                region.x as usize,
+                region.y as usize,
+                region.width as usize,
+                region.height as usize,
+                &source,
+                opts.pulse(),
+            )
+            .map_err(native)?;
+        opts.checkpoint()?;
+        Ok(ZenpsyEvaluation {
+            result: staged.into_result(),
+            map: Vec::new(),
+            dir_maps: Default::default(),
+            size: self.size(),
+            emit_score: true,
+        })
+    }
+
+    fn with_probe_patch(
+        &mut self,
+        region: zp::PixelRect,
+        patch: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+        consumer: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
+    ) -> MetricResult<()> {
+        self.check_patch_opts(opts)?;
+        let source = Source::new(patch, self.factory.hdr, opts)?;
+        let staged = self
+            .session
+            .stage_patch(
+                region.x as usize,
+                region.y as usize,
+                region.width as usize,
+                region.height as usize,
+                &source,
+                opts.pulse(),
+            )
+            .map_err(native)?;
+        opts.checkpoint()?;
+        consumer(&EvaluationRef::new(&BorrowedEvaluation {
+            score: Some(staged.score()),
+            maps: [&[], &[], &[]],
+            size: self.size(),
+        }))
+    }
+
+    fn apply_patch(
+        &mut self,
+        region: zp::PixelRect,
+        patch: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Output> {
+        self.check_patch_opts(opts)?;
+        let source = Source::new(patch, self.factory.hdr, opts)?;
+        let staged = self
+            .session
+            .stage_patch(
+                region.x as usize,
+                region.y as usize,
+                region.width as usize,
+                region.height as usize,
+                &source,
+                opts.pulse(),
+            )
+            .map_err(native)?;
+        opts.checkpoint()?;
+        self.session.commit_staged(&staged);
+        Ok(ZenpsyEvaluation {
+            result: staged.into_result(),
+            map: Vec::new(),
+            dir_maps: Default::default(),
+            size: self.size(),
+            emit_score: true,
+        })
+    }
+
+    fn with_apply_patch(
+        &mut self,
+        region: zp::PixelRect,
+        patch: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+        consumer: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
+    ) -> MetricResult<()> {
+        self.check_patch_opts(opts)?;
+        let source = Source::new(patch, self.factory.hdr, opts)?;
+        let staged = self
+            .session
+            .stage_patch(
+                region.x as usize,
+                region.y as usize,
+                region.width as usize,
+                region.height as usize,
+                &source,
+                opts.pulse(),
+            )
+            .map_err(native)?;
+        opts.checkpoint()?;
+        self.session.commit_staged(&staged);
+        consumer(&EvaluationRef::new(&BorrowedEvaluation {
+            score: Some(staged.score()),
+            maps: [&[], &[], &[]],
+            size: self.size(),
+        }))
+    }
+
+    fn try_patch(
+        &mut self,
+        region: zp::PixelRect,
+        patch: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+        decide: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<PatchDecision>,
+    ) -> MetricResult<PatchDecision> {
+        self.check_patch_opts(opts)?;
+        let source = Source::new(patch, self.factory.hdr, opts)?;
+        let staged = self
+            .session
+            .stage_patch(
+                region.x as usize,
+                region.y as usize,
+                region.width as usize,
+                region.height as usize,
+                &source,
+                opts.pulse(),
+            )
+            .map_err(native)?;
+        opts.checkpoint()?;
+        let decision = decide(&EvaluationRef::new(&BorrowedEvaluation {
+            score: Some(staged.score()),
+            maps: [&[], &[], &[]],
+            size: self.size(),
+        }))?;
+        if decision == PatchDecision::Commit {
+            self.session.commit_staged(&staged);
+        }
+        Ok(decision)
+    }
+}
+
 // Zensim itself is the SDR convenience factory. Explicit HDR display conditions
 // live on ZenpsyMetric rather than being inferred from transfer tags.
 impl Metric for Zensim {
