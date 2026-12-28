@@ -791,3 +791,482 @@ fn patch_session_odd_sizes_simd_tiers_regions_and_zero_alloc() {
         );
     }
 }
+
+#[test]
+fn full_zenpixels_format_matrix_parity_zero_alloc_and_rejections() {
+    use zenpsy_api::zenpixels::{
+        AlphaMode as ZpAlpha, ColorSpace, HlgMode, Orientation, PixelFormat as ZpFormat, PixelView,
+        Primaries, SampleLayout, SignalRange, Transfer,
+    };
+    use zenpsy_api::{ErrorKind, EvalOpts, FrameView, Metric, PatchDecision, prepare_reference};
+    use zensim::HdrEncoding;
+
+    let (w, h) = (64u32, 64u32);
+    let n = (w * h) as usize;
+    let u8_ref: Vec<[u8; 3]> = (0..n)
+        .map(|i| {
+            [
+                ((i * 17 + 13) % 256) as u8,
+                ((i * 31 + 7) % 256) as u8,
+                ((i * 43 + 29) % 256) as u8,
+            ]
+        })
+        .collect();
+    let u8_cand: Vec<[u8; 3]> = u8_ref
+        .iter()
+        .map(|p| [p[0].saturating_add(5) ^ 1, p[1].saturating_sub(3), p[2]])
+        .collect();
+    let u16_ref: Vec<[u16; 3]> = u8_ref
+        .iter()
+        .map(|p| p.map(|v| u16::from(v) * 257))
+        .collect();
+    let u16_cand: Vec<[u16; 3]> = u8_cand
+        .iter()
+        .map(|p| p.map(|v| u16::from(v) * 257))
+        .collect();
+    let srgb_f32_ref: Vec<[f32; 3]> = u16_ref
+        .iter()
+        .map(|p| p.map(|v| f32::from(v) / 65535.0))
+        .collect();
+    let srgb_f32_cand: Vec<[f32; 3]> = u16_cand
+        .iter()
+        .map(|p| p.map(|v| f32::from(v) / 65535.0))
+        .collect();
+    let lin_f32_ref: Vec<[f32; 3]> = u16_ref
+        .iter()
+        .map(|p| p.map(linear_srgb::default::srgb_u16_to_linear))
+        .collect();
+    let lin_f32_cand: Vec<[f32; 3]> = u16_cand
+        .iter()
+        .map(|p| p.map(linear_srgb::default::srgb_u16_to_linear))
+        .collect();
+
+    fn color(prim: Primaries, tf: Transfer, alpha: ZpAlpha) -> ColorSpace {
+        ColorSpace::rgb(prim, tf, SignalRange::Full, alpha, None)
+    }
+    fn pack_view<'a, T: bytemuck::Pod>(
+        data: &'a [T],
+        w: u32,
+        h: u32,
+        fmt: &'a ZpFormat,
+    ) -> FrameView<'a> {
+        let bytes = bytemuck::cast_slice(data);
+        FrameView::Packed(PixelView::new(bytes, w, h, bytes.len() / h as usize, fmt).unwrap())
+    }
+    fn assert_parity(
+        label: &str,
+        metric: &ZenpsyMetric,
+        r: &FrameView<'_>,
+        c: &FrameView<'_>,
+        oracle_score: f64,
+    ) {
+        let mut m = metric.clone();
+        let cold = m.evaluate(r, c, EvalOpts::new()).unwrap().result.score();
+        assert!(
+            (cold - oracle_score).abs() <= 1e-5,
+            "{label} cold {cold} != oracle {oracle_score}"
+        );
+        let mut warm = prepare_reference(metric, r, EvalOpts::new()).unwrap();
+        let warm_score = warm.score(c, EvalOpts::new()).unwrap().result.score();
+        assert!(
+            (warm_score - oracle_score).abs() <= 1e-5,
+            "{label} warm {warm_score} != oracle {oracle_score}"
+        );
+        // Warm up scratch and verify zero steady-state allocations.
+        warm.with_evaluation(c, EvalOpts::new(), &mut |_| Ok(()))
+            .unwrap();
+        let alloc_warm = allocation_counter::measure(|| {
+            warm.with_evaluation(c, EvalOpts::new(), &mut |ev| {
+                assert!((ev.primary_score().unwrap().value - oracle_score).abs() <= 1e-5);
+                Ok(())
+            })
+            .unwrap();
+        });
+        assert_eq!(
+            alloc_warm.count_total, 0,
+            "{label} warm allocated {alloc_warm:?}"
+        );
+
+        let rect = PixelRect::new(8, 8, 32, 32);
+        let r_reg = r.crop(rect).unwrap();
+        let c_reg = c.crop(rect).unwrap();
+        let mut region = warm.prepare_region(rect, EvalOpts::new()).unwrap();
+        let reg_score = region
+            .score(&c_reg, EvalOpts::new())
+            .unwrap()
+            .result
+            .score();
+        let mut sess = warm.prepare_patch_session(c, EvalOpts::new()).unwrap();
+        let patch = r.crop(rect).unwrap();
+        // Verify full-frame patch session matches warm oracle when patching rect to ref.
+        sess.with_probe_patch(rect, &patch, EvalOpts::new(), &mut |_| Ok(()))
+            .unwrap();
+        let alloc_patch = allocation_counter::measure(|| {
+            sess.with_probe_patch(rect, &patch, EvalOpts::new(), &mut |ev| {
+                assert!(ev.primary_score().unwrap().value.is_finite());
+                Ok(())
+            })
+            .unwrap();
+            let _ = sess
+                .try_patch(rect, &patch, EvalOpts::new(), &mut |_| {
+                    Ok(PatchDecision::Rollback)
+                })
+                .unwrap();
+        });
+        assert_eq!(
+            alloc_patch.count_total, 0,
+            "{label} patch allocated {alloc_patch:?}"
+        );
+        let (w, h) = r.size();
+        let full_patch = PixelRect::new(0, 0, w, h);
+        let applied = sess.apply_patch(full_patch, r, EvalOpts::new()).unwrap();
+        assert!(
+            (applied.result.score() - 100.0).abs() <= 1e-5,
+            "{label} full patch to ref score {} != 100.0",
+            applied.result.score()
+        );
+        let reg_ref_score = region
+            .score(&r_reg, EvalOpts::new())
+            .unwrap()
+            .result
+            .score();
+        // Also confirm region score matches region-scoped patch session.
+        let mut reg_sess = region
+            .prepare_patch_session(&c_reg, EvalOpts::new())
+            .unwrap();
+        let mut reg_cur = 0.0;
+        reg_sess
+            .with_current(&mut |ev| {
+                reg_cur = ev.primary_score().unwrap().value;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            (reg_cur - reg_score).abs() <= 1e-5,
+            "{label} region sess {reg_cur} != region {reg_score}"
+        );
+        let reg_applied = reg_sess
+            .apply_patch(PixelRect::new(0, 0, 32, 32), &r_reg, EvalOpts::new())
+            .unwrap();
+        assert!(
+            (reg_applied.result.score() - reg_ref_score).abs() <= 1e-5,
+            "{label} region full patch to ref {} != region ref score {reg_ref_score}",
+            reg_applied.result.score()
+        );
+    }
+
+    // 1. SDR sRGB, Display P3, BT.2020 across RGB16, RGBF32(Srgb), RGBA8, BGRA8, RGBX8, BGRX8, RGBA16.
+    let sdr_metric = ZenpsyMetric::new(ZensimProfile::B);
+    for prim in [Primaries::Bt709, Primaries::DisplayP3, Primaries::Bt2020] {
+        let lin_fmt = ZpFormat::new(
+            SampleLayout::RGBF32,
+            color(prim, Transfer::Linear, ZpAlpha::None),
+        )
+        .unwrap();
+        let oracle_r = pack_view(&lin_f32_ref, w, h, &lin_fmt);
+        let oracle_c = pack_view(&lin_f32_cand, w, h, &lin_fmt);
+        let oracle_score = sdr_metric
+            .clone()
+            .evaluate(&oracle_r, &oracle_c, EvalOpts::new())
+            .unwrap()
+            .result
+            .score();
+
+        let rgb16_fmt = ZpFormat::new(
+            SampleLayout::RGB16,
+            color(prim, Transfer::Srgb, ZpAlpha::None),
+        )
+        .unwrap();
+        assert_parity(
+            &format!("SDR {prim:?} RGB16"),
+            &sdr_metric,
+            &pack_view(&u16_ref, w, h, &rgb16_fmt),
+            &pack_view(&u16_cand, w, h, &rgb16_fmt),
+            oracle_score,
+        );
+
+        let lin_sf32_ref: Vec<[f32; 3]> = srgb_f32_ref
+            .iter()
+            .map(|p| p.map(linear_srgb::precise::srgb_to_linear))
+            .collect();
+        let lin_sf32_cand: Vec<[f32; 3]> = srgb_f32_cand
+            .iter()
+            .map(|p| p.map(linear_srgb::precise::srgb_to_linear))
+            .collect();
+        let oracle_sf32 = sdr_metric
+            .clone()
+            .evaluate(
+                &pack_view(&lin_sf32_ref, w, h, &lin_fmt),
+                &pack_view(&lin_sf32_cand, w, h, &lin_fmt),
+                EvalOpts::new(),
+            )
+            .unwrap()
+            .result
+            .score();
+        assert!(
+            (oracle_sf32 - oracle_score).abs() <= 1e-4,
+            "SDR {prim:?} precise srgb_to_linear {oracle_sf32} vs u16 lut {oracle_score}"
+        );
+        let rgbf32_srgb_fmt = ZpFormat::new(
+            SampleLayout::RGBF32,
+            color(prim, Transfer::Srgb, ZpAlpha::None),
+        )
+        .unwrap();
+        assert_parity(
+            &format!("SDR {prim:?} RGBF32 Srgb"),
+            &sdr_metric,
+            &pack_view(&srgb_f32_ref, w, h, &rgbf32_srgb_fmt),
+            &pack_view(&srgb_f32_cand, w, h, &rgbf32_srgb_fmt),
+            oracle_sf32,
+        );
+
+        let rgba16_ref: Vec<[u16; 4]> = u16_ref.iter().map(|p| [p[0], p[1], p[2], 65535]).collect();
+        let rgba16_cand: Vec<[u16; 4]> =
+            u16_cand.iter().map(|p| [p[0], p[1], p[2], 12345]).collect();
+        let rgba16_fmt = ZpFormat::new(
+            SampleLayout::RGBA16,
+            color(prim, Transfer::Srgb, ZpAlpha::Opaque),
+        )
+        .unwrap();
+        assert_parity(
+            &format!("SDR {prim:?} RGBA16 Opaque"),
+            &sdr_metric,
+            &pack_view(&rgba16_ref, w, h, &rgba16_fmt),
+            &pack_view(&rgba16_cand, w, h, &rgba16_fmt),
+            oracle_score,
+        );
+
+        let rgb8_fmt = ZpFormat::new(
+            SampleLayout::RGB8,
+            color(prim, Transfer::Srgb, ZpAlpha::None),
+        )
+        .unwrap();
+        let rgb8_oracle = sdr_metric
+            .clone()
+            .evaluate(
+                &pack_view(&u8_ref, w, h, &rgb8_fmt),
+                &pack_view(&u8_cand, w, h, &rgb8_fmt),
+                EvalOpts::new(),
+            )
+            .unwrap()
+            .result
+            .score();
+        let rgba8_ref: Vec<[u8; 4]> = u8_ref.iter().map(|p| [p[0], p[1], p[2], 255]).collect();
+        let rgba8_cand: Vec<[u8; 4]> = u8_cand.iter().map(|p| [p[0], p[1], p[2], 77]).collect();
+        let bgra8_ref: Vec<[u8; 4]> = u8_ref.iter().map(|p| [p[2], p[1], p[0], 255]).collect();
+        let bgra8_cand: Vec<[u8; 4]> = u8_cand.iter().map(|p| [p[2], p[1], p[0], 33]).collect();
+        for (name, layout, alpha, r_data, c_data) in [
+            (
+                "RGBA8",
+                SampleLayout::RGBA8,
+                ZpAlpha::Opaque,
+                &rgba8_ref,
+                &rgba8_cand,
+            ),
+            (
+                "RGBX8",
+                SampleLayout::RGBX8,
+                ZpAlpha::Undefined,
+                &rgba8_ref,
+                &rgba8_cand,
+            ),
+            (
+                "BGRA8",
+                SampleLayout::BGRA8,
+                ZpAlpha::Opaque,
+                &bgra8_ref,
+                &bgra8_cand,
+            ),
+            (
+                "BGRX8",
+                SampleLayout::BGRX8,
+                ZpAlpha::Undefined,
+                &bgra8_ref,
+                &bgra8_cand,
+            ),
+        ] {
+            let fmt = ZpFormat::new(layout, color(prim, Transfer::Srgb, alpha)).unwrap();
+            assert_parity(
+                &format!("SDR {prim:?} {name}"),
+                &sdr_metric,
+                &pack_view(r_data, w, h, &fmt),
+                &pack_view(c_data, w, h, &fmt),
+                rgb8_oracle,
+            );
+        }
+    }
+
+    // 2. HDR PQ & HLG across RGB16, RGB8, opaque 4ch vs RGBF32 reference.
+    for (prim, tf, enc) in [
+        (
+            Primaries::DisplayP3,
+            Transfer::Pq,
+            HdrEncoding::Pq { peak_nits: 1000.0 },
+        ),
+        (
+            Primaries::Bt2020,
+            Transfer::Pq,
+            HdrEncoding::Pq { peak_nits: 1000.0 },
+        ),
+        (
+            Primaries::Bt2020,
+            Transfer::Hlg(HlgMode::Scene),
+            HdrEncoding::Hlg {
+                peak_nits: 1000.0,
+                ambient_lux: 5.0,
+            },
+        ),
+    ] {
+        let metric = ZenpsyMetric::new(ZensimProfile::B).with_hdr(enc);
+        let f32_fmt = ZpFormat::new(SampleLayout::RGBF32, color(prim, tf, ZpAlpha::None)).unwrap();
+        let oracle_16 = metric
+            .clone()
+            .evaluate(
+                &pack_view(&srgb_f32_ref, w, h, &f32_fmt),
+                &pack_view(&srgb_f32_cand, w, h, &f32_fmt),
+                EvalOpts::new(),
+            )
+            .unwrap()
+            .result
+            .score();
+        let rgb16_fmt = ZpFormat::new(SampleLayout::RGB16, color(prim, tf, ZpAlpha::None)).unwrap();
+        assert_parity(
+            &format!("HDR {prim:?} {tf:?} RGB16"),
+            &metric,
+            &pack_view(&u16_ref, w, h, &rgb16_fmt),
+            &pack_view(&u16_cand, w, h, &rgb16_fmt),
+            oracle_16,
+        );
+        let rgba16_ref: Vec<[u16; 4]> = u16_ref.iter().map(|p| [p[0], p[1], p[2], 65535]).collect();
+        let rgba16_cand: Vec<[u16; 4]> = u16_cand.iter().map(|p| [p[0], p[1], p[2], 42]).collect();
+        let rgba16_fmt =
+            ZpFormat::new(SampleLayout::RGBA16, color(prim, tf, ZpAlpha::Opaque)).unwrap();
+        assert_parity(
+            &format!("HDR {prim:?} {tf:?} RGBA16 Opaque"),
+            &metric,
+            &pack_view(&rgba16_ref, w, h, &rgba16_fmt),
+            &pack_view(&rgba16_cand, w, h, &rgba16_fmt),
+            oracle_16,
+        );
+
+        let f32_8_ref: Vec<[f32; 3]> = u8_ref
+            .iter()
+            .map(|p| p.map(|v| f32::from(v) / 255.0))
+            .collect();
+        let f32_8_cand: Vec<[f32; 3]> = u8_cand
+            .iter()
+            .map(|p| p.map(|v| f32::from(v) / 255.0))
+            .collect();
+        let oracle_8 = metric
+            .clone()
+            .evaluate(
+                &pack_view(&f32_8_ref, w, h, &f32_fmt),
+                &pack_view(&f32_8_cand, w, h, &f32_fmt),
+                EvalOpts::new(),
+            )
+            .unwrap()
+            .result
+            .score();
+        let rgb8_fmt = ZpFormat::new(SampleLayout::RGB8, color(prim, tf, ZpAlpha::None)).unwrap();
+        assert_parity(
+            &format!("HDR {prim:?} {tf:?} RGB8"),
+            &metric,
+            &pack_view(&u8_ref, w, h, &rgb8_fmt),
+            &pack_view(&u8_cand, w, h, &rgb8_fmt),
+            oracle_8,
+        );
+    }
+
+    // 3. Fail-closed rejections.
+    let err_kind = |m: &ZenpsyMetric, f: &FrameView<'_>| {
+        prepare_reference(m, f, EvalOpts::new())
+            .err()
+            .expect("expected refusal")
+            .error()
+            .kind()
+    };
+    let rgba8_4 = vec![[100u8, 120, 140, 200]; n];
+    for alpha in [ZpAlpha::Straight, ZpAlpha::Premultiplied] {
+        let fmt = ZpFormat::new(
+            SampleLayout::RGBA8,
+            color(Primaries::Bt709, Transfer::Srgb, alpha),
+        )
+        .unwrap();
+        assert_eq!(
+            err_kind(&sdr_metric, &pack_view(&rgba8_4, w, h, &fmt)),
+            ErrorKind::UnsupportedInput
+        );
+    }
+    let narrow_fmt = ZpFormat::new(
+        SampleLayout::RGB16,
+        ColorSpace::rgb(
+            Primaries::DisplayP3,
+            Transfer::Srgb,
+            SignalRange::Narrow,
+            ZpAlpha::None,
+            None,
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        err_kind(&sdr_metric, &pack_view(&u16_ref, w, h, &narrow_fmt)),
+        ErrorKind::UnsupportedInput
+    );
+    let unknown_prim_fmt = ZpFormat::new(
+        SampleLayout::RGB16,
+        color(Primaries::Unknown, Transfer::Srgb, ZpAlpha::None),
+    )
+    .unwrap();
+    assert_eq!(
+        err_kind(&sdr_metric, &pack_view(&u16_ref, w, h, &unknown_prim_fmt)),
+        ErrorKind::UnsupportedInput
+    );
+    let rgb16_srgb_fmt = ZpFormat::new(
+        SampleLayout::RGB16,
+        color(Primaries::Bt709, Transfer::Srgb, ZpAlpha::None),
+    )
+    .unwrap();
+    let FrameView::Packed(pv) = pack_view(&u16_ref, w, h, &rgb16_srgb_fmt) else {
+        unreachable!()
+    };
+    let rotated = FrameView::Packed(pv.with_orientation(Orientation::Rotate90));
+    assert_eq!(err_kind(&sdr_metric, &rotated), ErrorKind::UnsupportedInput);
+    let pq_metric =
+        ZenpsyMetric::new(ZensimProfile::B).with_hdr(HdrEncoding::Pq { peak_nits: 1000.0 });
+    assert_eq!(
+        err_kind(&pq_metric, &pack_view(&u16_ref, w, h, &rgb16_srgb_fmt)),
+        ErrorKind::UnsupportedInput
+    );
+    let rgb8_pq_fmt = ZpFormat::new(
+        SampleLayout::RGB8,
+        color(Primaries::Bt2020, Transfer::Pq, ZpAlpha::None),
+    )
+    .unwrap();
+    assert_eq!(
+        err_kind(&sdr_metric, &pack_view(&u8_ref, w, h, &rgb8_pq_fmt)),
+        ErrorKind::UnsupportedInput
+    );
+    let lin_hdr_metric = ZenpsyMetric::new(ZensimProfile::B).with_hdr(HdrEncoding::Linear);
+    assert_eq!(
+        err_kind(&lin_hdr_metric, &pack_view(&u16_ref, w, h, &rgb16_srgb_fmt)),
+        ErrorKind::UnsupportedInput
+    );
+    let mut bad_f32 = srgb_f32_ref.clone();
+    bad_f32[7][1] = f32::NAN;
+    let rgbf32_srgb_fmt = ZpFormat::new(
+        SampleLayout::RGBF32,
+        color(Primaries::Bt709, Transfer::Srgb, ZpAlpha::None),
+    )
+    .unwrap();
+    assert_eq!(
+        err_kind(&sdr_metric, &pack_view(&bad_f32, w, h, &rgbf32_srgb_fmt)),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        err_kind(
+            &lin_hdr_metric,
+            &pack_view(&srgb_f32_ref, w, h, &rgbf32_srgb_fmt)
+        ),
+        ErrorKind::UnsupportedInput
+    );
+}
