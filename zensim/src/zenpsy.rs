@@ -16,11 +16,39 @@ use zenpsy_api::{self as api, *};
 
 /// Stable native score and diagnostic keys.
 pub const SCORE_KEY: &str = "zensim";
+/// Monotone power-law linearized distortion distance
+/// (`((100 - score).max(0) / 18)^(1/0.7)`, lower is better, `0.0` = identical),
+/// emitted alongside [`SCORE_KEY`] to uncompress the 0–100 psychophysical curve
+/// for rate-distortion optimization.
+///
+/// Profiles A and B use monotone neural + spline heads calibrated to the 0–100
+/// scale, so this is a rank-identical monotone rescaling of [`SCORE_KEY`]
+/// rather than a strictly additive pixel energy.
+pub const DISTANCE_KEY: &str = "zensim.distance";
 /// Native blended per-pixel error, with the default diffmap options.
 pub const MAP_KEY: &str = "zensim.diffmap";
-static SCORE: ScoreSpec = ScoreSpec::new(SCORE_KEY, Direction::Higher)
+const SCORE: ScoreSpec = ScoreSpec::new(SCORE_KEY, Direction::Higher)
     .with_perfect(100.0)
     .with_scale(ScoreScale::Psychophysical);
+const DISTANCE_SCORE: ScoreSpec = ScoreSpec::new(DISTANCE_KEY, Direction::Lower)
+    .with_perfect(0.0)
+    .with_scale(ScoreScale::LinearEnergy);
+static SCORES: [ScoreSpec; 2] = [SCORE, DISTANCE_SCORE];
+
+/// Monotone power-law rescaling of a 0–100 Zensim score into a lower-is-better
+/// distortion scale (`0.0` for identical frames, `NaN` preserved for `NaN`).
+#[inline]
+fn score_to_linear_distance(score: f64) -> f64 {
+    if score.is_nan() {
+        return f64::NAN;
+    }
+    let loss = (100.0 - score).max(0.0);
+    if loss == 0.0 {
+        0.0
+    } else {
+        libm::pow(loss / 18.0, 1.0 / 0.7)
+    }
+}
 const MAP_SPEC: ScoreSpec = ScoreSpec::new(MAP_KEY, Direction::Lower)
     .with_perfect(0.0)
     .with_scale(ScoreScale::LinearEnergy)
@@ -178,9 +206,14 @@ fn maps<'a>(planes: [&'a [f32]; 3], size: (u32, u32)) -> impl Iterator<Item = Ma
 }
 impl Evaluation for ZenpsyEvaluation {
     fn scores(&self) -> impl Iterator<Item = Score<'_>> {
-        self.emit_score
-            .then(|| Score::new(&SCORE, self.result.score()))
-            .into_iter()
+        let scores = self.emit_score.then(|| {
+            let s = self.result.score();
+            [
+                Score::new(&SCORES[0], s),
+                Score::new(&SCORES[1], score_to_linear_distance(s)),
+            ]
+        });
+        scores.into_iter().flatten()
     }
     fn maps(&self) -> impl Iterator<Item = MapView<'_>> {
         maps([&self.map, &self.dir_maps[0], &self.dir_maps[1]], self.size)
@@ -188,7 +221,13 @@ impl Evaluation for ZenpsyEvaluation {
 }
 impl Evaluation for BorrowedEvaluation<'_> {
     fn scores(&self) -> impl Iterator<Item = Score<'_>> {
-        self.score.map(|v| Score::new(&SCORE, v)).into_iter()
+        let scores = self.score.map(|s| {
+            [
+                Score::new(&SCORES[0], s),
+                Score::new(&SCORES[1], score_to_linear_distance(s)),
+            ]
+        });
+        scores.into_iter().flatten()
     }
     fn maps(&self) -> impl Iterator<Item = MapView<'_>> {
         maps(self.maps, self.size)
@@ -1634,14 +1673,15 @@ fn plan_zensim(
             {
                 return Err(error(ErrorKind::DimensionMismatch));
             }
-            let scratch_base = crate::moments2::patch::patch_scratch_bytes_estimate(
-                bw as usize,
-                bh as usize,
-                region.width as usize,
-                region.height as usize,
-            )
-            .ok_or_else(|| error(ErrorKind::Resource))?;
-            let est_s = scratch_base
+            let (scratch_single, scratch_dual) =
+                crate::moments2::patch::patch_scratch_bytes_estimate(
+                    bw as usize,
+                    bh as usize,
+                    region.width as usize,
+                    region.height as usize,
+                )
+                .ok_or_else(|| error(ErrorKind::Resource))?;
+            let est_s = scratch_single
                 .checked_add(B_SCORER_HEAP_EST)
                 .ok_or_else(|| error(ErrorKind::Resource))?;
             let owned_feat_bnd = if delivery == OutputDelivery::Owned {
@@ -1649,7 +1689,8 @@ fn plan_zensim(
             } else {
                 0
             };
-            let bnd_s = scratch_base
+            // Upper bound includes the second staged buffer slot used by `StagedPatchSession`.
+            let bnd_s = scratch_dual
                 .checked_add(B_SCORER_HEAP_BND)
                 .and_then(|v| v.checked_add(owned_feat_bnd))
                 .ok_or_else(|| error(ErrorKind::Resource))?;
@@ -1711,13 +1752,23 @@ impl Metric for ZenpsyMetric {
         }
     }
     fn score_specs(&self) -> &[ScoreSpec] {
-        core::slice::from_ref(&SCORE)
+        &SCORES
     }
     fn map_specs(&self) -> &[ScoreSpec] {
         Self::profile_map_specs(self.metric.profile())
     }
     fn min_size(&self) -> Option<(u32, u32)> {
         Some((1, 1))
+    }
+    fn preferred_input_format(&self) -> InputFormatPreference {
+        match self.hdr {
+            None => InputFormatPreference::SrgbU8Packed,
+            // Linear HDR samples must be absolute nits (no relative diffuse_white metadata).
+            Some(HdrEncoding::Linear) => InputFormatPreference::LinearRgbF32Packed,
+            Some(HdrEncoding::Pq { .. } | HdrEncoding::Hlg { .. }) => {
+                InputFormatPreference::Unspecified
+            }
+        }
     }
     fn plan_resources(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
         plan_zensim(self, OperationKind::Evaluate, query, None)
@@ -1861,19 +1912,27 @@ impl ZenpsyReference {
                 .as_deref()
                 .map_or(0, |b| b.memory_bytes())) as u64
     }
-    fn run(&mut self, candidate: &FrameView<'_>, opts: EvalOpts<'_>) -> MetricResult<ZensimResult> {
-        let z = self.factory.configured(opts)?;
-        let source = Source::new(candidate, self.factory.hdr, opts)?;
-        crate::metric::validate_ref_match(&self.reference, &source).map_err(native)?;
+    fn run_into(
+        factory: &ZenpsyMetric,
+        reference: &PrecomputedReference,
+        candidate: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+        scratch: &mut ZensimScratch,
+        map_out: &mut Vec<f32>,
+        dir_maps_out: &mut [Vec<f32>; 2],
+    ) -> MetricResult<ZensimResult> {
+        let z = factory.configured(opts)?;
+        let source = Source::new(candidate, factory.hdr, opts)?;
+        crate::metric::validate_ref_match(reference, &source).map_err(native)?;
         crate::metric::check_within_max_pixels(source.width(), source.height(), z.max_pixels())
             .map_err(native)?;
-        let b_cfg = self.factory.b_map_cfg(opts);
-        let result = if let Some(warm) = self.reference.b_ref.as_deref() {
+        let b_cfg = factory.b_map_cfg(opts);
+        let result = if let Some(warm) = reference.b_ref.as_deref() {
             crate::moments2::compute_b_retained_into(
                 &z,
                 warm,
                 &source,
-                &mut self.scratch.b_scratch,
+                &mut scratch.b_scratch,
                 b_cfg,
                 opts.pulse(),
             )
@@ -1886,24 +1945,28 @@ impl ZenpsyReference {
                 r.wants_key(DIAGNOSTIC_ARTIFACT_KEY),
             ];
             let (result, [map, det, art]) = z
-                .compute_with_ref_maps_pulse(
-                    &self.reference,
-                    &source,
-                    dm_opts,
-                    want,
-                    skip,
-                    opts.pulse(),
-                )
+                .compute_with_ref_maps_pulse(reference, &source, dm_opts, want, skip, opts.pulse())
                 .map_err(native)?;
-            self.map = map;
-            self.dir_maps = [det, art];
+            *map_out = map;
+            *dir_maps_out = [det, art];
             result
         } else {
-            z.compute_with_ref_into_pulse(&self.reference, &source, &mut self.scratch, opts.pulse())
+            z.compute_with_ref_into_pulse(reference, &source, scratch, opts.pulse())
                 .map_err(native)?
         };
         opts.checkpoint()?;
         Ok(result)
+    }
+    fn run(&mut self, candidate: &FrameView<'_>, opts: EvalOpts<'_>) -> MetricResult<ZensimResult> {
+        Self::run_into(
+            &self.factory,
+            &self.reference,
+            candidate,
+            opts,
+            &mut self.scratch,
+            &mut self.map,
+            &mut self.dir_maps,
+        )
     }
     fn run_score(
         &mut self,
@@ -1956,7 +2019,7 @@ impl ZenpsyReference {
 impl WarmReference for ZenpsyReference {
     type Output = ZenpsyEvaluation;
     fn score_specs(&self) -> &[ScoreSpec] {
-        core::slice::from_ref(&SCORE)
+        &SCORES
     }
     fn map_specs(&self) -> &[ScoreSpec] {
         self.factory.map_specs()
@@ -1995,6 +2058,51 @@ impl WarmReference for ZenpsyReference {
             emit_score: !(opts.skip_scores() && opts.diagnostics()),
         })
     }
+    fn evaluate_shared(
+        &self,
+        candidate: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Output> {
+        let mut scratch = ZensimScratch::new();
+        let mut map = Vec::new();
+        let mut dir_maps: [Vec<f32>; 2] = Default::default();
+        let result = Self::run_into(
+            &self.factory,
+            &self.reference,
+            candidate,
+            opts,
+            &mut scratch,
+            &mut map,
+            &mut dir_maps,
+        )?;
+        let r = opts.map_request();
+        let out_map = if !r.wants_key(MAP_KEY) {
+            Vec::new()
+        } else if self.reference.b_ref.is_some() {
+            scratch.b_scratch.diffmap
+        } else {
+            map
+        };
+        let out_dir = [
+            if r.wants_key(DIAGNOSTIC_DETAIL_LOSS_KEY) {
+                core::mem::take(&mut dir_maps[0])
+            } else {
+                Vec::new()
+            },
+            if r.wants_key(DIAGNOSTIC_ARTIFACT_KEY) {
+                core::mem::take(&mut dir_maps[1])
+            } else {
+                Vec::new()
+            },
+        ];
+        Ok(ZenpsyEvaluation {
+            result,
+            map: out_map,
+            dir_maps: out_dir,
+            size: candidate.size(),
+            emit_score: !(opts.skip_scores() && opts.diagnostics()),
+        })
+    }
     fn with_evaluation(
         &mut self,
         candidate: &FrameView<'_>,
@@ -2013,6 +2121,9 @@ impl PrepareRegion for ZenpsyReference {
     type Region<'a> = ZenpsyRegion<'a>;
     fn region_memory(&self, _w: u32, _h: u32) -> Option<ReferenceMemory> {
         Some(ReferenceMemory::new(0, None))
+    }
+    fn region_alignment_pixels(&self) -> Option<u32> {
+        self.reference.b_ref.is_some().then_some(8)
     }
     fn plan_region(
         &self,
@@ -2041,7 +2152,7 @@ impl PrepareRegion for ZenpsyReference {
         ))
         .map_err(|e| {
             if e == ZensimError::InvalidRegion {
-                error(ErrorKind::UnsupportedRequest)
+                error(ErrorKind::InvalidInput)
             } else {
                 native(e)
             }
@@ -2076,7 +2187,7 @@ impl PrepareRegion for ZenpsyReference {
         })
         .map_err(|e| {
             if e == ZensimError::InvalidRegion {
-                error(ErrorKind::UnsupportedRequest)
+                error(ErrorKind::InvalidInput)
             } else {
                 native(e)
             }
@@ -2140,7 +2251,7 @@ impl ZenpsyRegion<'_> {
 impl WarmReference for ZenpsyRegion<'_> {
     type Output = ZenpsyEvaluation;
     fn score_specs(&self) -> &[ScoreSpec] {
-        core::slice::from_ref(&SCORE)
+        &SCORES
     }
     fn map_specs(&self) -> &[ScoreSpec] {
         &A_MAPS[..1]
@@ -2168,6 +2279,39 @@ impl WarmReference for ZenpsyRegion<'_> {
         Ok(ZenpsyEvaluation {
             result,
             map: self.map(opts).to_vec(),
+            dir_maps: Default::default(),
+            size: candidate.size(),
+            emit_score: !(opts.skip_scores() && opts.diagnostics()),
+        })
+    }
+    fn evaluate_shared(
+        &self,
+        candidate: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Output> {
+        let z = self.factory.configured(opts)?;
+        let source = Source::new(candidate, self.factory.hdr, opts)?;
+        crate::metric::check_within_max_pixels(source.width(), source.height(), z.max_pixels())
+            .map_err(native)?;
+        let mut scratch = ZensimScratch::new();
+        let result = crate::moments2::compute_b_view_pulse(
+            &z,
+            &self.view,
+            &source,
+            &mut scratch.b_scratch,
+            self.factory.b_map_cfg(opts),
+            opts.pulse(),
+        )
+        .map_err(native)?;
+        opts.checkpoint()?;
+        let map = if opts.diagnostics() {
+            scratch.b_scratch.diffmap
+        } else {
+            Vec::new()
+        };
+        Ok(ZenpsyEvaluation {
+            result,
+            map,
             dir_maps: Default::default(),
             size: candidate.size(),
             emit_score: !(opts.skip_scores() && opts.diagnostics()),
@@ -2205,6 +2349,10 @@ impl ZenpsyPatchSession<'_> {
 
 impl PreparePatchSession for ZenpsyReference {
     type Session<'a> = ZenpsyPatchSession<'a>;
+
+    fn supports_patch_session(&self) -> bool {
+        self.reference.b_ref.is_some()
+    }
 
     fn patch_session_memory(&self) -> Option<ReferenceMemory> {
         self.reference.b_ref.as_deref()?;
@@ -2363,7 +2511,6 @@ impl PatchSession for ZenpsyPatchSession<'_> {
             .session
             .reset_candidate(&source, opts.pulse())
             .map_err(native)?;
-        opts.checkpoint()?;
         Ok(ZenpsyEvaluation {
             result,
             map: Vec::new(),
@@ -2520,6 +2667,64 @@ impl PatchSession for ZenpsyPatchSession<'_> {
         }
         Ok(decision)
     }
+
+    fn as_staged(&self) -> Option<&dyn StagedPatchSession<Output = Self::Output>> {
+        Some(self)
+    }
+
+    fn as_staged_mut(&mut self) -> Option<&mut dyn StagedPatchSession<Output = Self::Output>> {
+        Some(self)
+    }
+}
+
+impl StagedPatchSession for ZenpsyPatchSession<'_> {
+    fn has_staged(&self) -> bool {
+        self.session.has_saved()
+    }
+
+    fn stage_patch(
+        &mut self,
+        region: zp::PixelRect,
+        patch: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+        decide: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<StageDecision>,
+    ) -> MetricResult<StageDecision> {
+        self.check_patch_opts(opts)?;
+        let source = Source::new(patch, self.factory.hdr, opts)?;
+        let staged = self
+            .session
+            .stage_patch(
+                region.x as usize,
+                region.y as usize,
+                region.width as usize,
+                region.height as usize,
+                &source,
+                opts.pulse(),
+            )
+            .map_err(native)?;
+        opts.checkpoint()?;
+        let decision = decide(&EvaluationRef::new(&BorrowedEvaluation {
+            score: Some(staged.score()),
+            maps: [&[], &[], &[]],
+            size: self.size(),
+        }))?;
+        if decision == StageDecision::KeepAsBest {
+            self.session.keep_last_staged_as_best(staged);
+        }
+        Ok(decision)
+    }
+
+    fn commit_staged(&mut self) -> MetricResult<()> {
+        if self.session.commit_saved() {
+            Ok(())
+        } else {
+            Err(error(ErrorKind::InvalidConfig))
+        }
+    }
+
+    fn discard_staged(&mut self) {
+        self.session.discard_saved();
+    }
 }
 
 // Zensim itself is the SDR convenience factory. Explicit HDR display conditions
@@ -2530,13 +2735,16 @@ impl Metric for Zensim {
         ZenpsyMetric::from(self.clone()).id()
     }
     fn score_specs(&self) -> &[ScoreSpec] {
-        core::slice::from_ref(&SCORE)
+        &SCORES
     }
     fn map_specs(&self) -> &[ScoreSpec] {
         ZenpsyMetric::profile_map_specs(self.profile())
     }
     fn min_size(&self) -> Option<(u32, u32)> {
         Some((1, 1))
+    }
+    fn preferred_input_format(&self) -> InputFormatPreference {
+        InputFormatPreference::SrgbU8Packed
     }
     fn plan_resources(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
         ZenpsyMetric::from(self.clone()).plan_resources(query)
@@ -2909,9 +3117,10 @@ mod tests {
         drop(input);
         drop(factory);
         assert_eq!(warm.region_memory(64, 64).unwrap().persistent_bytes, 0);
+        assert_eq!(warm.region_alignment_pixels(), Some(8));
         assert_eq!(
             kind(warm.warm_region(zp::PixelRect::new(1, 0, 64, 64), EvalOpts::new())),
-            ErrorKind::UnsupportedRequest
+            ErrorKind::InvalidInput
         );
         assert_eq!(
             kind(warm.warm_region(zp::PixelRect::new(80, 0, 64, 64), EvalOpts::new())),

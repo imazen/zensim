@@ -36,13 +36,22 @@ println!("{:.2}", result.score());
 Encoders that search for a target score use `ZensimProfile::codec_target()` and score many
 candidates against one reference with `precompute_reference` and `compute_with_ref`.
 
-## Zenpixels and prepared regions
+## Zenpixels, prepared regions, and patch sessions
 
-Enable `zenpsy` to use Zenpixels 0.6 frames with `zensim::zenpsy::ZenpsyMetric`.
-Select `ZensimProfile::codec_target()` for the Zensim-B scorer used by the
-encoder. The shared API exposes score and map metadata, warm references,
-and B region preparation that borrows the parent reference. Import the
-matching frame and metric types from `zensim::zenpsy::zenpsy_api`.
+Enable `zenpsy` to score Zenpixels 0.6 frames through `zensim::zenpsy::ZenpsyMetric`
+(`zenpsy-api 0.1.3`, re-exported at `zensim::zenpsy::zenpsy_api`):
+
+- **Warm references:** Call `prepare_reference` once, then score candidates with
+  `score` (reusing mutable scratch) or `score_shared` (concurrently across threads).
+  Each evaluation emits `zensim` (0–100 perceptual score, higher is better) and
+  `zensim.distance` (power-law linearized distortion distance for RDO, lower is better).
+- **Borrowed B regions:** On `ZensimProfile::B`, `prepare_region` borrows the parent
+  reference cache zero-copy (`8×8` minimum; coordinates and interior dimensions aligned
+  to 8 pixels, with partial right/bottom frame-edge tiles allowed).
+- **Incremental & staged patch sessions:** On `ZensimProfile::B`, `prepare_patch_session`
+  updates a live full-frame candidate over modified rectangles without rescoring unchanged
+  areas. Use `stage_patch` + `commit_staged` (`StagedPatchSession`) when comparing several
+  candidate patches for one block so the winning candidate commits without recomputation.
 
 ## Profiles
 
@@ -117,7 +126,7 @@ warm-reference, borrowed B region, and diagnostic lending adapters; see
 
 ### Production Supply Chain
 
-`zensim` compiles with `#![forbid(unsafe_code)]` and zero third-party image codec dependencies. Default-feature `[dependencies]` graph:
+`zensim` is Pure safe-Rust with zero third-party image codec dependencies. Default-feature `[dependencies]` graph:
 
 - **Imazen-maintained:** `archmage`, `magetypes`, `linear-srgb`, `zenpredict`, `enough`, `how-far` (plus optional `zenpixels`, `zenpsy-api`, and transitive `archmage-macros`, `magemath`, `whereat`, `winarm-cpufeatures`).
 - **Audited external:** `bytemuck` (POD casting), `libm` (`no_std` math), `thiserror` (compile-time error derive), `imgref` + `rgb` (optional `imgref` feature), `rayon` (optional `threads` feature, bringing `rayon-core`, `either`, and `crossbeam-{deque,epoch,utils}`), and `lz4_flex` (pure-Rust LZ4 weight decompression via `zenpredict`).

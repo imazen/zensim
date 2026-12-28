@@ -2,20 +2,20 @@
 use zenpsy_api::zenpixels::PixelRect;
 use zenpsy_testkit::{
     MetricProfile, assert_conformance, check_erased_resource_plan, check_map_semantics,
-    check_metric, check_patch_resource_plan, check_patch_session, check_prepared,
-    check_prepared_resource_plan, check_region_resource_plan, check_regions, check_resource_plan,
-    pulse,
+    check_max_threads_one, check_metric, check_patch_resource_plan, check_patch_session,
+    check_prepare_region, check_prepared, check_prepared_resource_plan, check_region_resource_plan,
+    check_resource_plan, check_staged_patch_session, pulse,
 };
 use zensim::{
     Zensim, ZensimProfile,
-    zenpsy::{MAP_KEY, SCORE_KEY, ZenpsyMetric},
+    zenpsy::{DISTANCE_KEY, MAP_KEY, SCORE_KEY, ZenpsyMetric},
 };
 fn profile() -> MetricProfile {
     MetricProfile::new()
         .with_min_size((1, 1))
         .with_inputs(true, true, true)
         .with_primary_map(Some(MAP_KEY))
-        .with_scalar_keys(&[SCORE_KEY])
+        .with_scalar_keys(&[SCORE_KEY, DISTANCE_KEY])
         .with_max_threads(Some(true))
         .with_regions(vec![PixelRect::new(56, 56, 8, 8)])
 }
@@ -23,12 +23,25 @@ fn profile() -> MetricProfile {
 fn b_metric_prepared_regions_contract() {
     let mut metric = ZenpsyMetric::new(ZensimProfile::B);
     let p = profile();
+    assert_eq!(
+        zenpsy_api::Metric::preferred_input_format(&metric),
+        zenpsy_api::InputFormatPreference::SrgbU8Packed
+    );
+    assert_eq!(
+        zenpsy_api::Metric::preferred_input_format(&Zensim::new(ZensimProfile::B)),
+        zenpsy_api::InputFormatPreference::SrgbU8Packed
+    );
     assert_conformance(check_metric(&mut metric, &p));
+    assert_conformance(check_max_threads_one(&mut metric, &p));
     assert_conformance(check_map_semantics(&mut metric, &p));
     assert_conformance(check_prepared(&mut metric, &p));
     // The full-frame B minimum is one pixel; parent-cache regions require 8x8.
-    assert_conformance(check_regions(&metric, &p.clone().with_min_size((8, 8))));
+    assert_conformance(check_prepare_region(
+        &metric,
+        &p.clone().with_min_size((8, 8)),
+    ));
     assert_conformance(check_patch_session(&metric, &p, 1e-5));
+    assert_conformance(check_staged_patch_session(&metric, &p, 1e-5));
     assert_conformance(check_patch_resource_plan(&metric, &p));
 
     // Resource planning conformance for Profile B (cold, prepared, region, erased)
@@ -45,7 +58,17 @@ fn b_metric_prepared_regions_contract() {
     ));
 
     let mut metric_a = ZenpsyMetric::new(ZensimProfile::A);
+    assert_eq!(
+        zenpsy_api::Metric::preferred_input_format(&metric_a),
+        zenpsy_api::InputFormatPreference::SrgbU8Packed
+    );
+    assert_conformance(check_metric(&mut metric_a, &p));
+    assert_conformance(check_max_threads_one(&mut metric_a, &p));
     assert_conformance(check_map_semantics(&mut metric_a, &p));
+    assert_conformance(check_prepared(&mut metric_a, &p));
+    let p_a_no_patch = p.clone().with_supports_patch_session(false);
+    assert_conformance(check_patch_session(&metric_a, &p_a_no_patch, 1e-5));
+    assert_conformance(check_staged_patch_session(&metric_a, &p_a_no_patch, 1e-5));
     assert_conformance(check_resource_plan(&metric_a, &p));
     assert_conformance(check_prepared_resource_plan(&metric_a, &p));
     assert_conformance(check_erased_resource_plan(
@@ -426,11 +449,16 @@ fn zensim_declares_score_scale_and_density_map_semantics() {
     for profile in [ZensimProfile::B, ZensimProfile::A] {
         let m = ZenpsyMetric::new(profile);
         let scores = m.score_specs();
-        assert_eq!(scores.len(), 1);
+        assert_eq!(scores.len(), 2);
         assert_eq!(scores[0].key(), SCORE_KEY);
         assert_eq!(scores[0].direction(), Direction::Higher);
         assert_eq!(scores[0].perfect(), Some(100.0));
         assert_eq!(scores[0].scale(), ScoreScale::Psychophysical);
+        assert_eq!(scores[1].key(), DISTANCE_KEY);
+        assert_eq!(scores[1].direction(), Direction::Lower);
+        assert_eq!(scores[1].perfect(), Some(0.0));
+        assert_eq!(scores[1].scale(), ScoreScale::LinearEnergy);
+        assert_eq!(scores[1].spatial_pooling(), SpatialPooling::Unspecified);
 
         let maps = m.map_specs();
         assert_eq!(maps.len(), if profile == ZensimProfile::A { 3 } else { 1 });
@@ -551,6 +579,8 @@ fn patch_session_odd_sizes_simd_tiers_regions_and_zero_alloc() {
         let r = fixtures::rgb8(32, 32, 1, false).unwrap();
         let d = fixtures::rgb8(32, 32, 1, true).unwrap();
         let ref_a = prepare_reference(&metric_a, &r.view(), EvalOpts::new()).unwrap();
+        assert!(!ref_a.supports_patch_session());
+        assert_eq!(ref_a.region_alignment_pixels(), None);
         assert_eq!(ref_a.patch_halo_pixels(), None);
         assert!(ref_a.patch_session_memory().is_none());
         assert_eq!(
@@ -569,6 +599,8 @@ fn patch_session_odd_sizes_simd_tiers_regions_and_zero_alloc() {
         );
 
         let ref_b = prepare_reference(&metric_b, &r.view(), EvalOpts::new()).unwrap();
+        assert!(ref_b.supports_patch_session());
+        assert_eq!(ref_b.region_alignment_pixels(), Some(8));
         assert_eq!(ref_b.patch_halo_pixels(), Some(48));
         assert!(ref_b.patch_session_memory().unwrap().persistent_bytes > 0);
         let mut sess = ref_b
@@ -917,6 +949,42 @@ fn full_zenpixels_format_matrix_parity_zero_alloc_and_rejections() {
             alloc_patch.count_total, 0,
             "{label} patch allocated {alloc_patch:?}"
         );
+        // Verify steady-state StagedPatchSession (stage KeepAsBest + Discard + commit_staged)
+        // allocates zero bytes on the heap after warming the dual staged slots.
+        {
+            use zenpsy_api::StageDecision;
+            let _ = sess
+                .stage_patch(rect, &patch, EvalOpts::new(), &mut |_| {
+                    Ok(StageDecision::KeepAsBest)
+                })
+                .unwrap();
+            let _ = sess
+                .stage_patch(rect, &patch, EvalOpts::new(), &mut |_| {
+                    Ok(StageDecision::Discard)
+                })
+                .unwrap();
+            sess.discard_staged();
+            let alloc_staged = allocation_counter::measure(|| {
+                let dec1 = sess
+                    .stage_patch(rect, &patch, EvalOpts::new(), &mut |ev| {
+                        assert_eq!(ev.rdo_score().unwrap().spec.key(), DISTANCE_KEY);
+                        Ok(StageDecision::KeepAsBest)
+                    })
+                    .unwrap();
+                assert_eq!(dec1, StageDecision::KeepAsBest);
+                let dec2 = sess
+                    .stage_patch(rect, &patch, EvalOpts::new(), &mut |_| {
+                        Ok(StageDecision::Discard)
+                    })
+                    .unwrap();
+                assert_eq!(dec2, StageDecision::Discard);
+                sess.commit_staged().unwrap();
+            });
+            assert_eq!(
+                alloc_staged.count_total, 0,
+                "{label} staged patch allocated {alloc_staged:?}"
+            );
+        }
         let (w, h) = r.size();
         let full_patch = PixelRect::new(0, 0, w, h);
         let applied = sess.apply_patch(full_patch, r, EvalOpts::new()).unwrap();
@@ -1435,6 +1503,144 @@ fn full_zenpixels_format_matrix_parity_zero_alloc_and_rejections() {
         assert!(
             (a_pq_16 - a_pq_oracle).abs() <= 1e-5,
             "Profile A BT2020 PQ RGB16 {a_pq_16} != {a_pq_oracle}"
+        );
+    }
+
+    // 8. Cancelled `reset_candidate` preserves committed state and any staged patch at every stop
+    //    point, and `zensim.distance` preserves NaN rather than collapsing it to 0.0.
+    {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zenpsy_api::{
+            PatchSession, PreparePatchSession, PrepareReference, StageDecision, StagedPatchSession,
+            WarmReference,
+        };
+
+        struct StopAt {
+            checks: Arc<AtomicUsize>,
+            stop_at: usize,
+        }
+        impl enough::Stop for StopAt {
+            fn check(&self) -> Result<(), enough::StopReason> {
+                if self.checks.fetch_add(1, Ordering::Relaxed) >= self.stop_at {
+                    Err(enough::StopReason::Cancelled)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let rgb8_fmt = ZpFormat::new(
+            SampleLayout::RGB8,
+            color(Primaries::Bt709, Transfer::Srgb, ZpAlpha::None),
+        )
+        .unwrap();
+        let r_f = pack_view(&u8_ref, w, h, &rgb8_fmt);
+        let c_f = pack_view(&u8_cand, w, h, &rgb8_fmt);
+        let other: Vec<[u8; 3]> = u8_ref
+            .iter()
+            .map(|p| [255 - p[0], 255 - p[1], 255 - p[2]])
+            .collect();
+        let o_f = pack_view(&other, w, h, &rgb8_fmt);
+
+        let warm = sdr_metric.warm_reference(&r_f, EvalOpts::new()).unwrap();
+        let mut sess = warm.warm_patch_session(&c_f, EvalOpts::new()).unwrap();
+        let rect = PixelRect::new(8, 8, 16, 16);
+        let patch = r_f.crop(rect).unwrap();
+        let expected_probe = sess
+            .probe_patch(rect, &patch, EvalOpts::new())
+            .unwrap()
+            .result
+            .score()
+            .to_bits();
+        let mut expected_cur = 0u64;
+        sess.with_current(&mut |e| {
+            expected_cur = e.primary_score().unwrap().value.to_bits();
+            Ok(())
+        })
+        .unwrap();
+
+        // Count checkpoints in a full reset first.
+        let count_arc = Arc::new(AtomicUsize::new(0));
+        let pulse_count = zenpsy_api::how_far::StopOnly::new(StopAt {
+            checks: Arc::clone(&count_arc),
+            stop_at: usize::MAX,
+        });
+        let _ = sess
+            .reset_candidate(&o_f, EvalOpts::new().with_pulse(&pulse_count))
+            .unwrap();
+        let total_checks = count_arc.load(Ordering::Relaxed);
+        assert!(
+            total_checks >= 3,
+            "expected multiple reset checkpoints, got {total_checks}"
+        );
+
+        // Restore baseline, stage a patch, and cancel reset at EVERY checkpoint.
+        let _ = sess.reset_candidate(&c_f, EvalOpts::new()).unwrap();
+        let _ = sess
+            .stage_patch(rect, &patch, EvalOpts::new(), &mut |_| {
+                Ok(StageDecision::KeepAsBest)
+            })
+            .unwrap();
+        assert!(sess.has_staged());
+        for stop_at in 0..total_checks {
+            let stop = StopAt {
+                checks: Arc::new(AtomicUsize::new(0)),
+                stop_at,
+            };
+            let pulse = zenpsy_api::how_far::StopOnly::new(stop);
+            let err = sess
+                .reset_candidate(&o_f, EvalOpts::new().with_pulse(&pulse))
+                .err()
+                .expect("expected cancelled reset");
+            assert_eq!(
+                zenpsy_api::stop_reason(&err),
+                Some(zenpsy_api::StopReason::Cancelled)
+            );
+            assert!(
+                sess.has_staged(),
+                "cancelled reset at {stop_at} cleared staged patch"
+            );
+            let mut cur_after = 0u64;
+            sess.with_current(&mut |e| {
+                cur_after = e.primary_score().unwrap().value.to_bits();
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                cur_after, expected_cur,
+                "cancelled reset at {stop_at} mutated current score"
+            );
+            let probe_after = sess
+                .probe_patch(rect, &patch, EvalOpts::new())
+                .unwrap()
+                .result
+                .score()
+                .to_bits();
+            assert_eq!(
+                probe_after, expected_probe,
+                "cancelled reset at {stop_at} corrupted planes"
+            );
+        }
+        // Staged patch from before all cancelled resets still commits cleanly to the exact oracle.
+        sess.commit_staged().unwrap();
+        let mut committed_cur = 0u64;
+        sess.with_current(&mut |e| {
+            committed_cur = e.primary_score().unwrap().value.to_bits();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(committed_cur, expected_probe);
+
+        // NaN preservation: score_to_linear_distance must not turn NaN into 0.0.
+        let mut nan_eval = warm.evaluate_shared(&c_f, EvalOpts::new()).unwrap();
+        nan_eval.result = zensim::ZensimResult::nan();
+        let nan_dist = zenpsy_api::Evaluation::score(&nan_eval, DISTANCE_KEY)
+            .unwrap()
+            .value;
+        assert!(
+            nan_dist.is_nan(),
+            "expected NaN distance for NaN score, got {nan_dist}"
         );
     }
 }
