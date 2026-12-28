@@ -371,6 +371,9 @@ impl<'a, 'p> Source<'a, 'p> {
         {
             return Err(error(ErrorKind::Resource));
         }
+        if hdr.is_none() && !frame.hdr().is_empty() {
+            return Err(error(ErrorKind::UnsupportedInput));
+        }
         let (packed, primaries) = match frame {
             FrameView::Packed(p) => {
                 if !p.orientation().is_identity() {
@@ -549,9 +552,10 @@ impl ImageSource for Source<'_, '_> {
             (FrameView::Packed(p), Some(PackedKind::RgbF32Srgb)) => {
                 for (pixel, bytes) in out[..w].iter_mut().zip(p.row(y as u32).as_chunks::<12>().0) {
                     *pixel = core::array::from_fn(|c| {
-                        linear_srgb::precise::srgb_to_linear(f32::from_ne_bytes(
-                            bytes[c * 4..c * 4 + 4].try_into().unwrap(),
-                        ))
+                        linear_srgb::precise::srgb_to_linear(
+                            f32::from_ne_bytes(bytes[c * 4..c * 4 + 4].try_into().unwrap())
+                                .clamp(0.0, 1.0),
+                        )
                     });
                 }
             }
@@ -937,7 +941,7 @@ fn validate_zensim_spec(spec: &FrameSpec, hdr: Option<HdrEncoding>) -> MetricRes
     if w == 0 || h == 0 {
         return Err(error(ErrorKind::InvalidInput));
     }
-    if spec.orientation() != zp::Orientation::Identity {
+    if spec.orientation() != zp::Orientation::Identity || (hdr.is_none() && spec.has_hdr()) {
         return Err(error(ErrorKind::UnsupportedInput));
     }
     let (srgb_u8, primaries, is_planar) = match spec.layout() {
@@ -1619,9 +1623,14 @@ fn plan_zensim(
                 return Err(error(ErrorKind::UnsupportedRequest));
             }
             let (bw, bh) = bound_size.unwrap_or_else(|| query.reference().size());
+            let c = query.effective_candidate();
+            let _ = validate_zensim_spec(c, metric.hdr)?;
             let _ = check_dims_and_limits(region.width, region.height, metric, query)?;
             if region.x.checked_add(region.width).is_none_or(|e| e > bw)
                 || region.y.checked_add(region.height).is_none_or(|e| e > bh)
+                || query
+                    .candidate()
+                    .is_some_and(|cand| cand.size() != (region.width, region.height))
             {
                 return Err(error(ErrorKind::DimensionMismatch));
             }

@@ -65,7 +65,7 @@ zenpsy-api = { version = "0.1.2", default-features = false, features = ["impleme
 
 [dev-dependencies]
 allocation-counter = "0.8.1"
-zenpsy-testkit = "0.1.2"
+zenpsy-testkit = "0.1.1"
 zenbench = { workspace = true }
 image = { workspace = true }
 # Builds synthetic bakes for the layout tests; stripped from the published manifest.

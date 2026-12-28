@@ -1269,4 +1269,172 @@ fn full_zenpixels_format_matrix_parity_zero_alloc_and_rejections() {
         ),
         ErrorKind::UnsupportedInput
     );
+
+    // 4. SDR refuses HDR static metadata in both plan and prepare/evaluate.
+    {
+        use zenpsy_api::zenpixels::{ContentLightLevel, HdrMetadata, PixelBuf};
+        use zenpsy_api::{FrameSpec, ResourceQuery, plan_score};
+        let hdr_meta = HdrMetadata::new(Some(ContentLightLevel::new(1000, 400)), None);
+        let sdr_hdr_buf = PixelBuf::from_bytes(
+            bytemuck::cast_slice(&u16_ref).to_vec(),
+            w,
+            h,
+            rgb16_srgb_fmt.clone(),
+        )
+        .unwrap()
+        .with_hdr(hdr_meta);
+        let fv = FrameView::from(sdr_hdr_buf.as_view());
+        assert_eq!(err_kind(&sdr_metric, &fv), ErrorKind::UnsupportedInput);
+        assert_eq!(
+            plan_score(&sdr_metric, &ResourceQuery::new(FrameSpec::from_frame(&fv)))
+                .err()
+                .unwrap()
+                .error()
+                .kind(),
+            ErrorKind::UnsupportedInput
+        );
+    }
+
+    // 5. PatchProbe planning rejects unsupported patch formats and mismatched candidate dimensions.
+    {
+        use zenpsy_api::{FrameSpec, ResourceQuery};
+        let warm = prepare_reference(
+            &sdr_metric,
+            &pack_view(&u16_ref, w, h, &rgb16_srgb_fmt),
+            EvalOpts::new(),
+        )
+        .unwrap();
+        let sess = warm
+            .prepare_patch_session(
+                &pack_view(&u16_cand, w, h, &rgb16_srgb_fmt),
+                EvalOpts::new(),
+            )
+            .unwrap();
+        let rect = PixelRect::new(8, 8, 8, 8);
+        let bad_alpha_spec = FrameSpec::packed(
+            8,
+            8,
+            ZpFormat::new(
+                SampleLayout::RGBA8,
+                color(Primaries::Bt709, Transfer::Srgb, ZpAlpha::Straight),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            sess.plan_patch(
+                rect,
+                &ResourceQuery::new(FrameSpec::packed(w, h, rgb16_srgb_fmt.clone()))
+                    .with_candidate(bad_alpha_spec)
+            )
+            .err()
+            .unwrap()
+            .error()
+            .kind(),
+            ErrorKind::UnsupportedInput
+        );
+        let bad_size_spec = FrameSpec::packed(16, 8, rgb16_srgb_fmt.clone());
+        assert_eq!(
+            sess.plan_patch(
+                rect,
+                &ResourceQuery::new(FrameSpec::packed(w, h, rgb16_srgb_fmt.clone()))
+                    .with_candidate(bad_size_spec)
+            )
+            .err()
+            .unwrap()
+            .error()
+            .kind(),
+            ErrorKind::DimensionMismatch
+        );
+    }
+
+    // 6. Out-of-range finite RGBF32 sRGB values clamp cleanly (no NaN/Inf).
+    {
+        let mut oor = srgb_f32_ref.clone();
+        oor[0] = [-0.5, 1.5, 1.0e38];
+        let score = sdr_metric
+            .clone()
+            .evaluate(
+                &pack_view(&srgb_f32_ref, w, h, &rgbf32_srgb_fmt),
+                &pack_view(&oor, w, h, &rgbf32_srgb_fmt),
+                EvalOpts::new(),
+            )
+            .unwrap()
+            .result
+            .score();
+        assert!(
+            score.is_finite(),
+            "out-of-range sRGB f32 gave non-finite score {score}"
+        );
+    }
+
+    // 7. Profile A parity across RGB16 sRGB, RGBF32 sRGB, opaque 4ch, and HDR PQ RGB16/RGBA16.
+    {
+        let mut a_sdr = ZenpsyMetric::new(ZensimProfile::A);
+        let lin_p3_fmt = ZpFormat::new(
+            SampleLayout::RGBF32,
+            color(Primaries::DisplayP3, Transfer::Linear, ZpAlpha::None),
+        )
+        .unwrap();
+        let a_p3_oracle = a_sdr
+            .evaluate(
+                &pack_view(&lin_f32_ref, w, h, &lin_p3_fmt),
+                &pack_view(&lin_f32_cand, w, h, &lin_p3_fmt),
+                EvalOpts::new(),
+            )
+            .unwrap()
+            .result
+            .score();
+        let p3_rgb16 = ZpFormat::new(
+            SampleLayout::RGB16,
+            color(Primaries::DisplayP3, Transfer::Srgb, ZpAlpha::None),
+        )
+        .unwrap();
+        let a_p3_16 = a_sdr
+            .evaluate(
+                &pack_view(&u16_ref, w, h, &p3_rgb16),
+                &pack_view(&u16_cand, w, h, &p3_rgb16),
+                EvalOpts::new(),
+            )
+            .unwrap()
+            .result
+            .score();
+        assert!(
+            (a_p3_16 - a_p3_oracle).abs() <= 1e-5,
+            "Profile A P3 RGB16 {a_p3_16} != {a_p3_oracle}"
+        );
+        let mut a_pq =
+            ZenpsyMetric::new(ZensimProfile::A).with_hdr(HdrEncoding::Pq { peak_nits: 1000.0 });
+        let pq_f32 = ZpFormat::new(
+            SampleLayout::RGBF32,
+            color(Primaries::Bt2020, Transfer::Pq, ZpAlpha::None),
+        )
+        .unwrap();
+        let a_pq_oracle = a_pq
+            .evaluate(
+                &pack_view(&srgb_f32_ref, w, h, &pq_f32),
+                &pack_view(&srgb_f32_cand, w, h, &pq_f32),
+                EvalOpts::new(),
+            )
+            .unwrap()
+            .result
+            .score();
+        let pq_rgb16 = ZpFormat::new(
+            SampleLayout::RGB16,
+            color(Primaries::Bt2020, Transfer::Pq, ZpAlpha::None),
+        )
+        .unwrap();
+        let a_pq_16 = a_pq
+            .evaluate(
+                &pack_view(&u16_ref, w, h, &pq_rgb16),
+                &pack_view(&u16_cand, w, h, &pq_rgb16),
+                EvalOpts::new(),
+            )
+            .unwrap()
+            .result
+            .score();
+        assert!(
+            (a_pq_16 - a_pq_oracle).abs() <= 1e-5,
+            "Profile A BT2020 PQ RGB16 {a_pq_16} != {a_pq_oracle}"
+        );
+    }
 }

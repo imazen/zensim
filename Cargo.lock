@@ -2197,7 +2197,8 @@ dependencies = [
 [[package]]
 name = "zenpsy-api"
 version = "0.1.2"
-source = "git+https://github.com/imazen/zenpsy.git?rev=8a594d5#8a594d5e05a8dceb52a9c50f7d34c9c75b7a1418"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "daa785df9bd403ca91cb35d4eaf7ad1a9d8c07cf57f3760b6f922f6cedf6a3f1"
 dependencies = [
  "archmage",
  "enough",
@@ -2210,8 +2211,9 @@ dependencies = [
 
 [[package]]
 name = "zenpsy-testkit"
-version = "0.1.2"
-source = "git+https://github.com/imazen/zenpsy.git?rev=8a594d5#8a594d5e05a8dceb52a9c50f7d34c9c75b7a1418"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8051e89188e7a360591f1620c22d41afd1ea051333bb704d90bbcda088cdb4f"
 dependencies = [
  "bytemuck",
  "how-far",
