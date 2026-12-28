@@ -306,25 +306,45 @@ A does not expose this B-specific parent-moment region operation.
 
 ## zenpsy-api integration
 
-The opt-in `zenpsy` feature implements `Metric` and `PrepareReference` on
-`Zensim` for SDR input. `zenpsy::ZenpsyMetric` defaults to B and also supports A;
-its `.with_hdr(encoding)` configures explicit HDR display conditions. It accepts
-sRGB RGB8 and native F32 RGB packed or planar input in sRGB, Display P3, or
-BT.2020 primaries. HDR transfer tags must match that explicit configuration.
-Linear HDR samples are absolute nits: relative diffuse-white metadata is
-refused. HLG input must be scene code values, since the configured display
-model performs the rendering. Unsupported layouts, non-finite active samples,
-alpha, range, matrix, and pending orientation are refused.
+The opt-in `zenpsy` feature (`zenpsy-api 0.1.3`) implements `Metric` and
+`PrepareReference` on `Zensim` for SDR input. `zenpsy::ZenpsyMetric` defaults
+to B and also supports A; its `.with_hdr(encoding)` configures explicit HDR
+display conditions and `.for_rdo(profile)` selects the RDO diffmap preset.
+It accepts packed sRGB (`RGB8`, `RGB16`, `RGBF32`, opaque `RGBA8`/`BGRA8`/`RGBA16`,
+`RGBX8`/`BGRX8`), packed linear `RGBF32`, and independently-strided planar `F32`
+RGB in sRGB, Display P3, or BT.2020 primaries. `preferred_input_format()`
+reports `SrgbU8Packed` for SDR, `LinearRgbF32Packed` for linear HDR (absolute
+nits), and `Unspecified` for PQ/HLG. HDR transfer tags must match the explicit
+configuration; linear HDR refuses relative diffuse-white metadata; HLG input
+must be scene code values. Unsupported layouts, non-finite active samples,
+non-opaque alpha, narrow range, YCbCr matrices, and pending orientation are
+refused.
 
-Prepared references own their caches and retain no caller pixels or controls.
-`PrepareRegion` borrows B's parent-cache views, without caller crop pixels;
-A returns `UnsupportedRequest` for regions. The adapter runs serially, honoring
-any `max_threads` ceiling, and checks operation-local cancellation and pixel
-limits. Scalar key `zensim` retains the native score (higher is better, perfect
-100); diagnostic key `zensim.diffmap` retains default native diffmap units
-(lower is better, perfect zero). Maps are off by default. B's `with_evaluation`
-lends its actual retained `WarmBScratch` map; requesting an owned result copies
-the requested map. `release_scratch` frees candidate buffers while retaining
-the reference cache. Factory memory estimates include owned cache storage;
-`ZenpsyReference::persistent_bytes` reports actual allocation sizes. Candidate
-scratch estimates are unknown. B regions add zero persistent reference bytes.
+Prepared references (`ZenpsyReference`) own their caches, retain no caller
+pixels or controls, and implement both mutable `evaluate` and concurrent
+`&self` `evaluate_shared` (checked callers use `prepare_reference`, then
+`score` or `score_shared`). `PrepareRegion` borrows B's parent-cache views
+with `region_alignment_pixels() == Some(8)` (minimum `8×8`, with partial
+right/bottom frame-edge tiles allowed; misaligned rectangles fail with
+`ErrorKind::InvalidInput`, and A returns `UnsupportedRequest`).
+
+Profile B also implements `PreparePatchSession` (`supports_patch_session()` is
+`true` on B and `false` on A, with `patch_halo_pixels() == Some(48)`) and
+`StagedPatchSession` (`as_staged` / `as_staged_mut`) on `ZenpsyPatchSession`
+so encoder loops can compare multiple block candidates and commit the winner
+without recomputing or allocating in steady state.
+
+The adapter honors `Zensim::with_parallel` and `EvalOpts::with_max_threads`
+(falling back to serial execution when capped to 1 thread), plus operation-local
+cancellation and pixel limits. Scalar keys emitted are `zensim` (primary
+`Psychophysical` 0–100 score, higher is better, perfect `100.0`) and
+`zensim.distance` (`((100 - score).max(0) / 18)^(1/0.7)`, lower is better,
+perfect `0.0`, declared `LinearEnergy` so `rdo_score()` selects the uncompressed
+monotone rescaling). Diagnostic maps are off by default: `zensim.diffmap`
+(`MapNormalization::Density`, `SpatialPooling::Mean`) on A and B, plus
+`detail_loss` and `artifact` on A, with `with_map_only` / `skip_scores`
+supported. B's `with_evaluation` lends its retained `WarmBScratch` map;
+`release_scratch` frees transient candidate and staged buffers while keeping
+the reference cache. Closed-form CPU and host-memory plans (`plan_resources`,
+`plan_prepare`, `plan_eval`, `plan_region`, `plan_patch_session`, `plan_patch`)
+cover cold, warm, region, and dual-slot staged patch operations.

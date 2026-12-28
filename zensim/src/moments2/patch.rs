@@ -191,6 +191,7 @@ struct PatchScratch {
     pair_bot: Vec<f32>,
     haar_dummy_out: Vec<f32>,
     staged: [StagedScale; 4],
+    saved: [StagedScale; 4],
     b_scorer: Option<BakeScorer<'static>>,
 }
 
@@ -204,6 +205,9 @@ impl PatchScratch {
         self.pair_bot = Vec::new();
         self.haar_dummy_out = Vec::new();
         for s in &mut self.staged {
+            s.release();
+        }
+        for s in &mut self.saved {
             s.release();
         }
         // Keep `b_scorer` (`BakeScorer`) as it's tiny and avoids reloading on next probe.
@@ -254,6 +258,7 @@ pub(crate) struct WarmBPatchSession<'a> {
     current_identical: bool,
     generation: u64,
     old_cache: Option<OldHaloCache>,
+    saved_eval: Option<StagedEval>,
     scratch: PatchScratch,
 }
 
@@ -274,21 +279,24 @@ pub(crate) fn retained_bytes_estimate(w: usize, h: usize) -> Option<u64> {
 }
 
 /// Closed-form transient scratch bytes for probing/applying a patch of size `(pw, ph)`
-/// on a frame of size `(w, h)`.
+/// on a frame of size `(w, h)`. Returns `(single_slot_bytes, dual_slot_staged_bytes)` so
+/// callers can report single-probe expected scratch alongside the dual-buffer upper bound
+/// used by [`zenpsy_api::StagedPatchSession`].
 pub(crate) fn patch_scratch_bytes_estimate(
     w: usize,
     h: usize,
     pw: usize,
     ph: usize,
-) -> Option<u64> {
+) -> Option<(u64, u64)> {
     let g = super::geometry_4(w, h);
     let row_len = pw
         .checked_next_multiple_of(MAX_LANES)?
         .checked_add(MAX_LANES)? as u64;
-    let mut bytes = row_len.checked_mul(3 * 4)?;
+    let mut shared = row_len.checked_mul(3 * 4)?;
     // Pair assembly + linear row conversion headroom
-    bytes = bytes.checked_add((pw.max(4) as u64).checked_mul(32)?)?;
+    shared = shared.checked_add((pw.max(4) as u64).checked_mul(32)?)?;
 
+    let mut slot_bytes = 0u64;
     let mut mw = pw;
     let mut mh = ph;
     for (s, shape) in g.iter().enumerate() {
@@ -302,11 +310,13 @@ pub(crate) fn patch_scratch_bytes_estimate(
         let staged_f = mh_u
             .checked_mul(pix_stride.checked_add(hm1_stride)?)?
             .checked_mul(m_ch)?;
-        bytes = bytes.checked_add(patch_f.checked_add(staged_f)?.checked_mul(4)?)?;
+        slot_bytes = slot_bytes.checked_add(patch_f.checked_add(staged_f)?.checked_mul(4)?)?;
         mw = mw.div_ceil(2) + 1;
         mh = mh.div_ceil(2) + 1;
     }
-    Some(bytes)
+    let single = shared.checked_add(slot_bytes)?;
+    let dual = single.checked_add(slot_bytes)?;
+    Some((single, dual))
 }
 
 impl<'a> WarmBPatchSession<'a> {
@@ -336,9 +346,10 @@ impl<'a> WarmBPatchSession<'a> {
             current_identical: true,
             generation: 0,
             old_cache: None,
+            saved_eval: None,
             scratch: PatchScratch::default(),
         };
-        session.reset_candidate(baseline, pulse)?;
+        session.reset_candidate_with_atomicity(baseline, pulse, false)?;
         Ok(session)
     }
 
@@ -363,7 +374,27 @@ impl<'a> WarmBPatchSession<'a> {
     }
 
     pub(crate) fn release_scratch(&mut self) {
+        self.saved_eval = None;
         self.scratch.release();
+    }
+
+    #[inline]
+    pub(crate) fn has_saved(&self) -> bool {
+        self.saved_eval.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn discard_saved(&mut self) {
+        self.saved_eval = None;
+    }
+
+    /// Save the just-staged candidate (`self.scratch.staged`) into the dedicated
+    /// saved-best slot via an O(1) buffer swap of the 4 scale scratch slots
+    /// (zero heap allocation; copies the fixed-size `StagedEval` summary).
+    #[inline]
+    pub(crate) fn keep_last_staged_as_best(&mut self, eval: StagedEval) {
+        core::mem::swap(&mut self.scratch.staged, &mut self.scratch.saved);
+        self.saved_eval = Some(eval);
     }
 
     pub(crate) fn current_result(&self) -> ZensimResult {
@@ -381,11 +412,25 @@ impl<'a> WarmBPatchSession<'a> {
         result.with_profile(crate::ZensimProfile::B)
     }
 
-    /// Replace the entire live candidate, reusing all allocated pyramid planes.
+    /// Replace the entire live candidate.
+    ///
+    /// When `pulse.may_stop()` is `true`, builds the new pyramid in temporary planes and
+    /// swaps atomically on success so any cancellation preserves both committed state and
+    /// any previously staged candidate. When `pulse.may_stop()` is `false`, reuses the
+    /// existing allocated planes in place with zero heap allocation.
     pub(crate) fn reset_candidate(
         &mut self,
         baseline: &impl ImageSource,
         pulse: &dyn Pulse,
+    ) -> Result<ZensimResult, ZensimError> {
+        self.reset_candidate_with_atomicity(baseline, pulse, pulse.may_stop())
+    }
+
+    fn reset_candidate_with_atomicity(
+        &mut self,
+        baseline: &impl ImageSource,
+        pulse: &dyn Pulse,
+        atomic: bool,
     ) -> Result<ZensimResult, ZensimError> {
         let g = self.view.geometry;
         if baseline.width() != g[0].width || baseline.height() != g[0].height {
@@ -397,31 +442,35 @@ impl<'a> WarmBPatchSession<'a> {
             session: &'s mut WarmBPatchSession<'a>,
             feed: RowFeed<'s, S>,
             pulse: &'s dyn Pulse,
+            atomic: bool,
         }
         impl<S: ImageSource> KernelCall<Result<(), ZensimError>> for ResetCall<'_, '_, S> {
             fn call<K: Moments2Kernels>(&mut self, math: K) -> Result<(), ZensimError> {
                 self.session
-                    .reset_candidate_impl(math, self.feed, self.pulse)
+                    .reset_candidate_impl(math, self.feed, self.pulse, self.atomic)
             }
         }
         dispatch_with_kernels(ResetCall {
             session: self,
             feed,
             pulse,
+            atomic,
         })?;
         Ok(self.current_result())
     }
 
-    fn reset_candidate_impl<K: Moments2Kernels, S: ImageSource>(
-        &mut self,
+    fn fill_candidate_scales<K: Moments2Kernels, S: ImageSource>(
         math: K,
+        view: WarmRefView<'_>,
         feed: RowFeed<'_, S>,
         pulse: &dyn Pulse,
-    ) -> Result<(), ZensimError> {
-        let g = self.view.geometry;
+        scales: &mut [CandidateScale; 4],
+        scratch: &mut PatchScratch,
+    ) -> Result<StripAcc, ZensimError> {
+        let g = view.geometry;
         let mut acc = StripAcc::default();
-        let row_len = self.scales[0].pixel_stride;
-        for row in &mut self.scratch.row_xyb {
+        let row_len = scales[0].pixel_stride;
+        for row in &mut scratch.row_xyb {
             if row.len() < row_len {
                 row.resize(row_len, 0.0);
             }
@@ -432,17 +481,11 @@ impl<'a> WarmBPatchSession<'a> {
 
         // 1. Load scale-0 XYB rows and accumulate dst_xyb_sum.
         for y in 0..g[0].height {
-            load_feed_row(
-                math,
-                feed,
-                y,
-                &mut self.scratch.convert,
-                &mut self.scratch.row_xyb,
-            );
+            load_feed_row(math, feed, y, &mut scratch.convert, &mut scratch.row_xyb);
             for c in 0..3 {
-                let src_row = &self.scratch.row_xyb[c][RADIUS..RADIUS + g[0].width];
+                let src_row = &scratch.row_xyb[c][RADIUS..RADIUS + g[0].width];
                 acc.dst_xyb_sum[c] += math.sum_plane_row(src_row);
-                let dst_row = self.scales[0].pixel_row_mut(c, y);
+                let dst_row = scales[0].pixel_row_mut(c, y);
                 dst_row[RADIUS..RADIUS + g[0].width].copy_from_slice(src_row);
                 if c == 1 {
                     mirror_plane(dst_row, g[0].width);
@@ -457,7 +500,7 @@ impl<'a> WarmBPatchSession<'a> {
             let parent_h = g[s].height;
             let child_w = g[s + 1].width;
             let child_h = g[s + 1].height;
-            let (parent_slice, rest) = self.scales.split_at_mut(s + 1);
+            let (parent_slice, rest) = scales.split_at_mut(s + 1);
             let parent = &parent_slice[s];
             let child = &mut rest[0];
             for cy in 0..child_h {
@@ -469,7 +512,7 @@ impl<'a> WarmBPatchSession<'a> {
                     let out_row = child.pixel_row_mut(c, cy);
                     if s < 2 && (c == 0 || c == 2) {
                         let hc = usize::from(c == 2);
-                        let haar = &self.view.haar[s];
+                        let haar = &view.haar[s];
                         let off = cy * haar.stride;
                         math.downsample_haar_warm_row::<false>(
                             &haar.ha[hc][off..off + child_w],
@@ -491,30 +534,31 @@ impl<'a> WarmBPatchSession<'a> {
                     }
                 }
             }
+            pace.step(1)?;
         }
 
         // 3. Compute horizontal box sums `hm1` and full-frame vertical moments at all 4 scales.
         for (s, &geom) in g.iter().enumerate() {
-            let padded = self.scales[s].padded;
+            let padded = scales[s].padded;
             for &c in moment_channels(s) {
                 for y in 0..geom.height {
-                    let p_stride = self.scales[s].pixel_stride;
+                    let p_stride = scales[s].pixel_stride;
                     let pix_start = y * p_stride;
                     let hm1_start = y * padded;
-                    let pix_slice = &self.scales[s].pixels[c][pix_start..pix_start + p_stride];
-                    let hm1_slice = &mut self.scales[s].hm1[c][hm1_start..hm1_start + padded];
+                    let pix_slice = &scales[s].pixels[c][pix_start..pix_start + p_stride];
+                    let hm1_slice = &mut scales[s].hm1[c][hm1_start..hm1_start + padded];
                     math.horizontal_dist_1m_row(pix_slice, OFFSETS[c], hm1_slice, padded);
                 }
                 for y in 0..geom.height {
                     let center = y as isize;
                     let taps_bc = core::array::from_fn::<_, TAPS, _>(|i| {
                         let ry = y_tap(center + i as isize - RADIUS as isize, geom.height);
-                        self.scales[s].hm1_row(c, ry)
+                        scales[s].hm1_row(c, ry)
                     });
                     let y_b = y_tap(center - 1, geom.height);
                     let y_a = y_tap(center + 1, geom.height);
                     let (ref_before, ref_center, ref_after, mean_a_row, sa_row) = if s < 2 {
-                        let yv = &self.view.y_scales[s];
+                        let yv = &view.y_scales[s];
                         (
                             yv.pixel_neighbor(y, -1),
                             yv.pixel_row(y),
@@ -523,7 +567,7 @@ impl<'a> WarmBPatchSession<'a> {
                             yv.sa_row(y),
                         )
                     } else {
-                        let sv = &self.view.subs[s - 2];
+                        let sv = &view.subs[s - 2];
                         (
                             sv.pixel_neighbor(c, y, -1),
                             sv.pixel_row(c, y),
@@ -533,9 +577,9 @@ impl<'a> WarmBPatchSession<'a> {
                         )
                     };
                     let pixels = PixelStencil {
-                        before: [ref_before, self.scales[s].pixel_row(c, y_b)],
-                        center: [ref_center, self.scales[s].pixel_row(c, y)],
-                        after: [ref_after, self.scales[s].pixel_row(c, y_a)],
+                        before: [ref_before, scales[s].pixel_row(c, y_b)],
+                        center: [ref_center, scales[s].pixel_row(c, y)],
+                        after: [ref_after, scales[s].pixel_row(c, y_a)],
                         width: geom.width,
                         height: geom.height,
                         y,
@@ -555,16 +599,54 @@ impl<'a> WarmBPatchSession<'a> {
             pace.step(1)?;
         }
         pace.finish()?;
+        Ok(acc)
+    }
 
-        let eval = self.finalize_acc(acc)?;
-        self.acc = eval.acc;
-        self.current_features = eval.features;
-        self.current_mean_offset = eval.mean_offset;
-        self.current_raw = eval.raw;
-        self.current_score = eval.score;
-        self.current_identical = eval.all_zero;
-        self.generation = self.generation.wrapping_add(1);
-        self.old_cache = None;
+    fn reset_candidate_impl<K: Moments2Kernels, S: ImageSource>(
+        &mut self,
+        math: K,
+        feed: RowFeed<'_, S>,
+        pulse: &dyn Pulse,
+        atomic: bool,
+    ) -> Result<(), ZensimError> {
+        if atomic {
+            let g = self.view.geometry;
+            let mut new_scales = [
+                CandidateScale::alloc(g[0], 0),
+                CandidateScale::alloc(g[1], 1),
+                CandidateScale::alloc(g[2], 2),
+                CandidateScale::alloc(g[3], 3),
+            ];
+            let acc = Self::fill_candidate_scales(
+                math,
+                self.view,
+                feed,
+                pulse,
+                &mut new_scales,
+                &mut self.scratch,
+            )?;
+            let eval = self.finalize_acc(acc)?;
+            // Final cancellation check before the atomic state swap so callers never
+            // observe `Cancelled` after committed state has already been replaced.
+            pulse.check()?;
+            self.scales = new_scales;
+            self.commit_eval_state(&eval);
+            self.old_cache = None;
+            self.saved_eval = None;
+        } else {
+            let acc = Self::fill_candidate_scales(
+                math,
+                self.view,
+                feed,
+                pulse,
+                &mut self.scales,
+                &mut self.scratch,
+            )?;
+            let eval = self.finalize_acc(acc)?;
+            self.commit_eval_state(&eval);
+            self.old_cache = None;
+            self.saved_eval = None;
+        }
         Ok(())
     }
 
@@ -1069,12 +1151,13 @@ impl<'a> WarmBPatchSession<'a> {
         old_acc
     }
 
-    /// Commit the exact patch most recently evaluated by [`Self::stage_patch`].
-    /// Performs O(patch + halo_rows) slice copies with zero recomputation.
-    pub(crate) fn commit_staged(&mut self, eval: &StagedEval) {
-        let g = self.view.geometry;
-        for (s, &geom) in g.iter().enumerate() {
-            let st = &self.scratch.staged[s];
+    fn apply_staged_scales(
+        geometry: &[Geometry; 4],
+        scales: &mut [CandidateScale; 4],
+        staged: &[StagedScale; 4],
+    ) {
+        for (s, &geom) in geometry.iter().enumerate() {
+            let st = &staged[s];
             let (mx0, mx1, my0, my1) = (st.mx0, st.mx1, st.my0, st.my1);
             let (hx0, hx1) = (st.hx0, st.hx1);
             let mw = mx1 - mx0;
@@ -1082,7 +1165,7 @@ impl<'a> WarmBPatchSession<'a> {
             let hm1_stride = st.hm1_stride;
             let need_mirror =
                 mx0 <= RADIUS || mx1 + 2 * RADIUS >= geom.width || geom.width <= 2 * RADIUS + 1;
-            let scale_comm = &mut self.scales[s];
+            let scale_comm = &mut scales[s];
 
             for c in 0..3 {
                 let is_moment = s >= 2 || c == 1;
@@ -1106,6 +1189,9 @@ impl<'a> WarmBPatchSession<'a> {
                 }
             }
         }
+    }
+
+    fn commit_eval_state(&mut self, eval: &StagedEval) {
         self.acc = eval.acc;
         self.current_features = eval.features;
         self.current_mean_offset = eval.mean_offset;
@@ -1113,5 +1199,25 @@ impl<'a> WarmBPatchSession<'a> {
         self.current_score = eval.score;
         self.current_identical = eval.all_zero;
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Commit the exact patch most recently evaluated by [`Self::stage_patch`].
+    /// Performs O(patch + halo_rows) slice copies with zero recomputation, and
+    /// invalidates any previously saved best candidate.
+    pub(crate) fn commit_staged(&mut self, eval: &StagedEval) {
+        Self::apply_staged_scales(&self.view.geometry, &mut self.scales, &self.scratch.staged);
+        self.commit_eval_state(eval);
+        self.saved_eval = None;
+    }
+
+    /// Commit the candidate previously saved via [`Self::keep_last_staged_as_best`].
+    /// Returns `false` (leaving committed state untouched) when no candidate is saved.
+    pub(crate) fn commit_saved(&mut self) -> bool {
+        let Some(eval) = self.saved_eval.take() else {
+            return false;
+        };
+        Self::apply_staged_scales(&self.view.geometry, &mut self.scales, &self.scratch.saved);
+        self.commit_eval_state(&eval);
+        true
     }
 }

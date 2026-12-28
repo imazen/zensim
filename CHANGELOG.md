@@ -40,7 +40,10 @@
 #### Added
 - `ZensimProfile::A` (`zensim-a`, `latest()`): general-purpose monotone MLP model (`weights/rev7_mix_h128_2026-11-03.bin`, `docs/PROFILES.md`, `docs/MODEL_A_REPORT.md` `588e38a7`).
 - `ZensimProfile::B` (`zensim-b`, `codec_target()`): fast 288-input certified-monotone `RefMoments2` codec-tuning model (`weights/zensim_b_d1_2026-11-28.bin`, 8,293 B) with `v4x`/`v4`/`v3`/`neon`/`wasm128`/`scalar` SIMD kernels, `WarmRefMoments2` cached-reference scoring (`1.484` `bc` blurs/px, 0-ULP cold/warm/thread parity, zero-allocation `ZensimScratch` reuse), multi-scale `compute_with_diffmap`, `203 cd/m²` `compute_hdr`, and cancellation.
-- Opt-in `zenpsy` feature (`zenpsy-api 0.1.1`): typed `ZenpsyMetric`, owned `ZenpsyReference` warm preparation, borrowed `ZenpsyRegion` parent-cache B regions, explicit diagnostics, retained B diffmap lending, closed-form CPU/RAM resource planning (`MetricCostProfile`) for Profile A & B across cold/warm/parallel/sequential modes, and explicit map/score semantics (`#23`).
+- Opt-in `zenpsy` feature (`zenpsy-api 0.1.3`):
+  - `ZenpsyMetric` and `ZenpsyReference` warm-reference scoring (`score` and concurrent `score_shared`), explicit `zensim` + `zensim.distance` scalar metadata, and closed-form CPU/memory resource planning across Profile A and B (`#23`).
+  - Incremental `PatchSession` and `StagedPatchSession` on `ZensimProfile::B` (`supports_patch_session()` returns `true` on B and `false` on A) for zero-allocation multi-candidate block RDO, plus borrowed B regions (`region_alignment_pixels() == Some(8)`) (`#29`).
+  - RDO diffmap presets (`ZenpsyMetric::for_rdo`), directional A maps (`detail_loss`, `artifact`), map-only `skip_scores` evaluation, `preferred_input_format` hints (`SrgbU8Packed` on SDR), and full SDR/HDR RGB16, RGBF32, and opaque 4-channel ingress (`#26`, `#29`).
 - `StridedPlanar`: native independent-stride `f32` RGB ingress for SDR linear light and declared Linear/PQ/HLG HDR with bit-exact parity vs packed paths.
 - `Zensim::compute_hdr` and `HdrEncoding` (`Linear`, `Pq`, `Hlg`): absolute-light HDR scoring at 203 cd/m² SDR white; rejects mismatched automatic/explicit HDR tags before decoding.
 - `GamutMapping::Preserve` opt-in for Display P3 and BT.2020 SDR input (clipping remains default).
@@ -57,7 +60,7 @@
 - Share diffmap scoring and mask/sqrt/crop postprocessing across RGB and planar paths; bound borrowed-region SIMD tail loads so edge regions borrow parent reference planes without copying.
 - Use `mul_add_relaxed` SIMD spelling for `magetypes 0.9.33`, clean up scalar `wasm32` unused-SIMD warnings, and package badge-free `README.crates.md`.
 - Remove obsolete research feature families, flags, and commentary after cutting from `imazen/zensimx` (bit-identical to research on split parity).
-- Dependencies: `zenpredict 0.2`, `enough 0.4`, `how-far 0.1`, `libm 0.2`, `archmage`/`magetypes 0.9.33`, `linear-srgb` (locked `0.6.15`), optional `zenpixels 0.6` and `zenpsy-api 0.1.1`.
+- Dependencies: `zenpredict 0.2`, `enough 0.4`, `how-far 0.1`, `libm 0.2`, `archmage`/`magetypes 0.9.33`, `linear-srgb 0.7.1` (`#28`), optional `zenpixels 0.6` and `zenpsy-api 0.1.3`.
 
 #### Fixed
 - Recover usable state after lock poisoning via `PoisonError::into_inner` across `DEALLOC_THREAD`, cached profile/bake metadata `RwLock`s, and `feature_v2_blocks` (`#24`).
