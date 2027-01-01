@@ -7,17 +7,17 @@ use alloc::vec::Vec;
 use crate::c::bin4_l2::{
     Bin4L2Accumulator, Bin4L2Planes, CleanCoreL2Kernel, bin4_decimate_stripe_horiz,
 };
-use crate::c::block_simd::PreparedBlock16;
+use crate::c::block_simd::{Block16L1Reuse, PreparedBlock16, eval_block16_prepared_into};
 use crate::c::color_space::CleanCoreColorSpace;
 use crate::c::error::{
     ZensimCError, ZensimCResult, check_pulse, try_vec_f32, try_vec_with_capacity,
 };
 use crate::c::features::ref_f1_from_g;
 use crate::c::input::{ImageInput, PixelFrame, convert_rows_to_color_space, validate_image_input};
-use crate::c::model::ZensimCModel;
+use crate::c::model::{ModelExecPlan, ZensimCModel};
 #[cfg(any(feature = "zenpsy", feature = "training"))]
 use crate::c::patch16::ZensimCPatch16Session;
-use crate::c::patch16::{Patch16Acc, eval_block16_sparse_const};
+use crate::c::patch16::{Block16L2, Patch16Acc, eval_block16_sparse_into};
 use crate::c::pyramid::{
     CoarseRefPlanes, StripeScratch, V26StripeScratch, assemble_clean_core_v26_coarse,
     compute_clean_pc_l2, extract_block16_from_stripe, haar2d_plane, haar2d_plane_ll_only,
@@ -33,6 +33,9 @@ use crate::c::v26::{self, D_CLEAN_V26, D_REF_CTX};
 pub struct ZensimCPreparedRef {
     pub(crate) color_space: CleanCoreColorSpace,
     pub(crate) l2_kernel: CleanCoreL2Kernel,
+    has_swd_l0: bool,
+    has_swd_l1: bool,
+    has_p8_std: bool,
     pub(crate) w: usize,
     pub(crate) h: usize,
     pub(crate) nbx: usize,
@@ -63,6 +66,9 @@ pub struct ZensimCPreparedRef {
     ra4_l: Vec<f32>,
     rb4_l: Vec<f32>,
     bin4_l2: Option<Bin4L2Planes>,
+    mad_hi_l0_theta: Vec<f32>,
+    mad_lo_l1_r_stats: Vec<[f32; 3]>,
+    mad_lo_l2_r_stats: Vec<[f32; 3]>,
 }
 
 impl core::fmt::Debug for ZensimCPreparedRef {
@@ -82,10 +88,19 @@ impl ZensimCPreparedRef {
         model: &ZensimCModel,
         pulse: Option<&dyn how_far::Pulse>,
     ) -> ZensimCResult<Self> {
-        Self::try_new_in_color_space_with_kernel(
+        let plan = model.exec_plan();
+        let need_mad_l0_theta = (!model.is_patch16() && (plan.mad_mask & (1 << 0)) != 0)
+            || (model.is_patch16() && (model.mad_zh_mask() & crate::c::v26_mad::MAD_ZH_HI_L0) != 0);
+        let need_mad_lo_stats = !model.is_patch16() && (plan.mad_mask & ((1 << 4) | (1 << 5))) != 0;
+        Self::try_new_in_color_space_with_kernel_and_flags(
             r.as_input(),
             model.color_space_internal(),
             model.l2_kernel_internal(),
+            plan.swd_l0,
+            plan.swd_l1,
+            plan.p8_tex,
+            need_mad_l0_theta,
+            need_mad_lo_stats,
             pulse,
         )
     }
@@ -112,6 +127,31 @@ impl ZensimCPreparedRef {
         l2_kernel: CleanCoreL2Kernel,
         pulse: Option<&dyn how_far::Pulse>,
     ) -> ZensimCResult<Self> {
+        Self::try_new_in_color_space_with_kernel_and_flags(
+            r,
+            color_space,
+            l2_kernel,
+            true,
+            true,
+            true,
+            true,
+            true,
+            pulse,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_new_in_color_space_with_kernel_and_flags(
+        r: ImageInput<'_>,
+        color_space: CleanCoreColorSpace,
+        l2_kernel: CleanCoreL2Kernel,
+        need_swd_l0: bool,
+        need_swd_l1: bool,
+        need_p8_std: bool,
+        need_mad_l0_theta: bool,
+        need_mad_lo_stats: bool,
+        pulse: Option<&dyn how_far::Pulse>,
+    ) -> ZensimCResult<Self> {
         check_pulse(pulse)?;
         validate_image_input(r)?;
         let (w, h) = r.dims();
@@ -123,6 +163,8 @@ impl ZensimCPreparedRef {
         let nbx = w.div_ceil(16);
         let nby = h.div_ceil(16);
         let n_blks = nbx * nby;
+        let w_l1 = w.div_ceil(2);
+        let h_l1 = h.div_ceil(2);
         let w_l2 = w.div_ceil(4);
         let h_l2 = h.div_ceil(4);
         let m2 = w_l2 * h_l2;
@@ -130,6 +172,60 @@ impl ZensimCPreparedRef {
         let bin4_hp0 = l2_kernel.hp0();
 
         let mut blocks = try_vec_with_capacity(n_blks, "CleanCorePrepared blocks")?;
+        let mut mad_hi_l0_theta = if need_mad_l0_theta {
+            try_vec_with_capacity(
+                w.div_ceil(8) * h.div_ceil(8),
+                "CleanCorePrepared mad_l0_theta",
+            )?
+        } else {
+            Vec::new()
+        };
+        let mut mad_lo_l1_r_stats = if need_mad_lo_stats {
+            try_vec_with_capacity(
+                w_l1.div_ceil(4) * h_l1.div_ceil(4),
+                "CleanCorePrepared mad_lo_l1",
+            )?
+        } else {
+            Vec::new()
+        };
+        let mut mad_lo_l2_r_stats = if need_mad_lo_stats {
+            try_vec_with_capacity(
+                w_l2.div_ceil(4) * h_l2.div_ceil(4),
+                "CleanCorePrepared mad_lo_l2",
+            )?
+        } else {
+            Vec::new()
+        };
+        let mut mad_l1_rh_buf = if need_mad_lo_stats {
+            try_vec_f32(w_l1 * 8, "CleanCorePrepared mad_l1_rh")?
+        } else {
+            Vec::new()
+        };
+        let mut mad_l1_rv_buf = if need_mad_lo_stats {
+            try_vec_f32(w_l1 * 8, "CleanCorePrepared mad_l1_rv")?
+        } else {
+            Vec::new()
+        };
+        let mut mad_l1_rd_buf = if need_mad_lo_stats {
+            try_vec_f32(w_l1 * 8, "CleanCorePrepared mad_l1_rd")?
+        } else {
+            Vec::new()
+        };
+        let mut mad_l2_rh_buf = if need_mad_lo_stats {
+            try_vec_f32(w_l2 * 4, "CleanCorePrepared mad_l2_rh")?
+        } else {
+            Vec::new()
+        };
+        let mut mad_l2_rv_buf = if need_mad_lo_stats {
+            try_vec_f32(w_l2 * 4, "CleanCorePrepared mad_l2_rv")?
+        } else {
+            Vec::new()
+        };
+        let mut mad_l2_rd_buf = if need_mad_lo_stats {
+            try_vec_f32(w_l2 * 4, "CleanCorePrepared mad_l2_rd")?
+        } else {
+            Vec::new()
+        };
         let mut ry_l2 = try_vec_f32(m2, "CleanCorePrepared ry_l2")?;
         let mut ry2_h = if use_bin4 {
             Vec::new()
@@ -161,6 +257,7 @@ impl ZensimCPreparedRef {
             let rh = (h - y0).min(16);
             let n = w * rh;
             sc.ensure_ref_only(w, n)?;
+            let l1_rh = rh.div_ceil(2);
             let l2_y0 = by * 4;
             let l2_rh = rh.div_ceil(4);
             convert_rows_to_color_space(
@@ -175,6 +272,9 @@ impl ZensimCPreparedRef {
                 &mut sc.rb[..n],
                 color_space,
             )?;
+            if need_mad_l0_theta {
+                crate::c::v26_mad::precompute_hi_l0_theta(&sc.ry[..n], w, rh, &mut mad_hi_l0_theta);
+            }
             if let Some(acc) = bin4_acc.as_mut() {
                 let st = bin4_decimate_stripe_horiz(
                     &sc.ry[..n],
@@ -194,7 +294,14 @@ impl ZensimCPreparedRef {
                 extract_block16_from_stripe(&sc.ry[..n], w, rh, bx, &mut b_ry);
                 extract_block16_from_stripe(&sc.ra[..n], w, rh, bx, &mut b_ra);
                 extract_block16_from_stripe(&sc.rb[..n], w, rh, bx, &mut b_rb);
-                let pb = PreparedBlock16::new(&b_ry, &b_ra, &b_rb);
+                let pb = PreparedBlock16::new_with_flags(
+                    &b_ry,
+                    &b_ra,
+                    &b_rb,
+                    need_swd_l0,
+                    need_swd_l1,
+                    need_p8_std,
+                );
 
                 let x2_base = bx_i * 4;
                 let x2_lim = (w_l2 - x2_base).min(4);
@@ -209,11 +316,60 @@ impl ZensimCPreparedRef {
                     ra_l2[dst..dst + x2_lim].copy_from_slice(&pb.ra2_l[src..src + x2_lim]);
                     rb_l2[dst..dst + x2_lim].copy_from_slice(&pb.rb2_l[src..src + x2_lim]);
                 }
+                if need_mad_lo_stats {
+                    let mut ry1_h = [0.0f32; 64];
+                    let mut ry1_d = [0.0f32; 64];
+                    let mut ry2_h = [0.0f32; 16];
+                    let mut ry2_v = [0.0f32; 16];
+                    let mut ry2_d = [0.0f32; 16];
+                    v26::compute_ref_mad_lo_planes(
+                        &pb, &mut ry1_h, &mut ry1_d, &mut ry2_h, &mut ry2_v, &mut ry2_d,
+                    );
+                    let x1_base = bx_i * 8;
+                    let x1_lim = (w_l1 - x1_base).min(8);
+                    for ly1 in 0..l1_rh {
+                        let dst = ly1 * w_l1 + x1_base;
+                        let src = ly1 * 8;
+                        mad_l1_rh_buf[dst..dst + x1_lim].copy_from_slice(&ry1_h[src..src + x1_lim]);
+                        mad_l1_rv_buf[dst..dst + x1_lim]
+                            .copy_from_slice(&pb.ry1_h[src..src + x1_lim]);
+                        mad_l1_rd_buf[dst..dst + x1_lim].copy_from_slice(&ry1_d[src..src + x1_lim]);
+                    }
+                    let x2_base = bx_i * 4;
+                    let x2_lim = (w_l2 - x2_base).min(4);
+                    for ly2 in 0..l2_rh {
+                        let dst = ly2 * w_l2 + x2_base;
+                        let src = ly2 * 4;
+                        mad_l2_rh_buf[dst..dst + x2_lim].copy_from_slice(&ry2_h[src..src + x2_lim]);
+                        mad_l2_rv_buf[dst..dst + x2_lim].copy_from_slice(&ry2_v[src..src + x2_lim]);
+                        mad_l2_rd_buf[dst..dst + x2_lim].copy_from_slice(&ry2_d[src..src + x2_lim]);
+                    }
+                }
                 stripe_ref_g[0] += pb.ref_g[0];
                 stripe_ref_g[1] += pb.ref_g[1];
                 stripe_ref_g[2] += pb.ref_g[2];
                 stripe_ref_ctx.add_block(&pb);
                 blocks.push(pb);
+            }
+            if need_mad_lo_stats {
+                let m1_s = w_l1 * l1_rh;
+                let m2_s = w_l2 * l2_rh;
+                crate::c::v26_mad::precompute_lo_r_stats(
+                    &mad_l1_rh_buf[..m1_s],
+                    &mad_l1_rv_buf[..m1_s],
+                    &mad_l1_rd_buf[..m1_s],
+                    w_l1,
+                    l1_rh,
+                    &mut mad_lo_l1_r_stats,
+                );
+                crate::c::v26_mad::precompute_lo_r_stats(
+                    &mad_l2_rh_buf[..m2_s],
+                    &mad_l2_rv_buf[..m2_s],
+                    &mad_l2_rd_buf[..m2_s],
+                    w_l2,
+                    l2_rh,
+                    &mut mad_lo_l2_r_stats,
+                );
             }
             ref_g_tot[0] += stripe_ref_g[0];
             ref_g_tot[1] += stripe_ref_g[1];
@@ -242,6 +398,9 @@ impl ZensimCPreparedRef {
         Ok(Self {
             color_space,
             l2_kernel,
+            has_swd_l0: need_swd_l0,
+            has_swd_l1: need_swd_l1,
+            has_p8_std: need_p8_std,
             w,
             h,
             nbx,
@@ -272,6 +431,9 @@ impl ZensimCPreparedRef {
             ra4_l,
             rb4_l,
             bin4_l2,
+            mad_hi_l0_theta,
+            mad_lo_l1_r_stats,
+            mad_lo_l2_r_stats,
         })
     }
 
@@ -331,6 +493,9 @@ impl ZensimCPreparedRef {
             + self.rb4_l.capacity();
         blk_bytes
             + f32_elems * 4
+            + self.mad_hi_l0_theta.capacity() * 4
+            + self.mad_lo_l1_r_stats.capacity() * 12
+            + self.mad_lo_l2_r_stats.capacity() * 12
             + self
                 .bin4_l2
                 .as_ref()
@@ -481,6 +646,7 @@ impl ZensimCPreparedRef {
             need_coarse,
             model.uses_v25_extra(),
             model.uses_v26_block(),
+            model.exec_plan(),
             max_threads,
             pulse,
         )?;
@@ -507,6 +673,7 @@ impl ZensimCPreparedRef {
             true,
             true,
             true,
+            ModelExecPlan::FULL,
             max_threads,
             pulse,
         )
@@ -522,6 +689,7 @@ impl ZensimCPreparedRef {
         need_coarse: bool,
         use_v25_extra: bool,
         use_v26_block: bool,
+        plan: ModelExecPlan,
         max_threads: usize,
         pulse: Option<&dyn how_far::Pulse>,
     ) -> ZensimCResult<([f32; D_CLEAN_V26], Vec<f32>)> {
@@ -640,23 +808,63 @@ impl ZensimCPreparedRef {
                 let mut mad_zh_acc = crate::c::v26_mad::MadZhAcc::default();
                 let (mut b_dy, mut b_da, mut b_db) = ([0.0f32; 256], [0.0f32; 256], [0.0f32; 256]);
                 let mut b_map = [0.0f32; 256];
+                let mut l1_reuse = Block16L1Reuse::default();
+                let mut l2_buf = Block16L2::default();
+                let mut mp_buf = v26::Block16MadPlanes::default();
 
+                let need_pb_rebuild = (plan.swd_l0 && !self.has_swd_l0)
+                    || (plan.swd_l1 && !self.has_swd_l1)
+                    || (plan.p8_tex && !self.has_p8_std);
                 if !need_coarse && !need_mad {
                     // Const-generic monomorphized sparse zero-halo stripe loop: dead feature
                     // branches are compiled out across the entire `0..nbx` block sweep.
                     let mad_planes = (mad_zh_mask & crate::c::v26_mad::MAD_ZH_NEEDS_PLANES) != 0;
                     let has_mad = mad_zh_mask != 0;
                     let l2_pair_lim = (w_l2 / 8) * 2;
+                    let ntw0 = w.div_ceil(8);
+                    let has_l0_theta = !self.mad_hi_l0_theta.is_empty();
+                    let l0_th_y0 = by * 2;
+                    let l0_th_rows = rh.div_ceil(8);
                     macro_rules! run_sparse_stripe {
-                        ($v25x:expr, $v26b:expr, $mp:expr, $hm:expr) => {{
+                        ($v26b:expr, $mp:expr, $hm:expr) => {{
                             for bx_i in 0..nbx {
                                 let bx = bx_i * 16;
                                 extract_block16_from_stripe(&sc.base.dy[..n], w, rh, bx, &mut b_dy);
                                 extract_block16_from_stripe(&sc.base.da[..n], w, rh, bx, &mut b_da);
                                 extract_block16_from_stripe(&sc.base.db[..n], w, rh, bx, &mut b_db);
-                                let pb = &self.blocks[by * nbx + bx_i];
+                                let pb_cached = &self.blocks[by * nbx + bx_i];
+                                let pb_rebuilt;
+                                let pb = if need_pb_rebuild {
+                                    pb_rebuilt = PreparedBlock16::new_with_flags(
+                                        &pb_cached.ry0,
+                                        &pb_cached.ra0,
+                                        &pb_cached.rb0,
+                                        plan.swd_l0,
+                                        plan.swd_l1,
+                                        plan.p8_tex,
+                                    );
+                                    &pb_rebuilt
+                                } else {
+                                    pb_cached
+                                };
                                 let bw = (w - bx).min(16);
-                                let blk = eval_block16_sparse_const::<$v25x, $v26b, $mp, $hm>(
+                                let mut blk_th = [0.0f32; 4];
+                                let precomp_th = if $hm && has_l0_theta {
+                                    let t_cols = bw.div_ceil(8);
+                                    let tx0 = bx_i * 2;
+                                    let mut k = 0usize;
+                                    for dy in 0..l0_th_rows {
+                                        let row = (l0_th_y0 + dy) * ntw0 + tx0;
+                                        for dx in 0..t_cols {
+                                            blk_th[k] = self.mad_hi_l0_theta[row + dx];
+                                            k += 1;
+                                        }
+                                    }
+                                    Some(&blk_th[..k])
+                                } else {
+                                    None
+                                };
+                                eval_block16_sparse_into::<$v26b, $mp, $hm>(
                                     pb,
                                     &b_dy,
                                     &b_da,
@@ -666,8 +874,12 @@ impl ZensimCPreparedRef {
                                     rh,
                                     mad_zh_mask,
                                     bx_i < l2_pair_lim,
+                                    precomp_th,
+                                    plan,
+                                    &mut patch,
+                                    &mut l1_reuse,
+                                    &mut mp_buf,
                                 );
-                                patch.add_assign_flags(&blk, $v25x, $v26b, mad_zh_mask);
                                 if map_coeffs.is_some() {
                                     for ly in 0..rh {
                                         let dst = ly * w + bx;
@@ -679,47 +891,57 @@ impl ZensimCPreparedRef {
                             }
                         }};
                     }
-                    match (use_v25_extra, use_v26_block, mad_planes, has_mad) {
-                        (false, false, false, false) => {
-                            run_sparse_stripe!(false, false, false, false)
-                        }
-                        (false, true, false, false) => {
-                            run_sparse_stripe!(false, true, false, false)
-                        }
-                        (true, false, false, false) => {
-                            run_sparse_stripe!(true, false, false, false)
-                        }
-                        (true, true, false, false) => run_sparse_stripe!(true, true, false, false),
-                        (false, false, false, true) => {
-                            run_sparse_stripe!(false, false, false, true)
-                        }
-                        (false, true, false, true) => run_sparse_stripe!(false, true, false, true),
-                        (true, false, false, true) => run_sparse_stripe!(true, false, false, true),
-                        (true, true, false, true) => run_sparse_stripe!(true, true, false, true),
-                        (false, false, true, _) => run_sparse_stripe!(false, false, true, true),
-                        (false, true, true, _) => run_sparse_stripe!(false, true, true, true),
-                        (true, false, true, _) => run_sparse_stripe!(true, false, true, true),
-                        (true, true, true, _) => run_sparse_stripe!(true, true, true, true),
+                    match (use_v26_block, mad_planes, has_mad) {
+                        (false, false, false) => run_sparse_stripe!(false, false, false),
+                        (true, false, false) => run_sparse_stripe!(true, false, false),
+                        (false, false, true) => run_sparse_stripe!(false, false, true),
+                        (true, false, true) => run_sparse_stripe!(true, false, true),
+                        (false, true, _) => run_sparse_stripe!(false, true, true),
+                        (true, true, _) => run_sparse_stripe!(true, true, true),
                     }
                     v26_acc = patch.v26;
                     mad_zh_acc = core::mem::take(&mut patch.mad_zh);
                 } else {
+                    let need_v26_call = if need_mad {
+                        plan.mad_needs_l1_l2_planes() || plan.v26_block
+                    } else {
+                        (mad_zh_mask & crate::c::v26_mad::MAD_ZH_NEEDS_PLANES) != 0 || use_v26_block
+                    };
                     for bx_i in 0..nbx {
                         let bx = bx_i * 16;
                         extract_block16_from_stripe(&sc.base.dy[..n], w, rh, bx, &mut b_dy);
                         extract_block16_from_stripe(&sc.base.da[..n], w, rh, bx, &mut b_da);
                         extract_block16_from_stripe(&sc.base.db[..n], w, rh, bx, &mut b_db);
-                        let pb = &self.blocks[by * nbx + bx_i];
-                        let (blk_acc, b2) =
-                            crate::c::block_simd::eval_block16_prepared_with_opt_map_mode(
-                                pb,
-                                &b_dy,
-                                &b_da,
-                                &b_db,
-                                map_coeffs.map(|mc| (&mut b_map, mc)),
-                                need_coarse || use_v25_extra,
+                        let pb_cached = &self.blocks[by * nbx + bx_i];
+                        let pb_rebuilt;
+                        let pb = if need_pb_rebuild {
+                            pb_rebuilt = PreparedBlock16::new_with_flags(
+                                &pb_cached.ry0,
+                                &pb_cached.ra0,
+                                &pb_cached.rb0,
+                                plan.swd_l0,
+                                plan.swd_l1,
+                                plan.p8_tex,
                             );
-                        patch.add_assign(&blk_acc);
+                            &pb_rebuilt
+                        } else {
+                            pb_cached
+                        };
+                        eval_block16_prepared_into(
+                            pb,
+                            &b_dy,
+                            &b_da,
+                            &b_db,
+                            map_coeffs.map(|mc| (&mut b_map, mc)),
+                            plan,
+                            &mut patch,
+                            if need_v26_call {
+                                Some(&mut l1_reuse)
+                            } else {
+                                None
+                            },
+                            if need_coarse { Some(&mut l2_buf) } else { None },
+                        );
                         if map_coeffs.is_some() {
                             let bw = (w - bx).min(16);
                             for ly in 0..rh {
@@ -729,37 +951,95 @@ impl ZensimCPreparedRef {
                             }
                         }
                         if need_mad {
-                            let (blk_v26, mp) =
-                                v26::eval_block16_v26_extra(pb, &b_dy, &b_da, &b_db);
-                            v26_acc.add_assign(&blk_v26);
-
-                            let x0_lim = (w - bx).min(16);
-                            for ly in 0..rh {
-                                sc.base.ry[ly * w + bx..ly * w + bx + x0_lim]
-                                    .copy_from_slice(&pb.ry0[ly * 16..ly * 16 + x0_lim]);
+                            if plan.mad_needs_l1_l2_planes() {
+                                v26::eval_block16_v26_extra_into(
+                                    pb,
+                                    &b_dy,
+                                    &b_da,
+                                    &b_db,
+                                    Some(&l1_reuse),
+                                    Some(&mut mp_buf),
+                                    plan,
+                                    &mut v26_acc,
+                                );
+                                sc.scatter_mad_block_masked(
+                                    bx_i,
+                                    w_l1,
+                                    l1_rh,
+                                    w_l2,
+                                    l2_rh,
+                                    &mp_buf,
+                                    plan.mad_mask,
+                                    self.mad_lo_l1_r_stats.is_empty(),
+                                    self.mad_lo_l2_r_stats.is_empty(),
+                                );
+                            } else if plan.v26_block {
+                                v26::eval_block16_v26_extra_into(
+                                    pb,
+                                    &b_dy,
+                                    &b_da,
+                                    &b_db,
+                                    Some(&l1_reuse),
+                                    None,
+                                    plan,
+                                    &mut v26_acc,
+                                );
                             }
-                            sc.scatter_mad_block(bx_i, w_l1, l1_rh, w_l2, l2_rh, &mp);
+                            if (plan.mad_mask & (1 << 0)) != 0 {
+                                let x0_lim = (w - bx).min(16);
+                                for ly in 0..rh {
+                                    sc.base.ry[ly * w + bx..ly * w + bx + x0_lim]
+                                        .copy_from_slice(&pb.ry0[ly * 16..ly * 16 + x0_lim]);
+                                }
+                            }
                         } else if (mad_zh_mask & crate::c::v26_mad::MAD_ZH_NEEDS_PLANES) != 0 {
-                            let (blk_v26, mp) =
-                                v26::eval_block16_v26_extra(pb, &b_dy, &b_da, &b_db);
                             if use_v26_block {
-                                v26_acc.add_assign(&blk_v26);
+                                v26::eval_block16_v26_extra_into(
+                                    pb,
+                                    &b_dy,
+                                    &b_da,
+                                    &b_db,
+                                    Some(&l1_reuse),
+                                    Some(&mut mp_buf),
+                                    plan,
+                                    &mut v26_acc,
+                                );
+                            } else {
+                                let mut tmp_v26 = v26::V26BlockAcc::default();
+                                v26::eval_block16_v26_extra_into(
+                                    pb,
+                                    &b_dy,
+                                    &b_da,
+                                    &b_db,
+                                    Some(&l1_reuse),
+                                    Some(&mut mp_buf),
+                                    plan,
+                                    &mut tmp_v26,
+                                );
                             }
                             let bw = (w - bx).min(16);
                             mad_zh_acc.push_block16(
                                 &pb.ry0,
                                 &b_dy,
-                                Some(&mp),
+                                Some(&mp_buf),
                                 bw,
                                 rh,
                                 mad_zh_mask,
                                 bx_i < (w_l2 / 8) * 2,
+                                None,
                             );
                         } else {
                             if use_v26_block {
-                                let blk_v26 =
-                                    v26::eval_block16_v26_extra_only(pb, &b_dy, &b_da, &b_db);
-                                v26_acc.add_assign(&blk_v26);
+                                v26::eval_block16_v26_extra_into(
+                                    pb,
+                                    &b_dy,
+                                    &b_da,
+                                    &b_db,
+                                    Some(&l1_reuse),
+                                    None,
+                                    plan,
+                                    &mut v26_acc,
+                                );
                             }
                             if mad_zh_mask != 0 {
                                 let bw = (w - bx).min(16);
@@ -771,6 +1051,7 @@ impl ZensimCPreparedRef {
                                     rh,
                                     mad_zh_mask,
                                     bx_i < (w_l2 / 8) * 2,
+                                    None,
                                 );
                             }
                         }
@@ -782,24 +1063,60 @@ impl ZensimCPreparedRef {
                                 let dst = ly2 * w_l2 + x2_base;
                                 let src = ly2 * 4;
                                 s_dy_l2[dst..dst + x2_lim]
-                                    .copy_from_slice(&b2.dy[src..src + x2_lim]);
+                                    .copy_from_slice(&l2_buf.dy[src..src + x2_lim]);
                                 s_da_l2[dst..dst + x2_lim]
-                                    .copy_from_slice(&b2.da[src..src + x2_lim]);
+                                    .copy_from_slice(&l2_buf.da[src..src + x2_lim]);
                                 s_db_l2[dst..dst + x2_lim]
-                                    .copy_from_slice(&b2.db[src..src + x2_lim]);
+                                    .copy_from_slice(&l2_buf.db[src..src + x2_lim]);
                                 if !use_bin4 {
                                     s_dy2_h[dst..dst + x2_lim]
-                                        .copy_from_slice(&b2.dy_h[src..src + x2_lim]);
+                                        .copy_from_slice(&l2_buf.dy_h[src..src + x2_lim]);
                                     s_dy2_v[dst..dst + x2_lim]
-                                        .copy_from_slice(&b2.dy_v[src..src + x2_lim]);
+                                        .copy_from_slice(&l2_buf.dy_v[src..src + x2_lim]);
                                 }
                             }
                         }
                     }
                 }
 
-                if need_mad {
-                    sc.push_to_mad_acc(&mut mad_acc, w, rh, w_l1, l1_rh, w_l2, l2_rh);
+                if need_mad && plan.mad_mask != 0 {
+                    let theta_l0 = if !self.mad_hi_l0_theta.is_empty() {
+                        let ntw0 = w.div_ceil(8);
+                        let s0 = (by * 2) * ntw0;
+                        let e0 = (by * 2 + rh.div_ceil(8)) * ntw0;
+                        Some(&self.mad_hi_l0_theta[s0..e0])
+                    } else {
+                        None
+                    };
+                    let lo_l1 = if !self.mad_lo_l1_r_stats.is_empty() {
+                        let ntw1 = w_l1.div_ceil(4);
+                        let s1 = (by * 2) * ntw1;
+                        let e1 = (by * 2 + l1_rh.div_ceil(4)) * ntw1;
+                        Some(&self.mad_lo_l1_r_stats[s1..e1])
+                    } else {
+                        None
+                    };
+                    let lo_l2 = if !self.mad_lo_l2_r_stats.is_empty() {
+                        let ntw2 = w_l2.div_ceil(4);
+                        let s2 = by * ntw2;
+                        let e2 = (by + l2_rh.div_ceil(4)) * ntw2;
+                        Some(&self.mad_lo_l2_r_stats[s2..e2])
+                    } else {
+                        None
+                    };
+                    sc.push_to_mad_acc_masked_cached(
+                        &mut mad_acc,
+                        w,
+                        rh,
+                        w_l1,
+                        l1_rh,
+                        w_l2,
+                        l2_rh,
+                        plan.mad_mask,
+                        theta_l0,
+                        lo_l1,
+                        lo_l2,
+                    );
                 }
 
                 Ok((
@@ -859,6 +1176,7 @@ impl ZensimCPreparedRef {
             &db_l2,
             d_bin4_planes.as_ref(),
             map_target,
+            plan,
             pulse,
         )?;
         if !need_mad && mad_zh_mask != 0 {

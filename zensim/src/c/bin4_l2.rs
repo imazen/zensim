@@ -153,6 +153,83 @@ fn eval_hp4_at(row: &[f32], cx: isize, hp0: f32) -> f32 {
     hp0 * (s0 - s3) + HP1 * (s1 - s2)
 }
 
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[archmage::arcane(import_intrinsics)]
+fn bin4_lp_row_interior_v4(
+    _token: archmage::X64V4Token,
+    src: &[f32],
+    dst: &mut [f32],
+    x_lo: usize,
+    x_hi: usize,
+) -> usize {
+    let pe = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    let po = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+    let v_lp0 = _mm512_set1_ps(LP0);
+    let v_lp1 = _mm512_set1_ps(LP1);
+    let mut x = x_lo;
+    while x + 16 <= x_hi {
+        let base = 2 * x - 1;
+        let a0 = _mm512_loadu_ps(src[base..base + 16].try_into().unwrap());
+        let a1 = _mm512_loadu_ps(src[base + 16..base + 32].try_into().unwrap());
+        let b0 = _mm512_loadu_ps(src[base + 2..base + 18].try_into().unwrap());
+        let b1 = _mm512_loadu_ps(src[base + 18..base + 34].try_into().unwrap());
+        let s0 = _mm512_permutex2var_ps(a0, pe, a1);
+        let s1 = _mm512_permutex2var_ps(a0, po, a1);
+        let s2 = _mm512_permutex2var_ps(b0, pe, b1);
+        let s3 = _mm512_permutex2var_ps(b0, po, b1);
+        let lp = _mm512_add_ps(
+            _mm512_mul_ps(v_lp0, _mm512_add_ps(s0, s3)),
+            _mm512_mul_ps(v_lp1, _mm512_add_ps(s1, s2)),
+        );
+        _mm512_storeu_ps((&mut dst[x..x + 16]).try_into().unwrap(), lp);
+        x += 16;
+    }
+    x
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[archmage::arcane(import_intrinsics)]
+fn bin4_lp_hp_row_interior_v4(
+    _token: archmage::X64V4Token,
+    src: &[f32],
+    dst_lp: &mut [f32],
+    dst_hp: &mut [f32],
+    x_lo: usize,
+    x_hi: usize,
+    hp0: f32,
+) -> usize {
+    let pe = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    let po = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+    let v_lp0 = _mm512_set1_ps(LP0);
+    let v_lp1 = _mm512_set1_ps(LP1);
+    let v_hp0 = _mm512_set1_ps(hp0);
+    let v_hp1 = _mm512_set1_ps(HP1);
+    let mut x = x_lo;
+    while x + 16 <= x_hi {
+        let base = 2 * x - 1;
+        let a0 = _mm512_loadu_ps(src[base..base + 16].try_into().unwrap());
+        let a1 = _mm512_loadu_ps(src[base + 16..base + 32].try_into().unwrap());
+        let b0 = _mm512_loadu_ps(src[base + 2..base + 18].try_into().unwrap());
+        let b1 = _mm512_loadu_ps(src[base + 18..base + 34].try_into().unwrap());
+        let s0 = _mm512_permutex2var_ps(a0, pe, a1);
+        let s1 = _mm512_permutex2var_ps(a0, po, a1);
+        let s2 = _mm512_permutex2var_ps(b0, pe, b1);
+        let s3 = _mm512_permutex2var_ps(b0, po, b1);
+        let lp = _mm512_add_ps(
+            _mm512_mul_ps(v_lp0, _mm512_add_ps(s0, s3)),
+            _mm512_mul_ps(v_lp1, _mm512_add_ps(s1, s2)),
+        );
+        let hp = _mm512_add_ps(
+            _mm512_mul_ps(v_hp0, _mm512_sub_ps(s0, s3)),
+            _mm512_mul_ps(v_hp1, _mm512_sub_ps(s1, s2)),
+        );
+        _mm512_storeu_ps((&mut dst_lp[x..x + 16]).try_into().unwrap(), lp);
+        _mm512_storeu_ps((&mut dst_hp[x..x + 16]).try_into().unwrap(), hp);
+        x += 16;
+    }
+    x
+}
+
 /// 1D horizontal `[1, 3, 3, 1]/8` stride-2 decimation `src[0..w] -> dst[0..w.div_ceil(2)]`.
 pub(crate) fn bin4_lp_row(src: &[f32], dst: &mut [f32]) {
     let w = src.len();
@@ -166,8 +243,14 @@ pub(crate) fn bin4_lp_row(src: &[f32], dst: &mut [f32]) {
 
     dst[0] = eval_lp4_at(src, 0);
     if x_lo < x_hi {
-        for (i, d) in dst[x_lo..x_hi].iter_mut().enumerate() {
-            let base = 2 * (x_lo + i) - 1;
+        #[allow(unused_mut)]
+        let mut x_start = x_lo;
+        #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+        if let Some(tok) = archmage::X64V4Token::summon() {
+            x_start = bin4_lp_row_interior_v4(tok, src, dst, x_lo, x_hi);
+        }
+        for (i, d) in dst[x_start..x_hi].iter_mut().enumerate() {
+            let base = 2 * (x_start + i) - 1;
             let s0 = src[base];
             let s1 = src[base + 1];
             let s2 = src[base + 2];
@@ -194,7 +277,13 @@ pub(crate) fn bin4_lp_hp_row(src: &[f32], dst_lp: &mut [f32], dst_hp: &mut [f32]
     dst_lp[0] = eval_lp4_at(src, 0);
     dst_hp[0] = eval_hp4_at(src, 0, hp0);
     if x_lo < x_hi {
-        for x in x_lo..x_hi {
+        #[allow(unused_mut)]
+        let mut x_start = x_lo;
+        #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+        if let Some(tok) = archmage::X64V4Token::summon() {
+            x_start = bin4_lp_hp_row_interior_v4(tok, src, dst_lp, dst_hp, x_lo, x_hi, hp0);
+        }
+        for x in x_start..x_hi {
             let base = 2 * x - 1;
             let s0 = src[base];
             let s1 = src[base + 1];
@@ -211,7 +300,7 @@ pub(crate) fn bin4_lp_hp_row(src: &[f32], dst_lp: &mut [f32], dst_hp: &mut [f32]
     }
 }
 
-#[attune(_*_t, +v4(cfg(avx512)), define(f32x8))]
+#[attune(_*_t, +v4(cfg(avx512)), define(f32x16))]
 fn blend4_lp_row_impl(
     token: Token,
     r0: &[f32],
@@ -221,19 +310,19 @@ fn blend4_lp_row_impl(
     dst: &mut [f32],
 ) {
     let w = dst.len();
-    let v0 = f32x8::splat_t(token, LP0);
-    let v1 = f32x8::splat_t(token, LP1);
-    let chunks = w / 8;
+    let v0 = f32x16::splat_t(token, LP0);
+    let v1 = f32x16::splat_t(token, LP1);
+    let chunks = w / 16;
     for c in 0..chunks {
-        let o = c * 8;
-        let a = f32x8::load_t(token, r0[o..o + 8].try_into().unwrap());
-        let b = f32x8::load_t(token, r1[o..o + 8].try_into().unwrap());
-        let cc = f32x8::load_t(token, r2[o..o + 8].try_into().unwrap());
-        let d = f32x8::load_t(token, r3[o..o + 8].try_into().unwrap());
+        let o = c * 16;
+        let a = f32x16::load_t(token, r0[o..o + 16].try_into().unwrap());
+        let b = f32x16::load_t(token, r1[o..o + 16].try_into().unwrap());
+        let cc = f32x16::load_t(token, r2[o..o + 16].try_into().unwrap());
+        let d = f32x16::load_t(token, r3[o..o + 16].try_into().unwrap());
         let out = v0 * (a + d) + v1 * (b + cc);
-        out.store((&mut dst[o..o + 8]).try_into().unwrap());
+        out.store((&mut dst[o..o + 16]).try_into().unwrap());
     }
-    for x in (chunks * 8)..w {
+    for x in (chunks * 16)..w {
         dst[x] = LP0 * (r0[x] + r3[x]) + LP1 * (r1[x] + r2[x]);
     }
 }
@@ -246,7 +335,7 @@ fn blend4_lp_row(r0: &[f32], r1: &[f32], r2: &[f32], r3: &[f32], dst: &mut [f32]
     );
 }
 
-#[attune(_*_t, +v4(cfg(avx512)), define(f32x8))]
+#[attune(_*_t, +v4(cfg(avx512)), define(f32x16))]
 fn blend4_lp_hp_row_impl(
     token: Token,
     r0: &[f32],
@@ -258,23 +347,23 @@ fn blend4_lp_hp_row_impl(
     hp0: f32,
 ) {
     let w = dst_lp.len();
-    let vl0 = f32x8::splat_t(token, LP0);
-    let vl1 = f32x8::splat_t(token, LP1);
-    let vh0 = f32x8::splat_t(token, hp0);
-    let vh1 = f32x8::splat_t(token, HP1);
-    let chunks = w / 8;
+    let vl0 = f32x16::splat_t(token, LP0);
+    let vl1 = f32x16::splat_t(token, LP1);
+    let vh0 = f32x16::splat_t(token, hp0);
+    let vh1 = f32x16::splat_t(token, HP1);
+    let chunks = w / 16;
     for c in 0..chunks {
-        let o = c * 8;
-        let a = f32x8::load_t(token, r0[o..o + 8].try_into().unwrap());
-        let b = f32x8::load_t(token, r1[o..o + 8].try_into().unwrap());
-        let cc = f32x8::load_t(token, r2[o..o + 8].try_into().unwrap());
-        let d = f32x8::load_t(token, r3[o..o + 8].try_into().unwrap());
+        let o = c * 16;
+        let a = f32x16::load_t(token, r0[o..o + 16].try_into().unwrap());
+        let b = f32x16::load_t(token, r1[o..o + 16].try_into().unwrap());
+        let cc = f32x16::load_t(token, r2[o..o + 16].try_into().unwrap());
+        let d = f32x16::load_t(token, r3[o..o + 16].try_into().unwrap());
         let lp = vl0 * (a + d) + vl1 * (b + cc);
         let hp = vh0 * (a - d) + vh1 * (b - cc);
-        lp.store((&mut dst_lp[o..o + 8]).try_into().unwrap());
-        hp.store((&mut dst_hp[o..o + 8]).try_into().unwrap());
+        lp.store((&mut dst_lp[o..o + 16]).try_into().unwrap());
+        hp.store((&mut dst_hp[o..o + 16]).try_into().unwrap());
     }
-    for x in (chunks * 8)..w {
+    for x in (chunks * 16)..w {
         dst_lp[x] = LP0 * (r0[x] + r3[x]) + LP1 * (r1[x] + r2[x]);
         dst_hp[x] = hp0 * (r0[x] - r3[x]) + HP1 * (r1[x] - r2[x]);
     }

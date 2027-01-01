@@ -83,23 +83,17 @@ macro_rules! tile_coact_gains_t {
         let bv: &[f32; 16] = $bv;
         let bd: &[f32; 16] = $bd;
         let bl: &[f32; 16] = $bl;
-        let h0 = f32x8::load_t($tok, bh[0..8].try_into().unwrap());
-        let h1 = f32x8::load_t($tok, bh[8..16].try_into().unwrap());
-        let v0 = f32x8::load_t($tok, bv[0..8].try_into().unwrap());
-        let v1 = f32x8::load_t($tok, bv[8..16].try_into().unwrap());
-        let d0 = f32x8::load_t($tok, bd[0..8].try_into().unwrap());
-        let d1 = f32x8::load_t($tok, bd[8..16].try_into().unwrap());
-        let l0 = f32x8::load_t($tok, bl[0..8].try_into().unwrap());
-        let l1 = f32x8::load_t($tok, bl[8..16].try_into().unwrap());
+        let h = f32x16::load_t($tok, bh);
+        let v = f32x16::load_t($tok, bv);
+        let d = f32x16::load_t($tok, bd);
+        let l = f32x16::load_t($tok, bl);
 
-        let sh2 = sum_arr8_f32((h0 * h0 + h1 * h1).to_array());
-        let sv2 = sum_arr8_f32((v0 * v0 + v1 * v1).to_array());
-        let sd2 = sum_arr8_f32((d0 * d0 + d1 * d1).to_array());
-        let mu = sum_arr8_f32((l0 + l1).to_array()) * (1.0 / 16.0);
-        let vmu = f32x8::splat_t($tok, mu);
-        let dl0 = l0 - vmu;
-        let dl1 = l1 - vmu;
-        let sl2 = sum_arr8_f32((dl0 * dl0 + dl1 * dl1).to_array());
+        let sh2 = crate::c::block_accum::BlockSumExt::sum16_fold8_f32($tok, h * h);
+        let sv2 = crate::c::block_accum::BlockSumExt::sum16_fold8_f32($tok, v * v);
+        let sd2 = crate::c::block_accum::BlockSumExt::sum16_fold8_f32($tok, d * d);
+        let mu = crate::c::block_accum::BlockSumExt::sum16_fold8_f32($tok, l) * (1.0 / 16.0);
+        let dl = l - f32x16::splat_t($tok, mu);
+        let sl2 = crate::c::block_accum::BlockSumExt::sum16_fold8_f32($tok, dl * dl);
 
         let e_iso = ((sh2 + sv2 + sd2) * (1.0 / 16.0)).max(0.0).sqrt();
         let e_l = (sl2 * (1.0 / 16.0)).max(0.0).sqrt();
@@ -131,23 +125,17 @@ macro_rules! tile_map_gains_t {
         let bv: &[f32; 16] = $bv;
         let bd: &[f32; 16] = $bd;
         let bl: &[f32; 16] = $bl;
-        let h0 = f32x8::load_t($tok, bh[0..8].try_into().unwrap());
-        let h1 = f32x8::load_t($tok, bh[8..16].try_into().unwrap());
-        let v0 = f32x8::load_t($tok, bv[0..8].try_into().unwrap());
-        let v1 = f32x8::load_t($tok, bv[8..16].try_into().unwrap());
-        let d0 = f32x8::load_t($tok, bd[0..8].try_into().unwrap());
-        let d1 = f32x8::load_t($tok, bd[8..16].try_into().unwrap());
-        let l0 = f32x8::load_t($tok, bl[0..8].try_into().unwrap());
-        let l1 = f32x8::load_t($tok, bl[8..16].try_into().unwrap());
+        let h = f32x16::load_t($tok, bh);
+        let v = f32x16::load_t($tok, bv);
+        let d = f32x16::load_t($tok, bd);
+        let l = f32x16::load_t($tok, bl);
 
-        let sh2 = sum_arr8_f32((h0 * h0 + h1 * h1).to_array());
-        let sv2 = sum_arr8_f32((v0 * v0 + v1 * v1).to_array());
-        let sd2 = sum_arr8_f32((d0 * d0 + d1 * d1).to_array());
-        let mu = sum_arr8_f32((l0 + l1).to_array()) * (1.0 / 16.0);
-        let vmu = f32x8::splat_t($tok, mu);
-        let dl0 = l0 - vmu;
-        let dl1 = l1 - vmu;
-        let sl2 = sum_arr8_f32((dl0 * dl0 + dl1 * dl1).to_array());
+        let sh2 = crate::c::block_accum::BlockSumExt::sum16_fold8_f32($tok, h * h);
+        let sv2 = crate::c::block_accum::BlockSumExt::sum16_fold8_f32($tok, v * v);
+        let sd2 = crate::c::block_accum::BlockSumExt::sum16_fold8_f32($tok, d * d);
+        let mu = crate::c::block_accum::BlockSumExt::sum16_fold8_f32($tok, l) * (1.0 / 16.0);
+        let dl = l - f32x16::splat_t($tok, mu);
+        let sl2 = crate::c::block_accum::BlockSumExt::sum16_fold8_f32($tok, dl * dl);
 
         let e_iso = ((sh2 + sv2 + sd2) * (1.0 / 16.0)).max(0.0).sqrt();
         let e_l = (sl2 * (1.0 / 16.0)).max(0.0).sqrt();
@@ -174,7 +162,7 @@ macro_rules! tile_map_gains_t {
 }
 
 /// Fused signed contrast-loss ONLY (ZERO Gain!) accumulator over a 4×4 tile:
-/// returns `[r2_l1, r2_l2, r2_l4, r1_l4, unm_hv_l2, unm_hv_l4, unm_d_l2, unm_d_l4]`.
+/// returns `[r2_l1, r2_l2]`.
 macro_rules! accum_asym_loss_r2_only_16_t {
     ($tok:expr, $rh:expr, $rv:expr, $rd:expr, $dh:expr, $dv:expr, $dd:expr, $rg2_d:expr) => {{
         let rh: &[f32; 16] = $rh;
@@ -183,32 +171,26 @@ macro_rules! accum_asym_loss_r2_only_16_t {
         let dh: &[f32; 16] = $dh;
         let dv: &[f32; 16] = $dv;
         let dd: &[f32; 16] = $dd;
-        let v_zero = f32x8::zero_t($tok);
-        let v_third = f32x8::splat_t($tok, 1.0 / 3.0);
-        let v_g2 = f32x8::splat_t($tok, $rg2_d);
-        let mut s_r2_1 = v_zero;
-        let mut s_r2_2 = v_zero;
-        for off in [0usize, 8usize] {
-            let vrh = f32x8::load_t($tok, rh[off..off + 8].try_into().unwrap());
-            let vrv = f32x8::load_t($tok, rv[off..off + 8].try_into().unwrap());
-            let vrd = f32x8::load_t($tok, rd[off..off + 8].try_into().unwrap());
-            let vdh = f32x8::load_t($tok, dh[off..off + 8].try_into().unwrap());
-            let vdv = f32x8::load_t($tok, dv[off..off + 8].try_into().unwrap());
-            let vdd = f32x8::load_t($tok, dd[off..off + 8].try_into().unwrap());
+        let v_zero = f32x16::zero_t($tok);
+        let v_third = f32x16::splat_t($tok, 1.0 / 3.0);
+        let v_g2 = f32x16::splat_t($tok, $rg2_d);
+        let vrh = f32x16::load_t($tok, rh);
+        let vrv = f32x16::load_t($tok, rv);
+        let vrd = f32x16::load_t($tok, rd);
+        let vdh = f32x16::load_t($tok, dh);
+        let vdv = f32x16::load_t($tok, dv);
+        let vdd = f32x16::load_t($tok, dd);
 
-            let rhv2 = vrh * vrh + vrv * vrv;
-            let dhv2 = vdh * vdh + vdv * vdv;
-            let cr = ((rhv2 + vrd * vrd) * v_third).sqrt();
-            let cd = ((dhv2 + vdd * vdd) * v_third).sqrt();
-            let iso_loss = (cr - cd).max(v_zero);
+        let rhv2 = vrh * vrh + vrv * vrv;
+        let dhv2 = vdh * vdh + vdv * vdv;
+        let cr = ((rhv2 + vrd * vrd) * v_third).sqrt();
+        let cd = ((dhv2 + vdd * vdd) * v_third).sqrt();
+        let iso_loss = (cr - cd).max(v_zero);
 
-            let l_r2 = iso_loss * v_g2;
-            s_r2_1 += l_r2;
-            s_r2_2 += l_r2 * l_r2;
-        }
+        let l_r2 = iso_loss * v_g2;
         [
-            sum_arr8_f64(s_r2_1.to_array()),
-            sum_arr8_f64(s_r2_2.to_array()),
+            crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, l_r2),
+            crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, l_r2 * l_r2),
         ]
     }};
 }
@@ -221,64 +203,46 @@ macro_rules! accum_asym_loss_v24_16_t {
         let dh: &[f32; 16] = $dh;
         let dv: &[f32; 16] = $dv;
         let dd: &[f32; 16] = $dd;
-        let v_zero = f32x8::zero_t($tok);
-        let v_half = f32x8::splat_t($tok, 0.5);
-        let v_third = f32x8::splat_t($tok, 1.0 / 3.0);
-        let v_g1 = f32x8::splat_t($tok, $rg1_d);
-        let v_g2 = f32x8::splat_t($tok, $rg2_d);
-        let mut s_r2_1 = v_zero;
-        let mut s_r2_2 = v_zero;
-        let mut s_r2_4 = v_zero;
-        let mut s_r1_4 = v_zero;
-        let mut s_hv_2 = v_zero;
-        let mut s_hv_4 = v_zero;
-        let mut s_d_2 = v_zero;
-        let mut s_d_4 = v_zero;
-        for off in [0usize, 8usize] {
-            let vrh = f32x8::load_t($tok, rh[off..off + 8].try_into().unwrap());
-            let vrv = f32x8::load_t($tok, rv[off..off + 8].try_into().unwrap());
-            let vrd = f32x8::load_t($tok, rd[off..off + 8].try_into().unwrap());
-            let vdh = f32x8::load_t($tok, dh[off..off + 8].try_into().unwrap());
-            let vdv = f32x8::load_t($tok, dv[off..off + 8].try_into().unwrap());
-            let vdd = f32x8::load_t($tok, dd[off..off + 8].try_into().unwrap());
+        let v_zero = f32x16::zero_t($tok);
+        let v_half = f32x16::splat_t($tok, 0.5);
+        let v_third = f32x16::splat_t($tok, 1.0 / 3.0);
+        let v_g1 = f32x16::splat_t($tok, $rg1_d);
+        let v_g2 = f32x16::splat_t($tok, $rg2_d);
+        let vrh = f32x16::load_t($tok, rh);
+        let vrv = f32x16::load_t($tok, rv);
+        let vrd = f32x16::load_t($tok, rd);
+        let vdh = f32x16::load_t($tok, dh);
+        let vdv = f32x16::load_t($tok, dv);
+        let vdd = f32x16::load_t($tok, dd);
 
-            let rhv2 = vrh * vrh + vrv * vrv;
-            let dhv2 = vdh * vdh + vdv * vdv;
-            let cr = ((rhv2 + vrd * vrd) * v_third).sqrt();
-            let cd = ((dhv2 + vdd * vdd) * v_third).sqrt();
-            let iso_loss = (cr - cd).max(v_zero);
+        let rhv2 = vrh * vrh + vrv * vrv;
+        let dhv2 = vdh * vdh + vdv * vdv;
+        let cr = ((rhv2 + vrd * vrd) * v_third).sqrt();
+        let cd = ((dhv2 + vdd * vdd) * v_third).sqrt();
+        let iso_loss = (cr - cd).max(v_zero);
 
-            let l_r2 = iso_loss * v_g2;
-            let l_r2_2 = l_r2 * l_r2;
-            s_r2_1 += l_r2;
-            s_r2_2 += l_r2_2;
-            s_r2_4 += l_r2_2 * l_r2_2;
+        let l_r2 = iso_loss * v_g2;
+        let l_r2_2 = l_r2 * l_r2;
+        let l_r1 = iso_loss * v_g1;
+        let l_r1_2 = l_r1 * l_r1;
 
-            let l_r1 = iso_loss * v_g1;
-            let l_r1_2 = l_r1 * l_r1;
-            s_r1_4 += l_r1_2 * l_r1_2;
+        let hv_r = (rhv2 * v_half).sqrt();
+        let hv_d = (dhv2 * v_half).sqrt();
+        let hv_l = (hv_r - hv_d).max(v_zero);
+        let hv_l2 = hv_l * hv_l;
 
-            let hv_r = (rhv2 * v_half).sqrt();
-            let hv_d = (dhv2 * v_half).sqrt();
-            let hv_l = (hv_r - hv_d).max(v_zero);
-            let hv_l2 = hv_l * hv_l;
-            s_hv_2 += hv_l2;
-            s_hv_4 += hv_l2 * hv_l2;
+        let d_l = (vrd.abs() - vdd.abs()).max(v_zero);
+        let d_l2 = d_l * d_l;
 
-            let d_l = (vrd.abs() - vdd.abs()).max(v_zero);
-            let d_l2 = d_l * d_l;
-            s_d_2 += d_l2;
-            s_d_4 += d_l2 * d_l2;
-        }
         [
-            sum_arr8_f64(s_r2_1.to_array()),
-            sum_arr8_f64(s_r2_2.to_array()),
-            sum_arr8_f64(s_r2_4.to_array()),
-            sum_arr8_f64(s_r1_4.to_array()),
-            sum_arr8_f64(s_hv_2.to_array()),
-            sum_arr8_f64(s_hv_4.to_array()),
-            sum_arr8_f64(s_d_2.to_array()),
-            sum_arr8_f64(s_d_4.to_array()),
+            crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, l_r2),
+            crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, l_r2_2),
+            crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, l_r2_2 * l_r2_2),
+            crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, l_r1_2 * l_r1_2),
+            crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, hv_l2),
+            crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, hv_l2 * hv_l2),
+            crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, d_l2),
+            crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, d_l2 * d_l2),
         ]
     }};
 }
@@ -303,47 +267,36 @@ macro_rules! accum_act_pool_16_t {
         let da: &[f32; 16] = $da;
         let rb: &[f32; 16] = $rb;
         let db: &[f32; 16] = $db;
-        let v_zero = f32x8::zero_t($tok);
-        let v_012 = f32x8::splat_t($tok, 0.12);
-        let v_003 = f32x8::splat_t($tok, 0.03);
-        let mut sw = v_zero;
-        let mut srl2 = v_zero;
-        let mut sy2 = v_zero;
-        let mut sy4 = v_zero;
-        let mut sc2 = v_zero;
-        for off in [0usize, 8usize] {
-            let vrh = f32x8::load_t($tok, rh[off..off + 8].try_into().unwrap());
-            let vrv = f32x8::load_t($tok, rv[off..off + 8].try_into().unwrap());
-            let vrd = f32x8::load_t($tok, rd[off..off + 8].try_into().unwrap());
-            let vdh = f32x8::load_t($tok, dh[off..off + 8].try_into().unwrap());
-            let vdv = f32x8::load_t($tok, dv[off..off + 8].try_into().unwrap());
-            let vdd = f32x8::load_t($tok, dd[off..off + 8].try_into().unwrap());
-            let er = (vrh * vrh + vrv * vrv + vrd * vrd).sqrt();
-            let ed = (vdh * vdh + vdv * vdv + vdd * vdd).sqrt();
-            let wr = er / (er + v_012) + v_003;
-            let dl = (er - ed).max(v_zero);
-            let eh = vrh - vdh;
-            let ev = vrv - vdv;
-            let edd = vrd - vdd;
-            let dy2 = eh * eh + ev * ev + edd * edd;
-            sw += wr;
-            srl2 += wr * (dl * dl);
-            sy2 += wr * dy2;
-            sy4 += wr * (dy2 * dy2);
-            if $want_c {
-                let ea = f32x8::load_t($tok, ra[off..off + 8].try_into().unwrap())
-                    - f32x8::load_t($tok, da[off..off + 8].try_into().unwrap());
-                let eb = f32x8::load_t($tok, rb[off..off + 8].try_into().unwrap())
-                    - f32x8::load_t($tok, db[off..off + 8].try_into().unwrap());
-                sc2 += wr * (ea * ea + eb * eb);
-            }
-        }
+        let v_zero = f32x16::zero_t($tok);
+        let v_012 = f32x16::splat_t($tok, 0.12);
+        let v_003 = f32x16::splat_t($tok, 0.03);
+        let vrh = f32x16::load_t($tok, rh);
+        let vrv = f32x16::load_t($tok, rv);
+        let vrd = f32x16::load_t($tok, rd);
+        let vdh = f32x16::load_t($tok, dh);
+        let vdv = f32x16::load_t($tok, dv);
+        let vdd = f32x16::load_t($tok, dd);
+        let er = (vrh * vrh + vrv * vrv + vrd * vrd).sqrt();
+        let ed = (vdh * vdh + vdv * vdv + vdd * vdd).sqrt();
+        let wr = er / (er + v_012) + v_003;
+        let dl = (er - ed).max(v_zero);
+        let eh = vrh - vdh;
+        let ev = vrv - vdv;
+        let edd = vrd - vdd;
+        let dy2 = eh * eh + ev * ev + edd * edd;
+        let sc2 = if $want_c {
+            let ea = f32x16::load_t($tok, ra) - f32x16::load_t($tok, da);
+            let eb = f32x16::load_t($tok, rb) - f32x16::load_t($tok, db);
+            crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, wr * (ea * ea + eb * eb))
+        } else {
+            0.0
+        };
         [
-            sum_arr8_f64(sw.to_array()),
-            sum_arr8_f64(srl2.to_array()),
-            sum_arr8_f64(sy2.to_array()),
-            sum_arr8_f64(sy4.to_array()),
-            sum_arr8_f64(sc2.to_array()),
+            crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, wr),
+            crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, wr * (dl * dl)),
+            crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, wr * dy2),
+            crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, wr * (dy2 * dy2)),
+            sc2,
         ]
     }};
 }
@@ -357,26 +310,15 @@ macro_rules! accum_flat_ch_weighted_16_t {
         let da: &[f32; 16] = $da;
         let rb: &[f32; 16] = $rb;
         let db: &[f32; 16] = $db;
-        let v_zero = f32x8::zero_t($tok);
-        let mut sa2 = v_zero;
-        let mut sb2 = v_zero;
-        let mut sb4 = v_zero;
-        for off in [0usize, 8usize] {
-            let vwf = f32x8::load_t($tok, wf[off..off + 8].try_into().unwrap());
-            let ea = f32x8::load_t($tok, ra[off..off + 8].try_into().unwrap())
-                - f32x8::load_t($tok, da[off..off + 8].try_into().unwrap());
-            let eb = f32x8::load_t($tok, rb[off..off + 8].try_into().unwrap())
-                - f32x8::load_t($tok, db[off..off + 8].try_into().unwrap());
-            let ea2 = ea * ea;
-            let eb2 = eb * eb;
-            sa2 += vwf * ea2;
-            sb2 += vwf * eb2;
-            sb4 += vwf * (eb2 * eb2);
-        }
+        let vwf = f32x16::load_t($tok, wf);
+        let ea = f32x16::load_t($tok, ra) - f32x16::load_t($tok, da);
+        let eb = f32x16::load_t($tok, rb) - f32x16::load_t($tok, db);
+        let ea2 = ea * ea;
+        let eb2 = eb * eb;
         [
-            sum_arr8_f64(sa2.to_array()),
-            sum_arr8_f64(sb2.to_array()),
-            sum_arr8_f64(sb4.to_array()),
+            crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, vwf * ea2),
+            crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, vwf * eb2),
+            crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, vwf * (eb2 * eb2)),
         ]
     }};
 }
@@ -406,31 +348,21 @@ macro_rules! tile_scov_16_t {
     ($tok:expr, $r:expr, $d:expr, $eps:expr) => {{
         let r: &[f32; 16] = $r;
         let d: &[f32; 16] = $d;
-        let r0 = f32x8::load_t($tok, r[0..8].try_into().unwrap());
-        let r1 = f32x8::load_t($tok, r[8..16].try_into().unwrap());
-        let d0 = f32x8::load_t($tok, d[0..8].try_into().unwrap());
-        let d1 = f32x8::load_t($tok, d[8..16].try_into().unwrap());
-        let e0 = r0 - d0;
-        let e1 = r1 - d1;
+        let rv = f32x16::load_t($tok, r);
+        let dv = f32x16::load_t($tok, d);
+        let ev = rv - dv;
 
-        let mr = sum_arr8_f32((r0 + r1).to_array()) * (1.0 / 16.0);
-        let md = sum_arr8_f32((d0 + d1).to_array()) * (1.0 / 16.0);
-        let me = sum_arr8_f32((e0 + e1).to_array()) * (1.0 / 16.0);
+        let mr = crate::c::block_accum::BlockSumExt::sum16_fold8_f32($tok, rv) * (1.0 / 16.0);
+        let md = crate::c::block_accum::BlockSumExt::sum16_fold8_f32($tok, dv) * (1.0 / 16.0);
+        let me = crate::c::block_accum::BlockSumExt::sum16_fold8_f32($tok, ev) * (1.0 / 16.0);
 
-        let vmr = f32x8::splat_t($tok, mr);
-        let vmd = f32x8::splat_t($tok, md);
-        let vme = f32x8::splat_t($tok, me);
+        let dr = rv - f32x16::splat_t($tok, mr);
+        let dd = dv - f32x16::splat_t($tok, md);
+        let de = ev - f32x16::splat_t($tok, me);
 
-        let dr0 = r0 - vmr;
-        let dr1 = r1 - vmr;
-        let dd0 = d0 - vmd;
-        let dd1 = d1 - vmd;
-        let de0 = e0 - vme;
-        let de1 = e1 - vme;
-
-        let vr = sum_arr8_f32((dr0 * dr0 + dr1 * dr1).to_array()) * (1.0 / 16.0);
-        let vd = sum_arr8_f32((dd0 * dd0 + dd1 * dd1).to_array()) * (1.0 / 16.0);
-        let ve = sum_arr8_f32((de0 * de0 + de1 * de1).to_array()) * (1.0 / 16.0);
+        let vr = crate::c::block_accum::BlockSumExt::sum16_fold8_f32($tok, dr * dr) * (1.0 / 16.0);
+        let vd = crate::c::block_accum::BlockSumExt::sum16_fold8_f32($tok, dd * dd) * (1.0 / 16.0);
+        let ve = crate::c::block_accum::BlockSumExt::sum16_fold8_f32($tok, de * de) * (1.0 / 16.0);
 
         let den = vr + vd + $eps;
         let d_cov = (ve / den).clamp(0.0, 2.0);
@@ -450,51 +382,37 @@ macro_rules! tile_corr_env_16_t {
         let d_v: &[f32; 16] = $d_v;
         let d_d: &[f32; 16] = $d_d;
 
-        let rh0 = f32x8::load_t($tok, r_h[0..8].try_into().unwrap());
-        let rh1 = f32x8::load_t($tok, r_h[8..16].try_into().unwrap());
-        let rv0 = f32x8::load_t($tok, r_v[0..8].try_into().unwrap());
-        let rv1 = f32x8::load_t($tok, r_v[8..16].try_into().unwrap());
-        let rd0 = f32x8::load_t($tok, r_d[0..8].try_into().unwrap());
-        let rd1 = f32x8::load_t($tok, r_d[8..16].try_into().unwrap());
+        let rh = f32x16::load_t($tok, r_h);
+        let rv = f32x16::load_t($tok, r_v);
+        let rd = f32x16::load_t($tok, r_d);
+        let dh = f32x16::load_t($tok, d_h);
+        let dv = f32x16::load_t($tok, d_v);
+        let dd = f32x16::load_t($tok, d_d);
 
-        let dh0 = f32x8::load_t($tok, d_h[0..8].try_into().unwrap());
-        let dh1 = f32x8::load_t($tok, d_h[8..16].try_into().unwrap());
-        let dv0 = f32x8::load_t($tok, d_v[0..8].try_into().unwrap());
-        let dv1 = f32x8::load_t($tok, d_v[8..16].try_into().unwrap());
-        let dd0 = f32x8::load_t($tok, d_d[0..8].try_into().unwrap());
-        let dd1 = f32x8::load_t($tok, d_d[8..16].try_into().unwrap());
-
-        let sre2 = sum_arr8_f64(
-            ((rh0 * rh0 + rv0 * rv0 + rd0 * rd0) + (rh1 * rh1 + rv1 * rv1 + rd1 * rd1)).to_array(),
-        ) * (1.0 / 3.0);
-        let sed2 = sum_arr8_f64(
-            ((dh0 * dh0 + dv0 * dv0 + dd0 * dd0) + (dh1 * dh1 + dv1 * dv1 + dd1 * dd1)).to_array(),
-        ) * (1.0 / 3.0);
+        let sre2 =
+            crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, rh * rh + rv * rv + rd * rd)
+                * (1.0 / 3.0);
+        let sed2 =
+            crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, dh * dh + dv * dv + dd * dd)
+                * (1.0 / 3.0);
 
         let r_te = (sre2 * (1.0 / 16.0)).max(0.0).sqrt();
         let d_te = (sed2 * (1.0 / 16.0)).max(0.0).sqrt();
         let env_err = (r_te - d_te).powi(2) / (r_te * r_te + d_te * d_te + SS_CM as f64);
         let wt = r_te.max(d_te) + 0.01;
 
-        let rl0 = f32x8::load_t($tok, r_bl[0..8].try_into().unwrap());
-        let rl1 = f32x8::load_t($tok, r_bl[8..16].try_into().unwrap());
-        let dl0 = f32x8::load_t($tok, d_bl[0..8].try_into().unwrap());
-        let dl1 = f32x8::load_t($tok, d_bl[8..16].try_into().unwrap());
+        let rl = f32x16::load_t($tok, r_bl);
+        let dl = f32x16::load_t($tok, d_bl);
 
-        let mr = (sum_arr8_f64(rl0.to_array()) + sum_arr8_f64(rl1.to_array())) * (1.0 / 16.0);
-        let md = (sum_arr8_f64(dl0.to_array()) + sum_arr8_f64(dl1.to_array())) * (1.0 / 16.0);
-        let vmr = f32x8::splat_t($tok, mr as f32);
-        let vmd = f32x8::splat_t($tok, md as f32);
-        let dr0 = rl0 - vmr;
-        let dr1 = rl1 - vmr;
-        let dd0l = dl0 - vmd;
-        let dd1l = dl1 - vmd;
-        let s0 = dr0 - dd0l;
-        let s1 = dr1 - dd1l;
+        let mr = crate::c::block_accum::BlockSumExt::sum16_split8_f64($tok, rl) * (1.0 / 16.0);
+        let md = crate::c::block_accum::BlockSumExt::sum16_split8_f64($tok, dl) * (1.0 / 16.0);
+        let dr = rl - f32x16::splat_t($tok, mr as f32);
+        let ddl = dl - f32x16::splat_t($tok, md as f32);
+        let s = dr - ddl;
 
-        let vr = sum_arr8_f64((dr0 * dr0 + dr1 * dr1).to_array());
-        let vd = sum_arr8_f64((dd0l * dd0l + dd1l * dd1l).to_array());
-        let msd = sum_arr8_f64((s0 * s0 + s1 * s1).to_array());
+        let vr = crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, dr * dr);
+        let vd = crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, ddl * ddl);
+        let msd = crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, s * s);
 
         let sig_r = (vr * (1.0 / 16.0)).max(0.0).sqrt();
         let sig_d = (vd * (1.0 / 16.0)).max(0.0).sqrt();
@@ -508,31 +426,26 @@ macro_rules! mad_lo_moments_16_t {
     ($tok:expr, $r:expr, $d:expr) => {{
         let r: &[f32; 16] = $r;
         let d: &[f32; 16] = $d;
-        let r0 = f32x8::load_t($tok, r[0..8].try_into().unwrap());
-        let r1 = f32x8::load_t($tok, r[8..16].try_into().unwrap());
-        let d0 = f32x8::load_t($tok, d[0..8].try_into().unwrap());
-        let d1 = f32x8::load_t($tok, d[8..16].try_into().unwrap());
+        let rv = f32x16::load_t($tok, r);
+        let dv = f32x16::load_t($tok, d);
 
-        let mr = (sum_arr8_f64(r0.to_array()) + sum_arr8_f64(r1.to_array())) * (1.0 / 16.0);
-        let md = (sum_arr8_f64(d0.to_array()) + sum_arr8_f64(d1.to_array())) * (1.0 / 16.0);
-        let vmr = f32x8::splat_t($tok, mr as f32);
-        let vmd = f32x8::splat_t($tok, md as f32);
+        let mr = crate::c::block_accum::BlockSumExt::sum16_split8_f64($tok, rv) * (1.0 / 16.0);
+        let md = crate::c::block_accum::BlockSumExt::sum16_split8_f64($tok, dv) * (1.0 / 16.0);
+        let dr = rv - f32x16::splat_t($tok, mr as f32);
+        let dd = dv - f32x16::splat_t($tok, md as f32);
+        let dr2 = dr * dr;
+        let dd2 = dd * dd;
 
-        let dr0 = r0 - vmr;
-        let dr1 = r1 - vmr;
-        let dd0 = d0 - vmd;
-        let dd1 = d1 - vmd;
-        let dr0_2 = dr0 * dr0;
-        let dr1_2 = dr1 * dr1;
-        let dd0_2 = dd0 * dd0;
-        let dd1_2 = dd1 * dd1;
-
-        let vr = sum_arr8_f64((dr0_2 + dr1_2).to_array()) * (1.0 / 16.0);
-        let vd = sum_arr8_f64((dd0_2 + dd1_2).to_array()) * (1.0 / 16.0);
-        let m3r = sum_arr8_f64((dr0_2 * dr0 + dr1_2 * dr1).to_array()) * (1.0 / 16.0);
-        let m3d = sum_arr8_f64((dd0_2 * dd0 + dd1_2 * dd1).to_array()) * (1.0 / 16.0);
-        let m4r = sum_arr8_f64((dr0_2 * dr0_2 + dr1_2 * dr1_2).to_array()) * (1.0 / 16.0);
-        let m4d = sum_arr8_f64((dd0_2 * dd0_2 + dd1_2 * dd1_2).to_array()) * (1.0 / 16.0);
+        let vr = crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, dr2) * (1.0 / 16.0);
+        let vd = crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, dd2) * (1.0 / 16.0);
+        let m3r =
+            crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, dr2 * dr) * (1.0 / 16.0);
+        let m3d =
+            crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, dd2 * dd) * (1.0 / 16.0);
+        let m4r =
+            crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, dr2 * dr2) * (1.0 / 16.0);
+        let m4d =
+            crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, dd2 * dd2) * (1.0 / 16.0);
 
         let eps = MAD_LO_EPS as f64;
         let sig_r = (vr + eps).sqrt();
@@ -562,61 +475,35 @@ macro_rules! accum_coref_cosym8_t {
         let rg = $rg;
         let dg = $dg;
 
-        let half = f32x8::splat_t($tok, 0.5);
-        let v_rg1l = f32x8::splat_t($tok, rg.0.1);
-        let v_rg2d = f32x8::splat_t($tok, rg.1.0);
-        let v_rg2l = f32x8::splat_t($tok, rg.1.1);
-        let v_sg2d = f32x8::splat_t($tok, rg.1.0.max(dg.1.0));
-        let v_sg2l = f32x8::splat_t($tok, rg.1.1.max(dg.1.1));
+        let half = f32x16::splat_t($tok, 0.5);
+        let v_rg1l = f32x16::splat_t($tok, rg.0.1);
+        let v_rg2d = f32x16::splat_t($tok, rg.1.0);
+        let v_rg2l = f32x16::splat_t($tok, rg.1.1);
+        let v_sg2d = f32x16::splat_t($tok, rg.1.0.max(dg.1.0));
+        let v_sg2l = f32x16::splat_t($tok, rg.1.1.max(dg.1.1));
 
-        let mut s0 = f32x8::zero_t($tok);
-        let mut s1 = f32x8::zero_t($tok);
-        let mut s2 = f32x8::zero_t($tok);
-        let mut s3 = f32x8::zero_t($tok);
-        let mut s4 = f32x8::zero_t($tok);
-        let mut s5 = f32x8::zero_t($tok);
-        let mut s6 = f32x8::zero_t($tok);
-        let mut s7 = f32x8::zero_t($tok);
+        let el = (f32x16::load_t($tok, r_l) - f32x16::load_t($tok, d_l)).abs();
+        let eh = f32x16::load_t($tok, r_h) - f32x16::load_t($tok, d_h);
+        let ev = f32x16::load_t($tok, r_v) - f32x16::load_t($tok, d_v);
+        let ed = (f32x16::load_t($tok, r_d) - f32x16::load_t($tok, d_d)).abs();
+        let ehv2 = half * (eh * eh + ev * ev);
 
-        for off in [0usize, 8usize] {
-            let el = (f32x8::load_t($tok, r_l[off..off + 8].try_into().unwrap())
-                - f32x8::load_t($tok, d_l[off..off + 8].try_into().unwrap()))
-            .abs();
-            let eh = f32x8::load_t($tok, r_h[off..off + 8].try_into().unwrap())
-                - f32x8::load_t($tok, d_h[off..off + 8].try_into().unwrap());
-            let ev = f32x8::load_t($tok, r_v[off..off + 8].try_into().unwrap())
-                - f32x8::load_t($tok, d_v[off..off + 8].try_into().unwrap());
-            let ed = (f32x8::load_t($tok, r_d[off..off + 8].try_into().unwrap())
-                - f32x8::load_t($tok, d_d[off..off + 8].try_into().unwrap()))
-            .abs();
-            let ehv2 = half * (eh * eh + ev * ev);
+        let rl1 = v_rg1l * el;
+        let rl2 = v_rg2l * el;
+        let rhv2_2 = (v_rg2d * v_rg2d) * ehv2;
+        let rd2 = v_rg2d * ed;
+        let shv2_2 = (v_sg2d * v_sg2d) * ehv2;
+        let sl2 = v_sg2l * el;
+        let sd2 = v_sg2d * ed;
 
-            let rl1 = v_rg1l * el;
-            let rl2 = v_rg2l * el;
-            let rhv2_2 = (v_rg2d * v_rg2d) * ehv2;
-            let rd2 = v_rg2d * ed;
-            let shv2_2 = (v_sg2d * v_sg2d) * ehv2;
-            let sl2 = v_sg2l * el;
-            let sd2 = v_sg2d * ed;
-
-            s0 += rl1 * rl1;
-            s1 += rl2 * rl2;
-            s2 += rhv2_2;
-            s3 += rhv2_2 * rhv2_2;
-            s4 += rd2 * rd2;
-            s5 += shv2_2;
-            s6 += sl2 * sl2;
-            s7 += sd2 * sd2;
-        }
-
-        $acc[0] += sum_arr8_f64(s0.to_array());
-        $acc[1] += sum_arr8_f64(s1.to_array());
-        $acc[2] += sum_arr8_f64(s2.to_array());
-        $acc[3] += sum_arr8_f64(s3.to_array());
-        $acc[4] += sum_arr8_f64(s4.to_array());
-        $acc[5] += sum_arr8_f64(s5.to_array());
-        $acc[6] += sum_arr8_f64(s6.to_array());
-        $acc[7] += sum_arr8_f64(s7.to_array());
+        $acc[0] += crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, rl1 * rl1);
+        $acc[1] += crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, rl2 * rl2);
+        $acc[2] += crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, rhv2_2);
+        $acc[3] += crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, rhv2_2 * rhv2_2);
+        $acc[4] += crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, rd2 * rd2);
+        $acc[5] += crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, shv2_2);
+        $acc[6] += crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, sl2 * sl2);
+        $acc[7] += crate::c::block_accum::BlockSumExt::sum16_fold8_f64($tok, sd2 * sd2);
     }};
 }
 
@@ -781,6 +668,133 @@ pub(crate) fn sum_arr8_f32(a: [f32; 8]) -> f32 {
     ((a[0] + a[1]) + (a[2] + a[3])) + ((a[4] + a[5]) + (a[6] + a[7]))
 }
 
+/// Bit-exact fold of a 16-lane tile matching `sum_arr8_f32((lo + hi).to_array())`.
+#[inline(always)]
+pub(crate) fn sum_arr16_fold8_f32(a: [f32; 16]) -> f32 {
+    sum_arr8_f32([
+        a[0] + a[8],
+        a[1] + a[9],
+        a[2] + a[10],
+        a[3] + a[11],
+        a[4] + a[12],
+        a[5] + a[13],
+        a[6] + a[14],
+        a[7] + a[15],
+    ])
+}
+
+/// Bit-exact fold of a 16-lane tile matching `sum_arr8_f64((lo + hi).to_array())`.
+#[inline(always)]
+pub(crate) fn sum_arr16_fold8_f64(a: [f32; 16]) -> f64 {
+    sum_arr8_f64([
+        a[0] + a[8],
+        a[1] + a[9],
+        a[2] + a[10],
+        a[3] + a[11],
+        a[4] + a[12],
+        a[5] + a[13],
+        a[6] + a[14],
+        a[7] + a[15],
+    ])
+}
+
+/// Bit-exact split-half sum matching `sum_arr8_f64(lo) + sum_arr8_f64(hi)`.
+#[inline(always)]
+pub(crate) fn sum_arr16_split8_f64(a: [f32; 16]) -> f64 {
+    sum_arr8_f64([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]])
+        + sum_arr8_f64([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]])
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[archmage::arcane(import_intrinsics)]
+#[inline(always)]
+fn sum16_fold8_f32_v4(_token: archmage::X64V4Token, v: core::arch::x86_64::__m512) -> f32 {
+    let lo = _mm512_castps512_ps256(v);
+    let hi = _mm512_extractf32x8_ps::<1>(v);
+    let s = _mm256_add_ps(lo, hi);
+    let p1 = _mm256_hadd_ps(s, s);
+    let p2 = _mm256_hadd_ps(p1, p1);
+    let l128 = _mm256_castps256_ps128(p2);
+    let h128 = _mm256_extractf128_ps::<1>(p2);
+    _mm_cvtss_f32(_mm_add_ss(l128, h128))
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[archmage::arcane(import_intrinsics)]
+#[inline(always)]
+fn sum8_raw_f64_v4(_token: archmage::X64V4Token, s: core::arch::x86_64::__m256) -> f64 {
+    let d_lo = _mm256_cvtps_pd(_mm256_castps256_ps128(s));
+    let d_hi = _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(s));
+    let p1 = _mm256_hadd_pd(d_lo, d_hi);
+    let l128 = _mm256_castpd256_pd128(p1);
+    let h128 = _mm256_extractf128_pd::<1>(p1);
+    let p2 = _mm_add_pd(l128, h128);
+    _mm_cvtsd_f64(_mm_add_sd(p2, _mm_unpackhi_pd(p2, p2)))
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[archmage::arcane(import_intrinsics)]
+#[inline(always)]
+fn sum16_fold8_f64_v4(token: archmage::X64V4Token, v: core::arch::x86_64::__m512) -> f64 {
+    let lo = _mm512_castps512_ps256(v);
+    let hi = _mm512_extractf32x8_ps::<1>(v);
+    let s = _mm256_add_ps(lo, hi);
+    sum8_raw_f64_v4(token, s)
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[archmage::arcane(import_intrinsics)]
+#[inline(always)]
+fn sum16_split8_f64_v4(token: archmage::X64V4Token, v: core::arch::x86_64::__m512) -> f64 {
+    let lo = _mm512_castps512_ps256(v);
+    let hi = _mm512_extractf32x8_ps::<1>(v);
+    sum8_raw_f64_v4(token, lo) + sum8_raw_f64_v4(token, hi)
+}
+
+/// Token-dispatched register-only bit-exact `f32x16` reductions (0-ULP identical to
+/// `sum_arr16_fold8_f32` / `sum_arr16_fold8_f64` / `sum_arr16_split8_f64`).
+pub(crate) trait BlockSumExt: Copy + magetypes::simd::backends::F32x16Backend {
+    #[inline(always)]
+    fn sum16_fold8_f32(self, v: magetypes::simd::generic::f32x16<Self>) -> f32 {
+        sum_arr16_fold8_f32(v.to_array())
+    }
+    #[inline(always)]
+    fn sum16_fold8_f64(self, v: magetypes::simd::generic::f32x16<Self>) -> f64 {
+        sum_arr16_fold8_f64(v.to_array())
+    }
+    #[inline(always)]
+    fn sum16_split8_f64(self, v: magetypes::simd::generic::f32x16<Self>) -> f64 {
+        sum_arr16_split8_f64(v.to_array())
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+impl BlockSumExt for archmage::X64V4Token {
+    #[inline(always)]
+    fn sum16_fold8_f32(self, v: magetypes::simd::generic::f32x16<Self>) -> f32 {
+        sum16_fold8_f32_v4(self, v.raw())
+    }
+    #[inline(always)]
+    fn sum16_fold8_f64(self, v: magetypes::simd::generic::f32x16<Self>) -> f64 {
+        sum16_fold8_f64_v4(self, v.raw())
+    }
+    #[inline(always)]
+    fn sum16_split8_f64(self, v: magetypes::simd::generic::f32x16<Self>) -> f64 {
+        sum16_split8_f64_v4(self, v.raw())
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl BlockSumExt for archmage::X64V3Token {}
+
+#[cfg(target_arch = "aarch64")]
+impl BlockSumExt for archmage::NeonToken {}
+
+#[cfg(target_arch = "wasm32")]
+impl BlockSumExt for archmage::Wasm128Token {}
+
+impl BlockSumExt for archmage::ScalarToken {}
+
 #[inline(always)]
 pub(crate) fn extract_4x4_from_8x8(src: &[f32; 64], tx: usize, ty: usize) -> [f32; 16] {
     let mut out = [0.0f32; 16];
@@ -794,28 +808,32 @@ pub(crate) fn extract_4x4_from_8x8(src: &[f32; 64], tx: usize, ty: usize) -> [f3
     out
 }
 
+/// Pack all 16 `4×4` L0 tiles of a `16×16` block into SoA `[[f32; 16]; 16]` for a single
+/// 16-lane AVX-512 `sort16_x8!` pass.
 #[inline(always)]
-pub(crate) fn pack_l0_8tiles_soa(blk: &[f32; 256], batch: usize) -> [[f32; 8]; 16] {
-    let mut soa = [[0.0f32; 8]; 16];
-    let ty_base = batch * 2;
-    for lane in 0..8 {
-        let ty = ty_base + (lane >> 2);
+pub(crate) fn pack_l0_16tiles_soa(blk: &[f32; 256]) -> [[f32; 16]; 16] {
+    let mut soa = [[0.0f32; 16]; 16];
+    for lane in 0..16 {
+        let ty = lane >> 2;
         let tx = lane & 3;
         let mut k = 0usize;
         for ly in 0..4 {
             let row = (ty * 4 + ly) * 16 + tx * 4;
-            for lx in 0..4 {
-                soa[k][lane] = blk[row + lx];
-                k += 1;
-            }
+            soa[k][lane] = blk[row];
+            soa[k + 1][lane] = blk[row + 1];
+            soa[k + 2][lane] = blk[row + 2];
+            soa[k + 3][lane] = blk[row + 3];
+            k += 4;
         }
     }
     soa
 }
 
+/// Pack all 12 `4×4` L1 tiles (`4 Y + 4 A + 4 B` + 4 zero padding lanes) into SoA `[[f32; 16]; 16]`
+/// for a single 16-lane AVX-512 `sort16_x8!` pass.
 #[inline(always)]
-pub(crate) fn pack_8tiles_from_arrays(tiles: [&[f32; 16]; 8]) -> [[f32; 8]; 16] {
-    let mut soa = [[0.0f32; 8]; 16];
+pub(crate) fn pack_12tiles_from_arrays(tiles: [&[f32; 16]; 12]) -> [[f32; 16]; 16] {
+    let mut soa = [[0.0f32; 16]; 16];
     for k in 0..16 {
         soa[k] = [
             tiles[0][k],
@@ -826,6 +844,14 @@ pub(crate) fn pack_8tiles_from_arrays(tiles: [&[f32; 16]; 8]) -> [[f32; 8]; 16] 
             tiles[5][k],
             tiles[6][k],
             tiles[7][k],
+            tiles[8][k],
+            tiles[9][k],
+            tiles[10][k],
+            tiles[11][k],
+            0.0,
+            0.0,
+            0.0,
+            0.0,
         ];
     }
     soa
@@ -911,7 +937,7 @@ pub(crate) fn haar2d_4x4_ll(src: &[f32; 16], ll: &mut [f32; 4]) {
 // Public-within-crate SIMD dispatch wrappers (used by coarse L3/L4 & spatial_map)
 // ============================================================================
 
-#[attune(_*_t, +v4(cfg(avx512)), define(f32x8))]
+#[attune(_*_t, +v4(cfg(avx512)), define(f32x16))]
 fn tile_coact_gains_impl(
     token: Token,
     bh: &[f32; 16],
@@ -934,12 +960,12 @@ pub(crate) fn tile_coact_gains_simd(
     )
 }
 
-#[attune(_*_t, +v4(cfg(avx512)), define(f32x8))]
+#[attune(_*_t, +v4(cfg(avx512)), define(f32x16))]
 fn tile_scov_16_impl(token: Token, r: &[f32; 16], d: &[f32; 16], eps: f32) -> (f32, f32) {
     tile_scov_16_t!(token, r, d, eps)
 }
 
-#[attune(_*_t, +v4(cfg(avx512)), define(f32x8))]
+#[attune(_*_t, +v4(cfg(avx512)), define(f32x16))]
 #[allow(clippy::too_many_arguments)]
 fn tile_map_gains_impl(
     token: Token,
@@ -968,7 +994,7 @@ pub(crate) fn tile_map_gains_simd(
     )
 }
 
-#[attune(_*_t, +v4(cfg(avx512)), define(f32x8))]
+#[attune(_*_t, +v4(cfg(avx512)), define(f32x16))]
 #[allow(clippy::too_many_arguments)]
 fn accum_asym_loss_coarse_16_impl(
     token: Token,
@@ -1008,7 +1034,7 @@ pub(crate) fn tile_scov_16_simd(r: &[f32; 16], d: &[f32; 16], eps: f32) -> (f32,
     )
 }
 
-#[attune(_*_t, +v4(cfg(avx512)), define(f32x8))]
+#[attune(_*_t, +v4(cfg(avx512)), define(f32x16))]
 #[allow(clippy::too_many_arguments)]
 fn tile_corr_env_16_impl(
     token: Token,
@@ -1041,7 +1067,7 @@ pub(crate) fn tile_corr_env_16_simd(
     )
 }
 
-#[attune(_*_t, +v4(cfg(avx512)), define(f32x8))]
+#[attune(_*_t, +v4(cfg(avx512)), define(f32x16))]
 #[allow(clippy::too_many_arguments)]
 fn accum_coref_cosym9_tile_impl(
     token: Token,
@@ -1057,50 +1083,38 @@ fn accum_coref_cosym9_tile_impl(
     rg: ((f32, f32), (f32, f32)),
     dg: ((f32, f32), (f32, f32)),
 ) {
-    let half = f32x8::splat_t(token, 0.5);
-    let v_rg1d = f32x8::splat_t(token, rg.0.0);
-    let v_rg1l = f32x8::splat_t(token, rg.0.1);
-    let v_rg2d = f32x8::splat_t(token, rg.1.0);
-    let v_rg2l = f32x8::splat_t(token, rg.1.1);
-    let v_sg2d = f32x8::splat_t(token, rg.1.0.max(dg.1.0));
-    let v_sg2l = f32x8::splat_t(token, rg.1.1.max(dg.1.1));
+    let half = f32x16::splat_t(token, 0.5);
+    let v_rg1d = f32x16::splat_t(token, rg.0.0);
+    let v_rg1l = f32x16::splat_t(token, rg.0.1);
+    let v_rg2d = f32x16::splat_t(token, rg.1.0);
+    let v_rg2l = f32x16::splat_t(token, rg.1.1);
+    let v_sg2d = f32x16::splat_t(token, rg.1.0.max(dg.1.0));
+    let v_sg2l = f32x16::splat_t(token, rg.1.1.max(dg.1.1));
 
-    let mut s = [f32x8::zero_t(token); 9];
-    for off in [0usize, 8usize] {
-        let el = (f32x8::load_t(token, r_l[off..off + 8].try_into().unwrap())
-            - f32x8::load_t(token, d_l[off..off + 8].try_into().unwrap()))
-        .abs();
-        let eh = f32x8::load_t(token, r_h[off..off + 8].try_into().unwrap())
-            - f32x8::load_t(token, d_h[off..off + 8].try_into().unwrap());
-        let ev = f32x8::load_t(token, r_v[off..off + 8].try_into().unwrap())
-            - f32x8::load_t(token, d_v[off..off + 8].try_into().unwrap());
-        let ed = (f32x8::load_t(token, r_d[off..off + 8].try_into().unwrap())
-            - f32x8::load_t(token, d_d[off..off + 8].try_into().unwrap()))
-        .abs();
-        let ehv2 = half * (eh * eh + ev * ev);
+    let el = (f32x16::load_t(token, r_l) - f32x16::load_t(token, d_l)).abs();
+    let eh = f32x16::load_t(token, r_h) - f32x16::load_t(token, d_h);
+    let ev = f32x16::load_t(token, r_v) - f32x16::load_t(token, d_v);
+    let ed = (f32x16::load_t(token, r_d) - f32x16::load_t(token, d_d)).abs();
+    let ehv2 = half * (eh * eh + ev * ev);
 
-        let rl1 = v_rg1l * el;
-        let rl2 = v_rg2l * el;
-        let rhv1_2 = (v_rg1d * v_rg1d) * ehv2;
-        let rhv2_2 = (v_rg2d * v_rg2d) * ehv2;
-        let rd2 = v_rg2d * ed;
-        let shv2_2 = (v_sg2d * v_sg2d) * ehv2;
-        let sl2 = v_sg2l * el;
-        let sd2 = v_sg2d * ed;
+    let rl1 = v_rg1l * el;
+    let rl2 = v_rg2l * el;
+    let rhv1_2 = (v_rg1d * v_rg1d) * ehv2;
+    let rhv2_2 = (v_rg2d * v_rg2d) * ehv2;
+    let rd2 = v_rg2d * ed;
+    let shv2_2 = (v_sg2d * v_sg2d) * ehv2;
+    let sl2 = v_sg2l * el;
+    let sd2 = v_sg2d * ed;
 
-        s[0] += rl1 * rl1;
-        s[1] += rl2 * rl2;
-        s[2] += rhv1_2;
-        s[3] += rhv2_2;
-        s[4] += rhv2_2 * rhv2_2;
-        s[5] += rd2 * rd2;
-        s[6] += shv2_2;
-        s[7] += sl2 * sl2;
-        s[8] += sd2 * sd2;
-    }
-    for i in 0..9 {
-        acc[i] += sum_arr8_f64(s[i].to_array());
-    }
+    acc[0] += sum_arr16_fold8_f64((rl1 * rl1).to_array());
+    acc[1] += sum_arr16_fold8_f64((rl2 * rl2).to_array());
+    acc[2] += sum_arr16_fold8_f64(rhv1_2.to_array());
+    acc[3] += sum_arr16_fold8_f64(rhv2_2.to_array());
+    acc[4] += sum_arr16_fold8_f64((rhv2_2 * rhv2_2).to_array());
+    acc[5] += sum_arr16_fold8_f64((rd2 * rd2).to_array());
+    acc[6] += sum_arr16_fold8_f64(shv2_2.to_array());
+    acc[7] += sum_arr16_fold8_f64((sl2 * sl2).to_array());
+    acc[8] += sum_arr16_fold8_f64((sd2 * sd2).to_array());
 }
 
 #[allow(clippy::too_many_arguments)]

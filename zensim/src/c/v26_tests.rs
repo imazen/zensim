@@ -188,13 +188,17 @@ mod tests {
             dy2_v: [0.0; 16],
             dy2_d: [0.0; 16],
         };
-        let scal_acc = eval_block16_v26_extra_impl_scalar_t(
+        let mut scal_acc = V26BlockAcc::default();
+        eval_block16_v26_extra_impl_scalar_t(
             archmage::ScalarToken,
             &pb,
             &dy0,
             &da0,
             &db0,
+            None,
             Some(&mut scal_pl),
+            crate::c::model::ModelExecPlan::FULL,
+            &mut scal_acc,
         );
         // Bit-exact cross-tier parity (V4/V3 == scalar) across all computed planes!
         for i in 0..64 {

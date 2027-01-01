@@ -11,7 +11,8 @@ use magemath::cbrtf::Cbrtf;
 use magemath::log1pf::Log1pf;
 
 use crate::c::color::{
-    DRW_C_GLARE, DRW_C3, DRW_CBRT, DRW_INV_SPAN, DRW_LOG1P, DRW_Y_SCALE, OKLAB_CBRT, oklab_rat25_ab,
+    DRW_C_GLARE, DRW_C3, DRW_CBRT, DRW_INV_SPAN, DRW_LOG1P, DRW_Y_SCALE, OKLAB_CBRT, SRGB_U8_LUT,
+    oklab_rat25_ab,
 };
 
 /// Color front-end selector for `CleanFeatureCore`.
@@ -68,7 +69,7 @@ fn linear_rec709_to_drw_a05_okrat25_scalar(r: f32, g: f32, b: f32) -> (f32, f32,
     (y, a, bk)
 }
 
-#[attune(_*_t, +v4(cfg(avx512)), define(f32x8))]
+#[attune(_*_t, +v4(cfg(avx512)), define(f32x16))]
 #[allow(clippy::too_many_arguments)]
 fn lin709_slice_to_drw_a05_okrat25_impl(
     token: Token,
@@ -80,61 +81,61 @@ fn lin709_slice_to_drw_a05_okrat25_impl(
     out_b: &mut [f32],
 ) {
     let n = lr.len();
-    let chunks = n / 8;
-    let v_zero = f32x8::zero_t(token);
-    let v_half = f32x8::splat_t(token, 0.5);
-    let v_one = f32x8::splat_t(token, 1.0);
-    let v_25 = f32x8::splat_t(token, 2.5);
-    let v_cgl = f32x8::splat_t(token, DRW_C_GLARE);
-    let v_c3 = f32x8::splat_t(token, DRW_C3);
-    let v_invspan = f32x8::splat_t(token, DRW_INV_SPAN);
-    let v_hdrk = f32x8::splat_t(token, DRW_HDR_K_A05);
-    let v_yscale = f32x8::splat_t(token, DRW_Y_SCALE);
+    let chunks = n / 16;
+    let v_zero = f32x16::zero_t(token);
+    let v_half = f32x16::splat_t(token, 0.5);
+    let v_one = f32x16::splat_t(token, 1.0);
+    let v_25 = f32x16::splat_t(token, 2.5);
+    let v_cgl = f32x16::splat_t(token, DRW_C_GLARE);
+    let v_c3 = f32x16::splat_t(token, DRW_C3);
+    let v_invspan = f32x16::splat_t(token, DRW_INV_SPAN);
+    let v_hdrk = f32x16::splat_t(token, DRW_HDR_K_A05);
+    let v_yscale = f32x16::splat_t(token, DRW_Y_SCALE);
 
-    let yr_c = f32x8::splat_t(token, 0.2126);
-    let yg_c = f32x8::splat_t(token, 0.7152);
-    let yb_c = f32x8::splat_t(token, 0.0722);
+    let yr_c = f32x16::splat_t(token, 0.2126);
+    let yg_c = f32x16::splat_t(token, 0.7152);
+    let yb_c = f32x16::splat_t(token, 0.0722);
 
-    let l_r = f32x8::splat_t(token, 0.412_221_47);
-    let l_g = f32x8::splat_t(token, 0.536_332_54);
-    let l_b = f32x8::splat_t(token, 0.051_445_99);
-    let m_r = f32x8::splat_t(token, 0.211_903_50);
-    let m_g = f32x8::splat_t(token, 0.680_699_50);
-    let m_b = f32x8::splat_t(token, 0.107_396_96);
-    let s_r = f32x8::splat_t(token, 0.088_302_46);
-    let s_g = f32x8::splat_t(token, 0.281_718_84);
-    let s_b = f32x8::splat_t(token, 0.629_978_70);
+    let l_r = f32x16::splat_t(token, 0.412_221_47);
+    let l_g = f32x16::splat_t(token, 0.536_332_54);
+    let l_b = f32x16::splat_t(token, 0.051_445_99);
+    let m_r = f32x16::splat_t(token, 0.211_903_50);
+    let m_g = f32x16::splat_t(token, 0.680_699_50);
+    let m_b = f32x16::splat_t(token, 0.107_396_96);
+    let s_r = f32x16::splat_t(token, 0.088_302_46);
+    let s_g = f32x16::splat_t(token, 0.281_718_84);
+    let s_b = f32x16::splat_t(token, 0.629_978_70);
 
-    let ok_bias = f32x8::splat_t(token, 0.001_934_467_4);
-    let ok_off = f32x8::splat_t(token, 0.124_600_7);
-    let ok_scale = f32x8::splat_t(token, 1.141_495_6);
-    let ok_hdr = f32x8::splat_t(token, 0.380_008_6 / 0.5);
-    let ok_eps = f32x8::splat_t(token, 1e-6);
+    let ok_bias = f32x16::splat_t(token, 0.001_934_467_4);
+    let ok_off = f32x16::splat_t(token, 0.124_600_7);
+    let ok_scale = f32x16::splat_t(token, 1.141_495_6);
+    let ok_hdr = f32x16::splat_t(token, 0.380_008_6 / 0.5);
+    let ok_eps = f32x16::splat_t(token, 1e-6);
 
-    let a_l = f32x8::splat_t(token, 1.977_998_5);
-    let a_m = f32x8::splat_t(token, -2.428_592_2);
-    let a_s = f32x8::splat_t(token, 0.450_593_7);
-    let b_l = f32x8::splat_t(token, 0.025_904_037);
-    let b_m = f32x8::splat_t(token, 0.782_771_77);
-    let b_s = f32x8::splat_t(token, -0.808_675_77);
+    let a_l = f32x16::splat_t(token, 1.977_998_5);
+    let a_m = f32x16::splat_t(token, -2.428_592_2);
+    let a_s = f32x16::splat_t(token, 0.450_593_7);
+    let b_l = f32x16::splat_t(token, 0.025_904_037);
+    let b_m = f32x16::splat_t(token, 0.782_771_77);
+    let b_s = f32x16::splat_t(token, -0.808_675_77);
 
     macro_rules! oklab_cone_v {
         ($raw:expr) => {{
             let raw = $raw;
             let shifted = raw + ok_bias;
             let ash = shifted.abs();
-            let root_mag = f32x8::blend(
+            let root_mag = f32x16::blend(
                 ash.simd_ge(ok_eps),
                 ash.max(ok_eps).cbrt::<OKLAB_CBRT>(),
                 v_zero,
             );
-            let root = f32x8::blend(shifted.simd_ge(v_zero), root_mag, -root_mag);
+            let root = f32x16::blend(shifted.simd_ge(v_zero), root_mag, -root_mag);
             let sdr = (root - ok_off) * ok_scale;
             let gt1 = raw.simd_gt(v_one);
             if gt1.bitcast_to_i32().bitmask() != 0 {
                 let hdr =
                     v_one + ok_hdr * (v_half * (raw - v_one).max(v_zero)).log1p::<DRW_LOG1P>();
-                f32x8::blend(gt1, hdr, sdr)
+                f32x16::blend(gt1, hdr, sdr)
             } else {
                 sdr
             }
@@ -142,10 +143,10 @@ fn lin709_slice_to_drw_a05_okrat25_impl(
     }
 
     for ci in 0..chunks {
-        let i = ci * 8;
-        let r = f32x8::load_t(token, lr[i..i + 8].try_into().unwrap());
-        let g = f32x8::load_t(token, lg[i..i + 8].try_into().unwrap());
-        let b = f32x8::load_t(token, lb[i..i + 8].try_into().unwrap());
+        let i = ci * 16;
+        let r = f32x16::load_t(token, lr[i..i + 16].try_into().unwrap());
+        let g = f32x16::load_t(token, lg[i..i + 16].try_into().unwrap());
+        let b = f32x16::load_t(token, lb[i..i + 16].try_into().unwrap());
 
         let y_lin = (r * yr_c + g * yg_c + b * yb_c).max(v_zero);
         let y_sdr = ((y_lin.min(v_one) + v_cgl).cbrt::<DRW_CBRT>() - v_c3) * v_invspan;
@@ -153,7 +154,7 @@ fn lin709_slice_to_drw_a05_okrat25_impl(
         let y_mag = if y_gt1.bitcast_to_i32().bitmask() != 0 {
             let y_hdr =
                 v_one + v_hdrk * (v_half * (y_lin - v_one).max(v_zero)).log1p::<DRW_LOG1P>();
-            f32x8::blend(y_gt1, y_hdr, y_sdr)
+            f32x16::blend(y_gt1, y_hdr, y_sdr)
         } else {
             y_sdr
         };
@@ -167,12 +168,156 @@ fn lin709_slice_to_drw_a05_okrat25_impl(
         let ch = (av * av + bv * bv).max(v_zero).sqrt();
         let inv = v_one / (v_one + v_25 * ch);
 
-        y.store((&mut out_y[i..i + 8]).try_into().unwrap());
-        (av * inv).store((&mut out_a[i..i + 8]).try_into().unwrap());
-        (bv * inv).store((&mut out_b[i..i + 8]).try_into().unwrap());
+        y.store((&mut out_y[i..i + 16]).try_into().unwrap());
+        (av * inv).store((&mut out_a[i..i + 16]).try_into().unwrap());
+        (bv * inv).store((&mut out_b[i..i + 16]).try_into().unwrap());
     }
-    for i in (chunks * 8)..n {
+    for i in (chunks * 16)..n {
         let (y, a, bk) = linear_rec709_to_drw_a05_okrat25_scalar(lr[i], lg[i], lb[i]);
+        out_y[i] = y;
+        out_a[i] = a;
+        out_b[i] = bk;
+    }
+}
+
+/// Fused SDR `sRGB u8` row -> `DRW-CO alpha=0.5` + `OKLabRat25` (`f32x16` on AVX-512).
+///
+/// Every `(r, g, b)` from `SRGB_U8_LUT` satisfies `0.0 <= Y, L, M, S <= 1.0` in IEEE-754 `f32`
+/// (exact `1.0000000` at `(255, 255, 255)`), so `raw + ok_bias >= 0.001_934_467_4 > 1e-6` and
+/// `raw <= 1.0` always hold; eliminating HDR/sign/epsilon branches is 0-ULP bit-identical to
+/// [`lin709_slice_to_drw_a05_okrat25_impl`].
+#[attune(_*_t, +v4(cfg(avx512)), define(f32x16))]
+fn srgb_u8_slice_to_drw_a05_okrat25_impl(
+    token: Token,
+    src_rgb: &[u8],
+    out_y: &mut [f32],
+    out_a: &mut [f32],
+    out_b: &mut [f32],
+) {
+    let n = out_y.len();
+    let chunks = n / 16;
+    let lut = &SRGB_U8_LUT;
+
+    let v_zero = f32x16::zero_t(token);
+    let v_one = f32x16::splat_t(token, 1.0);
+    let v_25 = f32x16::splat_t(token, 2.5);
+    let v_cgl = f32x16::splat_t(token, DRW_C_GLARE);
+    let v_c3 = f32x16::splat_t(token, DRW_C3);
+    let v_invspan = f32x16::splat_t(token, DRW_INV_SPAN);
+    let v_yscale = f32x16::splat_t(token, DRW_Y_SCALE);
+
+    let yr_c = f32x16::splat_t(token, 0.2126);
+    let yg_c = f32x16::splat_t(token, 0.7152);
+    let yb_c = f32x16::splat_t(token, 0.0722);
+
+    let l_r = f32x16::splat_t(token, 0.412_221_47);
+    let l_g = f32x16::splat_t(token, 0.536_332_54);
+    let l_b = f32x16::splat_t(token, 0.051_445_99);
+    let m_r = f32x16::splat_t(token, 0.211_903_50);
+    let m_g = f32x16::splat_t(token, 0.680_699_50);
+    let m_b = f32x16::splat_t(token, 0.107_396_96);
+    let s_r = f32x16::splat_t(token, 0.088_302_46);
+    let s_g = f32x16::splat_t(token, 0.281_718_84);
+    let s_b = f32x16::splat_t(token, 0.629_978_70);
+
+    let ok_bias = f32x16::splat_t(token, 0.001_934_467_4);
+    let ok_off = f32x16::splat_t(token, 0.124_600_7);
+    let ok_scale = f32x16::splat_t(token, 1.141_495_6);
+
+    let a_l = f32x16::splat_t(token, 1.977_998_5);
+    let a_m = f32x16::splat_t(token, -2.428_592_2);
+    let a_s = f32x16::splat_t(token, 0.450_593_7);
+    let b_l = f32x16::splat_t(token, 0.025_904_037);
+    let b_m = f32x16::splat_t(token, 0.782_771_77);
+    let b_s = f32x16::splat_t(token, -0.808_675_77);
+
+    for ci in 0..chunks {
+        let i = ci * 16;
+        let s = &src_rgb[i * 3..i * 3 + 48];
+        let r = f32x16::from_array_t(
+            token,
+            [
+                lut[s[0] as usize],
+                lut[s[3] as usize],
+                lut[s[6] as usize],
+                lut[s[9] as usize],
+                lut[s[12] as usize],
+                lut[s[15] as usize],
+                lut[s[18] as usize],
+                lut[s[21] as usize],
+                lut[s[24] as usize],
+                lut[s[27] as usize],
+                lut[s[30] as usize],
+                lut[s[33] as usize],
+                lut[s[36] as usize],
+                lut[s[39] as usize],
+                lut[s[42] as usize],
+                lut[s[45] as usize],
+            ],
+        );
+        let g = f32x16::from_array_t(
+            token,
+            [
+                lut[s[1] as usize],
+                lut[s[4] as usize],
+                lut[s[7] as usize],
+                lut[s[10] as usize],
+                lut[s[13] as usize],
+                lut[s[16] as usize],
+                lut[s[19] as usize],
+                lut[s[22] as usize],
+                lut[s[25] as usize],
+                lut[s[28] as usize],
+                lut[s[31] as usize],
+                lut[s[34] as usize],
+                lut[s[37] as usize],
+                lut[s[40] as usize],
+                lut[s[43] as usize],
+                lut[s[46] as usize],
+            ],
+        );
+        let b = f32x16::from_array_t(
+            token,
+            [
+                lut[s[2] as usize],
+                lut[s[5] as usize],
+                lut[s[8] as usize],
+                lut[s[11] as usize],
+                lut[s[14] as usize],
+                lut[s[17] as usize],
+                lut[s[20] as usize],
+                lut[s[23] as usize],
+                lut[s[26] as usize],
+                lut[s[29] as usize],
+                lut[s[32] as usize],
+                lut[s[35] as usize],
+                lut[s[38] as usize],
+                lut[s[41] as usize],
+                lut[s[44] as usize],
+                lut[s[47] as usize],
+            ],
+        );
+
+        let y_lin = r * yr_c + g * yg_c + b * yb_c;
+        let y = (((y_lin + v_cgl).cbrt::<DRW_CBRT>() - v_c3) * v_invspan) * v_yscale;
+
+        let lc = ((r * l_r + g * l_g + b * l_b + ok_bias).cbrt::<OKLAB_CBRT>() - ok_off) * ok_scale;
+        let mc = ((r * m_r + g * m_g + b * m_b + ok_bias).cbrt::<OKLAB_CBRT>() - ok_off) * ok_scale;
+        let sc = ((r * s_r + g * s_g + b * s_b + ok_bias).cbrt::<OKLAB_CBRT>() - ok_off) * ok_scale;
+        let av = lc * a_l + mc * a_m + sc * a_s;
+        let bv = lc * b_l + mc * b_m + sc * b_s;
+        let ch = (av * av + bv * bv).max(v_zero).sqrt();
+        let inv = v_one / (v_one + v_25 * ch);
+
+        y.store((&mut out_y[i..i + 16]).try_into().unwrap());
+        (av * inv).store((&mut out_a[i..i + 16]).try_into().unwrap());
+        (bv * inv).store((&mut out_b[i..i + 16]).try_into().unwrap());
+    }
+    for i in (chunks * 16)..n {
+        let r = lut[src_rgb[i * 3] as usize];
+        let g = lut[src_rgb[i * 3 + 1] as usize];
+        let b = lut[src_rgb[i * 3 + 2] as usize];
+        let (y, a, bk) = linear_rec709_to_drw_a05_okrat25_scalar(r, g, b);
         out_y[i] = y;
         out_a[i] = a;
         out_b[i] = bk;
@@ -194,6 +339,273 @@ pub(crate) fn convert_lin709_slice(
         CleanCoreColorSpace::DrwCoA05OkRat25 => {
             attuned!(
                 lin709_slice_to_drw_a05_okrat25_impl(lr, lg, lb, out_y, out_a, out_b),
+                [_v4(cfg(avx512)), _v3, _neon, _wasm128, _scalar]
+            );
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+const DEINTERLEAVE_RGB16: [u8; 64] = {
+    let mut p = [0u8; 64];
+    let mut k = 0;
+    while k < 16 {
+        p[k] = (3 * k) as u8;
+        p[16 + k] = (3 * k + 1) as u8;
+        p[32 + k] = (3 * k + 2) as u8;
+        k += 1;
+    }
+    p
+};
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+const fn deinterleave_rgb64(c: usize) -> ([u8; 64], [u8; 64], u64) {
+    let mut lo = [0u8; 64];
+    let mut hi = [0u8; 64];
+    let mut mask = 0u64;
+    let mut p = 0;
+    while p < 64 {
+        let q = 16 * ((p % 16) / 4) + 4 * (p / 16) + p % 4;
+        let s = 3 * q + c;
+        if s < 128 {
+            lo[p] = s as u8;
+        } else {
+            hi[p] = (s - 64) as u8;
+            mask |= 1u64 << p;
+        }
+        p += 1;
+    }
+    (lo, hi, mask)
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+const DEINTERLEAVE_RGB64: [([u8; 64], [u8; 64], u64); 3] = [
+    deinterleave_rgb64(0),
+    deinterleave_rgb64(1),
+    deinterleave_rgb64(2),
+];
+
+/// Compile-time 4-byte-plane representation of `SRGB_U8_LUT` for zero-gather AVX-512 VBMI
+/// (`vpermb`) 64-pixel LUT lookup (bit-identical to scalar `SRGB_U8_LUT[u]`).
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+const SRGB_LUT_BYTE_PLANES: [[[u8; 64]; 4]; 4] = {
+    let mut out = [[[0u8; 64]; 4]; 4];
+    let mut k = 0;
+    while k < 4 {
+        let mut q = 0;
+        while q < 4 {
+            let mut j = 0;
+            while j < 64 {
+                let bits = SRGB_U8_LUT[q * 64 + j].to_bits();
+                out[k][q][j] = bits.to_le_bytes()[k];
+                j += 1;
+            }
+            q += 1;
+        }
+        k += 1;
+    }
+    out
+};
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[archmage::rite(v4x, import_intrinsics)]
+fn srgb_lut_byte_planes_v4x() -> [[__m512i; 4]; 4] {
+    core::array::from_fn(|k| {
+        core::array::from_fn(|q| _mm512_loadu_si512(&SRGB_LUT_BYTE_PLANES[k][q]))
+    })
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[archmage::rite(v4x, import_intrinsics)]
+fn srgb_lut_regs_v4x() -> [__m512; 16] {
+    core::array::from_fn(|k| _mm512_loadu_ps(SRGB_U8_LUT[k * 16..k * 16 + 16].try_into().unwrap()))
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[archmage::rite(v4x, import_intrinsics)]
+fn srgb64_channel_v4x<const C: usize>(lut: &[[__m512i; 4]; 4], v: &[__m512i; 3]) -> [__m512; 4] {
+    let (lo, hi, mask) = &DEINTERLEAVE_RGB64[C];
+    let a = _mm512_permutex2var_epi8(v[0], _mm512_loadu_si512(lo), v[1]);
+    let b = _mm512_permutex2var_epi8(v[1], _mm512_loadu_si512(hi), v[2]);
+    let idx = _mm512_mask_blend_epi8(*mask, a, b);
+    let upper = _mm512_movepi8_mask(idx);
+    let planes: [__m512i; 4] = core::array::from_fn(|k| {
+        let low = _mm512_permutex2var_epi8(lut[k][0], idx, lut[k][1]);
+        let high = _mm512_permutex2var_epi8(lut[k][2], idx, lut[k][3]);
+        _mm512_mask_blend_epi8(upper, low, high)
+    });
+    let lo01 = _mm512_unpacklo_epi8(planes[0], planes[1]);
+    let hi01 = _mm512_unpackhi_epi8(planes[0], planes[1]);
+    let lo23 = _mm512_unpacklo_epi8(planes[2], planes[3]);
+    let hi23 = _mm512_unpackhi_epi8(planes[2], planes[3]);
+    [
+        _mm512_castsi512_ps(_mm512_unpacklo_epi16(lo01, lo23)),
+        _mm512_castsi512_ps(_mm512_unpackhi_epi16(lo01, lo23)),
+        _mm512_castsi512_ps(_mm512_unpacklo_epi16(hi01, hi23)),
+        _mm512_castsi512_ps(_mm512_unpackhi_epi16(hi01, hi23)),
+    ]
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[archmage::rite(v4x, import_intrinsics)]
+fn lut256_v4x(lut: &[__m512; 16], idx: __m512i) -> __m512 {
+    let g: [__m512; 8] =
+        core::array::from_fn(|k| _mm512_permutex2var_ps(lut[2 * k], idx, lut[2 * k + 1]));
+    let b5 = _mm512_test_epi32_mask(idx, _mm512_set1_epi32(32));
+    let b6 = _mm512_test_epi32_mask(idx, _mm512_set1_epi32(64));
+    let b7 = _mm512_test_epi32_mask(idx, _mm512_set1_epi32(128));
+    let s01 = _mm512_mask_blend_ps(b5, g[0], g[1]);
+    let s23 = _mm512_mask_blend_ps(b5, g[2], g[3]);
+    let s45 = _mm512_mask_blend_ps(b5, g[4], g[5]);
+    let s67 = _mm512_mask_blend_ps(b5, g[6], g[7]);
+    let s03 = _mm512_mask_blend_ps(b6, s01, s23);
+    let s47 = _mm512_mask_blend_ps(b6, s45, s67);
+    _mm512_mask_blend_ps(b7, s03, s47)
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[archmage::rite(v4x, import_intrinsics)]
+fn srgb16_lanes_v4x(lut: &[__m512; 16], bytes: &[u8; 48]) -> (__m512, __m512, __m512) {
+    let lo: &[u8; 32] = bytes[..32].try_into().unwrap();
+    let hi: &[u8; 16] = bytes[32..48].try_into().unwrap();
+    let v = _mm512_inserti32x4::<2>(
+        _mm512_castsi256_si512(_mm256_loadu_si256(lo)),
+        _mm_loadu_si128(hi),
+    );
+    let d = _mm512_permutexvar_epi8(_mm512_loadu_si512(&DEINTERLEAVE_RGB16), v);
+    let r = _mm512_cvtepu8_epi32(_mm512_castsi512_si128(d));
+    let g = _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32::<1>(d));
+    let b = _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32::<2>(d));
+    (lut256_v4x(lut, r), lut256_v4x(lut, g), lut256_v4x(lut, b))
+}
+
+/// Zero-gather AVX-512 VBMI (`v4x`) fused `sRGB u8 -> DRW-CO + OKLabRat25` row converter.
+/// Processes 64 pixels per group via in-register byte-plane `vpermb` LUTs, 0-ULP bit-identical
+/// to [`srgb_u8_slice_to_drw_a05_okrat25_impl`].
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[archmage::arcane(import_intrinsics)]
+fn srgb_u8_slice_to_drw_a05_okrat25_v4x(
+    token: archmage::X64V4xToken,
+    src_rgb: &[u8],
+    out_y: &mut [f32],
+    out_a: &mut [f32],
+    out_b: &mut [f32],
+) {
+    type F16 = magetypes::simd::generic::f32x16<archmage::X64V4xToken>;
+    let n = out_y.len();
+    let lut_bytes = srgb_lut_byte_planes_v4x();
+
+    let v_zero = F16::zero_t(token);
+    let v_one = F16::splat_t(token, 1.0);
+    let v_25 = F16::splat_t(token, 2.5);
+    let v_cgl = F16::splat_t(token, DRW_C_GLARE);
+    let v_c3 = F16::splat_t(token, DRW_C3);
+    let v_invspan = F16::splat_t(token, DRW_INV_SPAN);
+    let v_yscale = F16::splat_t(token, DRW_Y_SCALE);
+
+    let yr_c = F16::splat_t(token, 0.2126);
+    let yg_c = F16::splat_t(token, 0.7152);
+    let yb_c = F16::splat_t(token, 0.0722);
+
+    let l_r = F16::splat_t(token, 0.412_221_47);
+    let l_g = F16::splat_t(token, 0.536_332_54);
+    let l_b = F16::splat_t(token, 0.051_445_99);
+    let m_r = F16::splat_t(token, 0.211_903_50);
+    let m_g = F16::splat_t(token, 0.680_699_50);
+    let m_b = F16::splat_t(token, 0.107_396_96);
+    let s_r = F16::splat_t(token, 0.088_302_46);
+    let s_g = F16::splat_t(token, 0.281_718_84);
+    let s_b = F16::splat_t(token, 0.629_978_70);
+
+    let ok_bias = F16::splat_t(token, 0.001_934_467_4);
+    let ok_off = F16::splat_t(token, 0.124_600_7);
+    let ok_scale = F16::splat_t(token, 1.141_495_6);
+
+    let a_l = F16::splat_t(token, 1.977_998_5);
+    let a_m = F16::splat_t(token, -2.428_592_2);
+    let a_s = F16::splat_t(token, 0.450_593_7);
+    let b_l = F16::splat_t(token, 0.025_904_037);
+    let b_m = F16::splat_t(token, 0.782_771_77);
+    let b_s = F16::splat_t(token, -0.808_675_77);
+
+    macro_rules! eval16 {
+        ($r_raw:expr, $g_raw:expr, $b_raw:expr, $o:expr) => {{
+            let r = F16::from_raw_t(token, $r_raw);
+            let g = F16::from_raw_t(token, $g_raw);
+            let b = F16::from_raw_t(token, $b_raw);
+            let y_lin = r * yr_c + g * yg_c + b * yb_c;
+            let y = (((y_lin + v_cgl).cbrt::<DRW_CBRT>() - v_c3) * v_invspan) * v_yscale;
+            let lc =
+                ((r * l_r + g * l_g + b * l_b + ok_bias).cbrt::<OKLAB_CBRT>() - ok_off) * ok_scale;
+            let mc =
+                ((r * m_r + g * m_g + b * m_b + ok_bias).cbrt::<OKLAB_CBRT>() - ok_off) * ok_scale;
+            let sc =
+                ((r * s_r + g * s_g + b * s_b + ok_bias).cbrt::<OKLAB_CBRT>() - ok_off) * ok_scale;
+            let av = lc * a_l + mc * a_m + sc * a_s;
+            let bv = lc * b_l + mc * b_m + sc * b_s;
+            let ch = (av * av + bv * bv).max(v_zero).sqrt();
+            let inv = v_one / (v_one + v_25 * ch);
+            y.store((&mut out_y[$o..$o + 16]).try_into().unwrap());
+            (av * inv).store((&mut out_a[$o..$o + 16]).try_into().unwrap());
+            (bv * inv).store((&mut out_b[$o..$o + 16]).try_into().unwrap());
+        }};
+    }
+
+    let groups = n / 64;
+    for g in 0..groups {
+        let base = g * 64;
+        let bytes = &src_rgb[base * 3..base * 3 + 192];
+        let v: [__m512i; 3] = core::array::from_fn(|q| {
+            let b: &[u8; 64] = bytes[64 * q..64 * q + 64].try_into().unwrap();
+            _mm512_loadu_si512(b)
+        });
+        let rv = srgb64_channel_v4x::<0>(&lut_bytes, &v);
+        let gv = srgb64_channel_v4x::<1>(&lut_bytes, &v);
+        let bv = srgb64_channel_v4x::<2>(&lut_bytes, &v);
+        for m in 0..4 {
+            let o = base + m * 16;
+            eval16!(rv[m], gv[m], bv[m], o);
+        }
+    }
+    let chunks = n / 16;
+    if groups * 4 < chunks {
+        let lut_regs = srgb_lut_regs_v4x();
+        for c in groups * 4..chunks {
+            let o = c * 16;
+            let bytes: &[u8; 48] = src_rgb[o * 3..o * 3 + 48].try_into().unwrap();
+            let (rv, gv, bv) = srgb16_lanes_v4x(&lut_regs, bytes);
+            eval16!(rv, gv, bv, o);
+        }
+    }
+    let lut = &SRGB_U8_LUT;
+    for i in (chunks * 16)..n {
+        let r = lut[src_rgb[i * 3] as usize];
+        let g = lut[src_rgb[i * 3 + 1] as usize];
+        let b = lut[src_rgb[i * 3 + 2] as usize];
+        let (y, a, bk) = linear_rec709_to_drw_a05_okrat25_scalar(r, g, b);
+        out_y[i] = y;
+        out_a[i] = a;
+        out_b[i] = bk;
+    }
+}
+
+/// Dispatch fused SDR `sRGB u8` row conversion directly to `DRW-CO` + `OKLabRat25`.
+pub(crate) fn convert_srgb_u8_slice(
+    color_space: CleanCoreColorSpace,
+    src_rgb: &[u8],
+    out_y: &mut [f32],
+    out_a: &mut [f32],
+    out_b: &mut [f32],
+) {
+    match color_space {
+        CleanCoreColorSpace::DrwCoA05OkRat25 => {
+            #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+            if let Some(tok) = archmage::X64V4xToken::summon() {
+                srgb_u8_slice_to_drw_a05_okrat25_v4x(tok, src_rgb, out_y, out_a, out_b);
+                return;
+            }
+            attuned!(
+                srgb_u8_slice_to_drw_a05_okrat25_impl(src_rgb, out_y, out_a, out_b),
                 [_v4(cfg(avx512)), _v3, _neon, _wasm128, _scalar]
             );
         }
@@ -434,6 +846,75 @@ mod tests {
         for c in 0..D_CLEAN_V26 {
             assert!((f_def[c] - f_lin[c]).abs() <= 1e-4, "sRGB vs lin col {c}");
             assert!((f_def[c] - f_nits[c]).abs() <= 1e-4, "sRGB vs nits col {c}");
+        }
+    }
+
+    #[test]
+    fn fused_srgb_u8_conversion_is_bit_exact_with_lut_plus_lin709() {
+        let vals = [0u8, 1, 2, 17, 64, 127, 128, 191, 254, 255];
+        let mut rgb = Vec::with_capacity(vals.len() * vals.len() * vals.len() * 3 + 17 * 3);
+        for &r in &vals {
+            for &g in &vals {
+                for &b in &vals {
+                    rgb.push(r);
+                    rgb.push(g);
+                    rgb.push(b);
+                }
+            }
+        }
+        // Add an odd tail (< 64 px) to exercise every SIMD + scalar remainder path.
+        for i in 0..17u8 {
+            rgb.push(i.wrapping_mul(15));
+            rgb.push(i.wrapping_mul(29));
+            rgb.push(255 - i.wrapping_mul(11));
+        }
+        let n = rgb.len() / 3;
+        let (mut y_fused, mut a_fused, mut b_fused) =
+            (vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]);
+        convert_srgb_u8_slice(
+            CleanCoreColorSpace::DrwCoA05OkRat25,
+            &rgb,
+            &mut y_fused,
+            &mut a_fused,
+            &mut b_fused,
+        );
+
+        let (mut lr, mut lg, mut lb) = (vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]);
+        for i in 0..n {
+            lr[i] = SRGB_U8_LUT[rgb[i * 3] as usize];
+            lg[i] = SRGB_U8_LUT[rgb[i * 3 + 1] as usize];
+            lb[i] = SRGB_U8_LUT[rgb[i * 3 + 2] as usize];
+        }
+        let (mut y_ref, mut a_ref, mut b_ref) = (vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]);
+        convert_lin709_slice(
+            CleanCoreColorSpace::DrwCoA05OkRat25,
+            &lr,
+            &lg,
+            &lb,
+            &mut y_ref,
+            &mut a_ref,
+            &mut b_ref,
+        );
+
+        for i in 0..n {
+            assert_eq!(
+                y_fused[i].to_bits(),
+                y_ref[i].to_bits(),
+                "Y mismatch at px {i} rgb={:?}",
+                &rgb[i * 3..i * 3 + 3]
+            );
+            assert_eq!(
+                a_fused[i].to_bits(),
+                a_ref[i].to_bits(),
+                "A mismatch at px {i} rgb={:?}",
+                &rgb[i * 3..i * 3 + 3]
+            );
+            assert_eq!(
+                b_fused[i].to_bits(),
+                b_ref[i].to_bits(),
+                "B mismatch at px {i} rgb={:?}",
+                &rgb[i * 3..i * 3 + 3]
+            );
         }
     }
 }

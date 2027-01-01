@@ -3,10 +3,12 @@
 use archmage::prelude::*;
 
 use crate::c::block_accum::{
-    INV_FLAT_K2, extract_4x4_from_8x8, haar2d_4x4_full, haar2d_4x4_ll, haar2d_8x8_full,
-    haar2d_8x8_ll, pack_8tiles_from_arrays, pack_l0_8tiles_soa, sum_arr8_f32, sum_arr8_f64,
+    BlockSumExt, INV_FLAT_K2, extract_4x4_from_8x8, haar2d_4x4_full, haar2d_4x4_ll,
+    haar2d_8x8_full, haar2d_8x8_ll, pack_12tiles_from_arrays, pack_l0_16tiles_soa, sum_arr8_f64,
+    sum_arr16_split8_f64,
 };
 use crate::c::features::{COACT_SIG_1, COACT_SIG_2, MAD_LO_EPS, SCOV_LUMA_EPS, SS_CM, SS_CS};
+use crate::c::model::ModelExecPlan;
 use crate::c::patch16::{Block16L2, Patch16Acc};
 
 // ============================================================================
@@ -19,15 +21,14 @@ pub(crate) struct PreparedBlock16 {
     pub(crate) ry0: [f32; 256],
     pub(crate) ra0: [f32; 256],
     pub(crate) rb0: [f32; 256],
-    pub(crate) ry0_swd_soa: [[[f32; 8]; 16]; 2],
+    pub(crate) ry0_swd_soa: [[f32; 16]; 16],
     pub(crate) ry1_l: [f32; 64],
     pub(crate) ry1_h: [f32; 64],
     pub(crate) ry1_v: [f32; 64],
     pub(crate) ry1_d: [f32; 64],
     pub(crate) ra1_l: [f32; 64],
     pub(crate) rb1_l: [f32; 64],
-    pub(crate) l1_swd_ya_soa: [[f32; 8]; 16],
-    pub(crate) l1_swd_b_soa: [[f32; 4]; 16],
+    pub(crate) l1_swd_soa: [[f32; 12]; 16],
     pub(crate) rg1: [((f32, f32), (f32, f32)); 4],
     pub(crate) ry2_l: [f32; 16],
     pub(crate) ry2_h: [f32; 16],
@@ -58,31 +59,398 @@ pub(crate) struct PreparedBlock16 {
     pub(crate) ref_g: [f64; 3],
 }
 
-#[attune(_*_t, +v4(cfg(avx512)), define(f32x8))]
+/// Candidate `L1` (`8×8`) Haar subbands computed in `eval_block16_prepared_into` and reused
+/// directly by `eval_block16_v26_extra_into` (avoiding duplicate `16×16` Haar passes).
+pub(crate) struct Block16L1Reuse {
+    pub(crate) dy1_l: [f32; 64],
+    /// Matches `v26`'s `dy1_v = 0.25 * ((a + b) - (c + d))` (`dy1_h` in `block_simd`).
+    pub(crate) dy1_v: [f32; 64],
+    pub(crate) da1_l: [f32; 64],
+    pub(crate) db1_l: [f32; 64],
+}
+
+impl Default for Block16L1Reuse {
+    fn default() -> Self {
+        Self {
+            dy1_l: [0.0; 64],
+            dy1_v: [0.0; 64],
+            da1_l: [0.0; 64],
+            db1_l: [0.0; 64],
+        }
+    }
+}
+
+/// Zero-gather AVX-512 `16×16 -> 8×8` full 2D Haar (2 output rows = 16 outputs per iter).
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[archmage::arcane(import_intrinsics)]
+fn haar2d_16x16_full_v4(
+    _token: archmage::X64V4Token,
+    src: &[f32; 256],
+    ll: &mut [f32; 64],
+    lh: &mut [f32; 64],
+    hl: &mut [f32; 64],
+    hh: &mut [f32; 64],
+) {
+    let pe = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    let po = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+    let q = _mm512_set1_ps(0.25);
+    for pair in 0..4usize {
+        let r0 = (4 * pair) * 16;
+        let r1 = (4 * pair + 1) * 16;
+        let r2 = (4 * pair + 2) * 16;
+        let r3 = (4 * pair + 3) * 16;
+        let v0 = _mm512_loadu_ps(src[r0..r0 + 16].try_into().unwrap());
+        let v1 = _mm512_loadu_ps(src[r1..r1 + 16].try_into().unwrap());
+        let v2 = _mm512_loadu_ps(src[r2..r2 + 16].try_into().unwrap());
+        let v3 = _mm512_loadu_ps(src[r3..r3 + 16].try_into().unwrap());
+        let a = _mm512_permutex2var_ps(v0, pe, v2);
+        let b = _mm512_permutex2var_ps(v0, po, v2);
+        let c = _mm512_permutex2var_ps(v1, pe, v3);
+        let d = _mm512_permutex2var_ps(v1, po, v3);
+        let ab = _mm512_add_ps(a, b);
+        let cd = _mm512_add_ps(c, d);
+        let ac = _mm512_add_ps(a, c);
+        let bd = _mm512_add_ps(b, d);
+        let ad = _mm512_add_ps(a, d);
+        let bc = _mm512_add_ps(b, c);
+        let dst = pair * 16;
+        _mm512_storeu_ps(
+            (&mut ll[dst..dst + 16]).try_into().unwrap(),
+            _mm512_mul_ps(_mm512_add_ps(ab, cd), q),
+        );
+        _mm512_storeu_ps(
+            (&mut lh[dst..dst + 16]).try_into().unwrap(),
+            _mm512_mul_ps(_mm512_sub_ps(ab, cd), q),
+        );
+        _mm512_storeu_ps(
+            (&mut hl[dst..dst + 16]).try_into().unwrap(),
+            _mm512_mul_ps(_mm512_sub_ps(ac, bd), q),
+        );
+        _mm512_storeu_ps(
+            (&mut hh[dst..dst + 16]).try_into().unwrap(),
+            _mm512_mul_ps(_mm512_sub_ps(ad, bc), q),
+        );
+    }
+}
+
+/// Zero-gather AVX-512 `16×16 -> 8×8` LL-only 2D Haar (2 output rows = 16 outputs per iter).
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[archmage::arcane(import_intrinsics)]
+fn haar2d_16x16_ll_v4(_token: archmage::X64V4Token, src: &[f32; 256], ll: &mut [f32; 64]) {
+    let pe = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    let po = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+    let q = _mm512_set1_ps(0.25);
+    for pair in 0..4usize {
+        let r0 = (4 * pair) * 16;
+        let r1 = (4 * pair + 1) * 16;
+        let r2 = (4 * pair + 2) * 16;
+        let r3 = (4 * pair + 3) * 16;
+        let v0 = _mm512_loadu_ps(src[r0..r0 + 16].try_into().unwrap());
+        let v1 = _mm512_loadu_ps(src[r1..r1 + 16].try_into().unwrap());
+        let v2 = _mm512_loadu_ps(src[r2..r2 + 16].try_into().unwrap());
+        let v3 = _mm512_loadu_ps(src[r3..r3 + 16].try_into().unwrap());
+        let a = _mm512_permutex2var_ps(v0, pe, v2);
+        let b = _mm512_permutex2var_ps(v0, po, v2);
+        let c = _mm512_permutex2var_ps(v1, pe, v3);
+        let d = _mm512_permutex2var_ps(v1, po, v3);
+        let dst = pair * 16;
+        _mm512_storeu_ps(
+            (&mut ll[dst..dst + 16]).try_into().unwrap(),
+            _mm512_mul_ps(_mm512_add_ps(_mm512_add_ps(a, b), _mm512_add_ps(c, d)), q),
+        );
+    }
+}
+
+/// Zero-gather AVX-512 register-only `16×16` block -> 16 `4×4`-tile SoA transpose + Green-16
+/// sorting network. Emits lanes in transposed tile order `(t0, t4, t8, t12, t1, t5, t9, t13,
+/// t2, t6, t10, t14, t3, t7, t11, t15)`; both reference prepare and candidate eval use this exact
+/// order, and `eval_swd_l0_16tiles_v4` restores `(t0..t15)` with one final `vpermps` on `w1` for
+/// 0-ULP bit-exact parity with every other SIMD tier.
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[archmage::arcane(import_intrinsics)]
+fn sort_l0_16tiles_v4(_token: archmage::X64V4Token, blk: &[f32; 256]) -> [[f32; 16]; 16] {
+    let mut v = [_mm512_setzero_ps(); 16];
+    for ly in 0..4usize {
+        let r0 = _mm512_loadu_ps(blk[ly * 16..ly * 16 + 16].try_into().unwrap());
+        let r1 = _mm512_loadu_ps(blk[(ly + 4) * 16..(ly + 4) * 16 + 16].try_into().unwrap());
+        let r2 = _mm512_loadu_ps(blk[(ly + 8) * 16..(ly + 8) * 16 + 16].try_into().unwrap());
+        let r3 = _mm512_loadu_ps(blk[(ly + 12) * 16..(ly + 12) * 16 + 16].try_into().unwrap());
+        let a0 = _mm512_unpacklo_ps(r0, r1);
+        let a1 = _mm512_unpackhi_ps(r0, r1);
+        let a2 = _mm512_unpacklo_ps(r2, r3);
+        let a3 = _mm512_unpackhi_ps(r2, r3);
+        v[ly * 4] = _mm512_castpd_ps(_mm512_unpacklo_pd(
+            _mm512_castps_pd(a0),
+            _mm512_castps_pd(a2),
+        ));
+        v[ly * 4 + 1] = _mm512_castpd_ps(_mm512_unpackhi_pd(
+            _mm512_castps_pd(a0),
+            _mm512_castps_pd(a2),
+        ));
+        v[ly * 4 + 2] = _mm512_castpd_ps(_mm512_unpacklo_pd(
+            _mm512_castps_pd(a1),
+            _mm512_castps_pd(a3),
+        ));
+        v[ly * 4 + 3] = _mm512_castpd_ps(_mm512_unpackhi_pd(
+            _mm512_castps_pd(a1),
+            _mm512_castps_pd(a3),
+        ));
+    }
+    macro_rules! cas512 {
+        ($a:expr, $b:expr) => {{
+            let xa = v[$a];
+            let xb = v[$b];
+            v[$a] = _mm512_min_ps(xa, xb);
+            v[$b] = _mm512_max_ps(xa, xb);
+        }};
+    }
+    cas512!(0, 1);
+    cas512!(2, 3);
+    cas512!(4, 5);
+    cas512!(6, 7);
+    cas512!(8, 9);
+    cas512!(10, 11);
+    cas512!(12, 13);
+    cas512!(14, 15);
+    cas512!(0, 2);
+    cas512!(4, 6);
+    cas512!(8, 10);
+    cas512!(12, 14);
+    cas512!(1, 3);
+    cas512!(5, 7);
+    cas512!(9, 11);
+    cas512!(13, 15);
+    cas512!(0, 4);
+    cas512!(8, 12);
+    cas512!(1, 5);
+    cas512!(9, 13);
+    cas512!(2, 6);
+    cas512!(10, 14);
+    cas512!(3, 7);
+    cas512!(11, 15);
+    cas512!(0, 8);
+    cas512!(1, 9);
+    cas512!(2, 10);
+    cas512!(3, 11);
+    cas512!(4, 12);
+    cas512!(5, 13);
+    cas512!(6, 14);
+    cas512!(7, 15);
+    cas512!(5, 10);
+    cas512!(6, 9);
+    cas512!(3, 12);
+    cas512!(13, 14);
+    cas512!(7, 11);
+    cas512!(1, 2);
+    cas512!(4, 8);
+    cas512!(1, 4);
+    cas512!(7, 13);
+    cas512!(2, 8);
+    cas512!(11, 14);
+    cas512!(2, 4);
+    cas512!(5, 6);
+    cas512!(9, 10);
+    cas512!(11, 13);
+    cas512!(3, 8);
+    cas512!(7, 12);
+    cas512!(6, 8);
+    cas512!(10, 12);
+    cas512!(3, 5);
+    cas512!(7, 9);
+    cas512!(3, 4);
+    cas512!(5, 6);
+    cas512!(7, 8);
+    cas512!(9, 10);
+    cas512!(11, 12);
+    cas512!(6, 7);
+    cas512!(8, 9);
+
+    // Transpose lanes back from (t0,t4,t8,t12, t1,t5,t9,t13, ...) to canonical (t0..t15)
+    // so PreparedBlock16 layout is identical across every SIMD tier.
+    let perm = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+    let mut out = [[0.0f32; 16]; 16];
+    for k in 0..16 {
+        _mm512_storeu_ps(&mut out[k], _mm512_permutexvar_ps(perm, v[k]));
+    }
+    out
+}
+
+/// Zero-gather AVX-512 L0 `SwdLite` evaluation against canonical `ref_soa`.
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[archmage::arcane(import_intrinsics)]
+fn eval_swd_l0_16tiles_v4(
+    _token: archmage::X64V4Token,
+    ref_soa: &[[f32; 16]; 16],
+    dy0: &[f32; 256],
+) -> f64 {
+    let mut v = [_mm512_setzero_ps(); 16];
+    for ly in 0..4usize {
+        let r0 = _mm512_loadu_ps(dy0[ly * 16..ly * 16 + 16].try_into().unwrap());
+        let r1 = _mm512_loadu_ps(dy0[(ly + 4) * 16..(ly + 4) * 16 + 16].try_into().unwrap());
+        let r2 = _mm512_loadu_ps(dy0[(ly + 8) * 16..(ly + 8) * 16 + 16].try_into().unwrap());
+        let r3 = _mm512_loadu_ps(dy0[(ly + 12) * 16..(ly + 12) * 16 + 16].try_into().unwrap());
+        let a0 = _mm512_unpacklo_ps(r0, r1);
+        let a1 = _mm512_unpackhi_ps(r0, r1);
+        let a2 = _mm512_unpacklo_ps(r2, r3);
+        let a3 = _mm512_unpackhi_ps(r2, r3);
+        v[ly * 4] = _mm512_castpd_ps(_mm512_unpacklo_pd(
+            _mm512_castps_pd(a0),
+            _mm512_castps_pd(a2),
+        ));
+        v[ly * 4 + 1] = _mm512_castpd_ps(_mm512_unpackhi_pd(
+            _mm512_castps_pd(a0),
+            _mm512_castps_pd(a2),
+        ));
+        v[ly * 4 + 2] = _mm512_castpd_ps(_mm512_unpacklo_pd(
+            _mm512_castps_pd(a1),
+            _mm512_castps_pd(a3),
+        ));
+        v[ly * 4 + 3] = _mm512_castpd_ps(_mm512_unpackhi_pd(
+            _mm512_castps_pd(a1),
+            _mm512_castps_pd(a3),
+        ));
+    }
+    macro_rules! cas512 {
+        ($a:expr, $b:expr) => {{
+            let xa = v[$a];
+            let xb = v[$b];
+            v[$a] = _mm512_min_ps(xa, xb);
+            v[$b] = _mm512_max_ps(xa, xb);
+        }};
+    }
+    cas512!(0, 1);
+    cas512!(2, 3);
+    cas512!(4, 5);
+    cas512!(6, 7);
+    cas512!(8, 9);
+    cas512!(10, 11);
+    cas512!(12, 13);
+    cas512!(14, 15);
+    cas512!(0, 2);
+    cas512!(4, 6);
+    cas512!(8, 10);
+    cas512!(12, 14);
+    cas512!(1, 3);
+    cas512!(5, 7);
+    cas512!(9, 11);
+    cas512!(13, 15);
+    cas512!(0, 4);
+    cas512!(8, 12);
+    cas512!(1, 5);
+    cas512!(9, 13);
+    cas512!(2, 6);
+    cas512!(10, 14);
+    cas512!(3, 7);
+    cas512!(11, 15);
+    cas512!(0, 8);
+    cas512!(1, 9);
+    cas512!(2, 10);
+    cas512!(3, 11);
+    cas512!(4, 12);
+    cas512!(5, 13);
+    cas512!(6, 14);
+    cas512!(7, 15);
+    cas512!(5, 10);
+    cas512!(6, 9);
+    cas512!(3, 12);
+    cas512!(13, 14);
+    cas512!(7, 11);
+    cas512!(1, 2);
+    cas512!(4, 8);
+    cas512!(1, 4);
+    cas512!(7, 13);
+    cas512!(2, 8);
+    cas512!(11, 14);
+    cas512!(2, 4);
+    cas512!(5, 6);
+    cas512!(9, 10);
+    cas512!(11, 13);
+    cas512!(3, 8);
+    cas512!(7, 12);
+    cas512!(6, 8);
+    cas512!(10, 12);
+    cas512!(3, 5);
+    cas512!(7, 9);
+    cas512!(3, 4);
+    cas512!(5, 6);
+    cas512!(7, 8);
+    cas512!(9, 10);
+    cas512!(11, 12);
+    cas512!(6, 7);
+    cas512!(8, 9);
+
+    let perm = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+    let abs_mask = _mm512_set1_epi32(0x7fff_ffff);
+    let mut w1 = _mm512_setzero_ps();
+    for k in 0..16 {
+        let vr = _mm512_loadu_ps(&ref_soa[k]);
+        let vd = _mm512_permutexvar_ps(perm, v[k]);
+        let diff = _mm512_castsi512_ps(_mm512_and_epi32(
+            _mm512_castps_si512(_mm512_sub_ps(vr, vd)),
+            abs_mask,
+        ));
+        w1 = _mm512_add_ps(w1, diff);
+    }
+    let inv16 = _mm512_set1_ps(1.0 / 16.0);
+    let w1s = _mm512_mul_ps(w1, inv16);
+    let mut arr = [0.0f32; 16];
+    _mm512_storeu_ps(&mut arr, _mm512_mul_ps(w1s, w1s));
+    sum_arr16_split8_f64(arr)
+}
+
+#[attune(_*_t, +v4(cfg(avx512)), define(f32x8, f32x16))]
 fn prepare_block16_impl(
     token: Token,
     ry0: &[f32; 256],
     ra0: &[f32; 256],
     rb0: &[f32; 256],
+    need_swd_l0: bool,
+    need_swd_l1: bool,
+    need_p8_std: bool,
 ) -> PreparedBlock16 {
-    let mut ry0_swd_soa = [pack_l0_8tiles_soa(ry0, 0), pack_l0_8tiles_soa(ry0, 1)];
-    for batch in &mut ry0_swd_soa {
-        let mut v = [f32x8::zero_t(token); 16];
-        for k in 0..16 {
-            v[k] = f32x8::load_t(token, &batch[k]);
-        }
-        sort16_x8!(v);
-        for k in 0..16 {
-            v[k].store(&mut batch[k]);
+    let mut ry0_swd_soa = [[0.0f32; 16]; 16];
+    if need_swd_l0 {
+        #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+        let done_v4 = if let Some(v4) = archmage::X64V4Token::summon() {
+            ry0_swd_soa = sort_l0_16tiles_v4(v4, ry0);
+            true
+        } else {
+            false
+        };
+        #[cfg(not(all(target_arch = "x86_64", feature = "avx512")))]
+        let done_v4 = false;
+        if !done_v4 {
+            ry0_swd_soa = pack_l0_16tiles_soa(ry0);
+            let mut v = [f32x16::zero_t(token); 16];
+            for k in 0..16 {
+                v[k] = f32x16::load_t(token, &ry0_swd_soa[k]);
+            }
+            sort16_x8!(v);
+            for k in 0..16 {
+                v[k].store(&mut ry0_swd_soa[k]);
+            }
         }
     }
 
     let (mut ry1_l, mut ry1_h, mut ry1_v, mut ry1_d) =
         ([0.0f32; 64], [0.0f32; 64], [0.0f32; 64], [0.0f32; 64]);
     let (mut ra1_l, mut rb1_l) = ([0.0f32; 64], [0.0f32; 64]);
-    haar2d_16x16_full_t!(token, ry0, ry1_l, ry1_h, ry1_v, ry1_d);
-    haar2d_16x16_ll_t!(token, ra0, ra1_l);
-    haar2d_16x16_ll_t!(token, rb0, rb1_l);
+    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    let haar_v4 = if let Some(v4) = archmage::X64V4Token::summon() {
+        haar2d_16x16_full_v4(v4, ry0, &mut ry1_l, &mut ry1_h, &mut ry1_v, &mut ry1_d);
+        haar2d_16x16_ll_v4(v4, ra0, &mut ra1_l);
+        haar2d_16x16_ll_v4(v4, rb0, &mut rb1_l);
+        true
+    } else {
+        false
+    };
+    #[cfg(not(all(target_arch = "x86_64", feature = "avx512")))]
+    let haar_v4 = false;
+    if !haar_v4 {
+        haar2d_16x16_full_t!(token, ry0, ry1_l, ry1_h, ry1_v, ry1_d);
+        haar2d_16x16_ll_t!(token, ra0, ra1_l);
+        haar2d_16x16_ll_t!(token, rb0, rb1_l);
+    }
 
     let mut ry1_tl = [[0.0f32; 16]; 4];
     let mut ry1_th = [[0.0f32; 16]; 4];
@@ -99,32 +467,28 @@ fn prepare_block16_impl(
         ry1_th[ti] = extract_4x4_from_8x8(&ry1_h, tx, ty);
         ry1_tv[ti] = extract_4x4_from_8x8(&ry1_v, tx, ty);
         ry1_td[ti] = extract_4x4_from_8x8(&ry1_d, tx, ty);
-        ra1_tl[ti] = extract_4x4_from_8x8(&ra1_l, tx, ty);
-        rb1_tl[ti] = extract_4x4_from_8x8(&rb1_l, tx, ty);
+        if need_swd_l1 {
+            ra1_tl[ti] = extract_4x4_from_8x8(&ra1_l, tx, ty);
+            rb1_tl[ti] = extract_4x4_from_8x8(&rb1_l, tx, ty);
+        }
         rg1[ti] = tile_coact_gains_t!(token, &ry1_th[ti], &ry1_tv[ti], &ry1_td[ti], &ry1_tl[ti]);
     }
 
-    let zeros = [0.0f32; 16];
-    let mut l1_swd_ya_soa = pack_8tiles_from_arrays([
-        &ry1_tl[0], &ry1_tl[1], &ry1_tl[2], &ry1_tl[3], &ra1_tl[0], &ra1_tl[1], &ra1_tl[2],
-        &ra1_tl[3],
-    ]);
-    let mut l1_swd_b_full = pack_8tiles_from_arrays([
-        &rb1_tl[0], &rb1_tl[1], &rb1_tl[2], &rb1_tl[3], &zeros, &zeros, &zeros, &zeros,
-    ]);
-    for batch in [&mut l1_swd_ya_soa, &mut l1_swd_b_full] {
-        let mut v = [f32x8::zero_t(token); 16];
+    let mut l1_swd_soa = [[0.0f32; 12]; 16];
+    if need_swd_l1 {
+        let l1_full = pack_12tiles_from_arrays([
+            &ry1_tl[0], &ry1_tl[1], &ry1_tl[2], &ry1_tl[3], &ra1_tl[0], &ra1_tl[1], &ra1_tl[2],
+            &ra1_tl[3], &rb1_tl[0], &rb1_tl[1], &rb1_tl[2], &rb1_tl[3],
+        ]);
+        let mut v = [f32x16::zero_t(token); 16];
         for k in 0..16 {
-            v[k] = f32x8::load_t(token, &batch[k]);
+            v[k] = f32x16::load_t(token, &l1_full[k]);
         }
         sort16_x8!(v);
         for k in 0..16 {
-            v[k].store(&mut batch[k]);
+            let arr = v[k].to_array();
+            l1_swd_soa[k].copy_from_slice(&arr[0..12]);
         }
-    }
-    let mut l1_swd_b_soa = [[0.0f32; 4]; 16];
-    for k in 0..16 {
-        l1_swd_b_soa[k].copy_from_slice(&l1_swd_b_full[k][0..4]);
     }
 
     let (mut ry2_l, mut ry2_h, mut ry2_v, mut ry2_d) =
@@ -184,12 +548,16 @@ fn prepare_block16_impl(
     let e_l4 = mean_e3 + (ry4_h * ry4_h + ry4_v * ry4_v + ry4_d * ry4_d);
     let wf4 = (1.0 / (1.0 + e_l4 * INV_FLAT_K2[2])) as f64;
 
-    let ref_p8_std = [
-        subblock8_std_t!(token, ry0, 0, 0),
-        subblock8_std_t!(token, ry0, 1, 0),
-        subblock8_std_t!(token, ry0, 0, 1),
-        subblock8_std_t!(token, ry0, 1, 1),
-    ];
+    let ref_p8_std = if need_p8_std {
+        [
+            subblock8_std_t!(token, ry0, 0, 0),
+            subblock8_std_t!(token, ry0, 1, 0),
+            subblock8_std_t!(token, ry0, 0, 1),
+            subblock8_std_t!(token, ry0, 1, 1),
+        ]
+    } else {
+        [0.0; 4]
+    };
 
     let mut rg1_sum = 0.0f64;
     for i in 0..64 {
@@ -216,8 +584,7 @@ fn prepare_block16_impl(
         ry1_d,
         ra1_l,
         rb1_l,
-        l1_swd_ya_soa,
-        l1_swd_b_soa,
+        l1_swd_soa,
         rg1,
         ry2_l,
         ry2_h,
@@ -247,9 +614,21 @@ fn prepare_block16_impl(
 }
 
 impl PreparedBlock16 {
+    #[cfg(test)]
     pub(crate) fn new(ry0: &[f32; 256], ra0: &[f32; 256], rb0: &[f32; 256]) -> Self {
+        Self::new_with_flags(ry0, ra0, rb0, true, true, true)
+    }
+
+    pub(crate) fn new_with_flags(
+        ry0: &[f32; 256],
+        ra0: &[f32; 256],
+        rb0: &[f32; 256],
+        need_swd_l0: bool,
+        need_swd_l1: bool,
+        need_p8_std: bool,
+    ) -> Self {
         attuned!(
-            prepare_block16_impl(ry0, ra0, rb0),
+            prepare_block16_impl(ry0, ra0, rb0, need_swd_l0, need_swd_l1, need_p8_std),
             [_v4(cfg(avx512)), _v3, _neon, _wasm128, _scalar]
         )
     }
@@ -289,99 +668,132 @@ impl Default for Block16MapCoeffs {
     }
 }
 
-#[attune(_*_t, +v4(cfg(avx512)), define(f32x8))]
-fn eval_block16_prepared_impl(
+#[attune(_*_t, +v4(cfg(avx512)), define(f32x8, f32x16))]
+fn eval_block16_prepared_into_impl(
     token: Token,
     r: &PreparedBlock16,
     dy0: &[f32; 256],
     da0: &[f32; 256],
     db0: &[f32; 256],
     out_map_block: Option<(&mut [f32; 256], Block16MapCoeffs)>,
-    compute_v25_extra: bool,
-) -> (Patch16Acc, Block16L2) {
-    let mut acc = Patch16Acc {
-        n_blocks: 1,
-        ..Default::default()
+    plan: ModelExecPlan,
+    acc: &mut Patch16Acc,
+    l1_out: Option<&mut Block16L1Reuse>,
+    l2_out: Option<&mut Block16L2>,
+) {
+    let plan = if out_map_block.is_some() {
+        plan.with_map_requirements()
+    } else {
+        plan
     };
+    acc.n_blocks += 1;
 
     // P0/P4 L0 256-px SIMD
-    let mut s_y1 = f32x8::zero_t(token);
-    let mut s_y2 = f32x8::zero_t(token);
-    let mut s_a4 = f32x8::zero_t(token);
-    let mut s_b4 = f32x8::zero_t(token);
-    for ci in 0..32 {
-        let i = ci * 8;
-        let ey = (f32x8::load_t(token, r.ry0[i..i + 8].try_into().unwrap())
-            - f32x8::load_t(token, dy0[i..i + 8].try_into().unwrap()))
-        .abs();
-        let ea = f32x8::load_t(token, r.ra0[i..i + 8].try_into().unwrap())
-            - f32x8::load_t(token, da0[i..i + 8].try_into().unwrap());
-        let eb = f32x8::load_t(token, r.rb0[i..i + 8].try_into().unwrap())
-            - f32x8::load_t(token, db0[i..i + 8].try_into().unwrap());
-        let ea2 = ea * ea;
-        let eb2 = eb * eb;
-        s_y1 += ey;
-        s_y2 += ey * ey;
-        s_a4 += ea2 * ea2;
-        s_b4 += eb2 * eb2;
+    if plan.base_l0_ych {
+        let mut s_y1 = f32x8::zero_t(token);
+        let mut s_y2 = f32x8::zero_t(token);
+        let mut s_a4 = f32x8::zero_t(token);
+        let mut s_b4 = f32x8::zero_t(token);
+        for ci in 0..32 {
+            let i = ci * 8;
+            let ey = (f32x8::load_t(token, r.ry0[i..i + 8].try_into().unwrap())
+                - f32x8::load_t(token, dy0[i..i + 8].try_into().unwrap()))
+            .abs();
+            let ea = f32x8::load_t(token, r.ra0[i..i + 8].try_into().unwrap())
+                - f32x8::load_t(token, da0[i..i + 8].try_into().unwrap());
+            let eb = f32x8::load_t(token, r.rb0[i..i + 8].try_into().unwrap())
+                - f32x8::load_t(token, db0[i..i + 8].try_into().unwrap());
+            let ea2 = ea * ea;
+            let eb2 = eb * eb;
+            s_y1 += ey;
+            s_y2 += ey * ey;
+            s_a4 += ea2 * ea2;
+            s_b4 += eb2 * eb2;
+        }
+        acc.y_l0_l1 += sum_arr8_f64(s_y1.to_array());
+        acc.y_l0_l2 += sum_arr8_f64(s_y2.to_array());
+        acc.ch_l0_a4 += sum_arr8_f64(s_a4.to_array());
+        acc.ch_l0_b4 += sum_arr8_f64(s_b4.to_array());
     }
-    acc.y_l0_l1 = sum_arr8_f64(s_y1.to_array());
-    acc.y_l0_l2 = sum_arr8_f64(s_y2.to_array());
-    acc.ch_l0_a4 = sum_arr8_f64(s_a4.to_array());
-    acc.ch_l0_b4 = sum_arr8_f64(s_b4.to_array());
 
-    // P5 SwdLite Y L0: 16 tiles in 2 SIMD 8-tile batches!
-    let inv16 = f32x8::splat_t(token, 1.0 / 16.0);
-    let mut swd0_sum = 0.0f64;
-    for b_idx in 0..2 {
-        let d_soa = pack_l0_8tiles_soa(dy0, b_idx);
-        let mut vd = [f32x8::zero_t(token); 16];
-        for k in 0..16 {
-            vd[k] = f32x8::load_t(token, &d_soa[k]);
+    // P5 SwdLite Y L0: ALL 16 tiles sorted in ONE zero-gather f32x16 Green-16 pass!
+    let inv16 = f32x16::splat_t(token, 1.0 / 16.0);
+    if plan.swd_l0 {
+        #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+        let done_v4 = if let Some(v4) = archmage::X64V4Token::summon() {
+            acc.swd_y_l0_w1_2 += eval_swd_l0_16tiles_v4(v4, &r.ry0_swd_soa, dy0);
+            true
+        } else {
+            false
+        };
+        #[cfg(not(all(target_arch = "x86_64", feature = "avx512")))]
+        let done_v4 = false;
+        if !done_v4 {
+            let d_soa = pack_l0_16tiles_soa(dy0);
+            let mut vd = [f32x16::zero_t(token); 16];
+            for k in 0..16 {
+                vd[k] = f32x16::load_t(token, &d_soa[k]);
+            }
+            sort16_x8!(vd);
+            let mut w1 = f32x16::zero_t(token);
+            for k in 0..16 {
+                let vr = f32x16::load_t(token, &r.ry0_swd_soa[k]);
+                w1 += (vr - vd[k]).abs();
+            }
+            let w1 = w1 * inv16;
+            acc.swd_y_l0_w1_2 += sum_arr16_split8_f64((w1 * w1).to_array());
         }
-        sort16_x8!(vd);
-        let mut w1 = f32x8::zero_t(token);
-        for k in 0..16 {
-            let vr = f32x8::load_t(token, &r.ry0_swd_soa[b_idx][k]);
-            w1 += (vr - vd[k]).abs();
-        }
-        let w1 = w1 * inv16;
-        swd0_sum += sum_arr8_f64((w1 * w1).to_array());
     }
-    acc.swd_y_l0_w1_2 = swd0_sum;
 
     // L1 Haar (candidate only — reference is cached!)
     let (mut dy1_l, mut dy1_h, mut dy1_v, mut dy1_d) =
         ([0.0f32; 64], [0.0f32; 64], [0.0f32; 64], [0.0f32; 64]);
     let (mut da1_l, mut db1_l) = ([0.0f32; 64], [0.0f32; 64]);
-    haar2d_16x16_full_t!(token, dy0, dy1_l, dy1_h, dy1_v, dy1_d);
-    haar2d_16x16_ll_t!(token, da0, da1_l);
-    haar2d_16x16_ll_t!(token, db0, db1_l);
-
-    let mut sy1 = f32x8::zero_t(token);
-    let mut sa1 = f32x8::zero_t(token);
-    let mut sb1 = f32x8::zero_t(token);
-    for ci in 0..8 {
-        let i = ci * 8;
-        let ey = f32x8::load_t(token, r.ry1_l[i..i + 8].try_into().unwrap())
-            - f32x8::load_t(token, dy1_l[i..i + 8].try_into().unwrap());
-        let ea = f32x8::load_t(token, r.ra1_l[i..i + 8].try_into().unwrap())
-            - f32x8::load_t(token, da1_l[i..i + 8].try_into().unwrap());
-        let eb = f32x8::load_t(token, r.rb1_l[i..i + 8].try_into().unwrap())
-            - f32x8::load_t(token, db1_l[i..i + 8].try_into().unwrap());
-        sy1 += ey * ey;
-        sa1 += ea * ea;
-        sb1 += eb * eb;
+    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    let haar_v4 = if let Some(v4) = archmage::X64V4Token::summon() {
+        haar2d_16x16_full_v4(v4, dy0, &mut dy1_l, &mut dy1_h, &mut dy1_v, &mut dy1_d);
+        haar2d_16x16_ll_v4(v4, da0, &mut da1_l);
+        haar2d_16x16_ll_v4(v4, db0, &mut db1_l);
+        true
+    } else {
+        false
+    };
+    #[cfg(not(all(target_arch = "x86_64", feature = "avx512")))]
+    let haar_v4 = false;
+    if !haar_v4 {
+        haar2d_16x16_full_t!(token, dy0, dy1_l, dy1_h, dy1_v, dy1_d);
+        haar2d_16x16_ll_t!(token, da0, da1_l);
+        haar2d_16x16_ll_t!(token, db0, db1_l);
     }
-    acc.y_l1_l2 = sum_arr8_f64(sy1.to_array());
-    acc.ch_l1_a2 = sum_arr8_f64(sa1.to_array());
-    acc.ch_l1_b2 = sum_arr8_f64(sb1.to_array());
 
-    let (wm1, wd1, wt1, _) =
-        accum_ss_sim_t!(token, &r.ry1_h, &r.ry1_v, &r.ry1_d, &dy1_h, &dy1_v, &dy1_d);
-    acc.ss_l1_wm = wm1;
-    acc.ss_l1_wd = wd1;
-    acc.ss_l1_wt = wt1;
+    if plan.base_l1_ych {
+        let mut sy1 = f32x8::zero_t(token);
+        let mut sa1 = f32x8::zero_t(token);
+        let mut sb1 = f32x8::zero_t(token);
+        for ci in 0..8 {
+            let i = ci * 8;
+            let ey = f32x8::load_t(token, r.ry1_l[i..i + 8].try_into().unwrap())
+                - f32x8::load_t(token, dy1_l[i..i + 8].try_into().unwrap());
+            let ea = f32x8::load_t(token, r.ra1_l[i..i + 8].try_into().unwrap())
+                - f32x8::load_t(token, da1_l[i..i + 8].try_into().unwrap());
+            let eb = f32x8::load_t(token, r.rb1_l[i..i + 8].try_into().unwrap())
+                - f32x8::load_t(token, db1_l[i..i + 8].try_into().unwrap());
+            sy1 += ey * ey;
+            sa1 += ea * ea;
+            sb1 += eb * eb;
+        }
+        acc.y_l1_l2 += sum_arr8_f64(sy1.to_array());
+        acc.ch_l1_a2 += sum_arr8_f64(sa1.to_array());
+        acc.ch_l1_b2 += sum_arr8_f64(sb1.to_array());
+    }
+
+    if plan.ss_l1 {
+        let (wm1, wd1, wt1, _) =
+            accum_ss_sim_t!(token, &r.ry1_h, &r.ry1_v, &r.ry1_d, &dy1_h, &dy1_v, &dy1_d);
+        acc.ss_l1_wm += wm1;
+        acc.ss_l1_wd += wd1;
+        acc.ss_l1_wt += wt1;
+    }
 
     // L1 2×2 tiles of 4×4
     let mut dy1_tl = [[0.0f32; 16]; 4];
@@ -390,6 +802,9 @@ fn eval_block16_prepared_impl(
     let mut l1_tile_g2 = [(0.0f32, 0.0f32, 1.0f32); 4];
     let mut l1_tile_scov = [0.0f32; 4];
 
+    let need_l1_dg = plan.coref_l1 || plan.scov_l1_l || plan.scov_l1_hv || plan.scov_l1_d;
+    let need_l1_ch_tiles = plan.ch_l1_cr4 || plan.swd_l1;
+
     for ti in 0..4 {
         let ty = ti >> 1;
         let tx = ti & 1;
@@ -397,23 +812,38 @@ fn eval_block16_prepared_impl(
         let rh = extract_4x4_from_8x8(&r.ry1_h, tx, ty);
         let rv = extract_4x4_from_8x8(&r.ry1_v, tx, ty);
         let rd = extract_4x4_from_8x8(&r.ry1_d, tx, ty);
-        let ra_t = extract_4x4_from_8x8(&r.ra1_l, tx, ty);
-        let rb_t = extract_4x4_from_8x8(&r.rb1_l, tx, ty);
         let dl = extract_4x4_from_8x8(&dy1_l, tx, ty);
         let dh = extract_4x4_from_8x8(&dy1_h, tx, ty);
         let dv = extract_4x4_from_8x8(&dy1_v, tx, ty);
         let dd = extract_4x4_from_8x8(&dy1_d, tx, ty);
-        let da_t = extract_4x4_from_8x8(&da1_l, tx, ty);
-        let db_t = extract_4x4_from_8x8(&db1_l, tx, ty);
-        dy1_tl[ti] = dl;
-        da1_tl[ti] = da_t;
-        db1_tl[ti] = db_t;
+        if plan.swd_l1 {
+            dy1_tl[ti] = dl;
+        }
+        let (ra_t, rb_t, da_t, db_t) = if need_l1_ch_tiles {
+            let ra_t = extract_4x4_from_8x8(&r.ra1_l, tx, ty);
+            let rb_t = extract_4x4_from_8x8(&r.rb1_l, tx, ty);
+            let da_t = extract_4x4_from_8x8(&da1_l, tx, ty);
+            let db_t = extract_4x4_from_8x8(&db1_l, tx, ty);
+            if plan.swd_l1 {
+                da1_tl[ti] = da_t;
+                db1_tl[ti] = db_t;
+            }
+            (ra_t, rb_t, da_t, db_t)
+        } else {
+            ([0.0; 16], [0.0; 16], [0.0; 16], [0.0; 16])
+        };
 
         let rg = r.rg1[ti];
-        let dg = tile_coact_gains_t!(token, &dh, &dv, &dd, &dl);
-        accum_coref_cosym8_t!(
-            token, acc.cr_l1, &rl, &dl, &rh, &dh, &rv, &dv, &rd, &dd, rg, dg
-        );
+        let dg = if need_l1_dg {
+            tile_coact_gains_t!(token, &dh, &dv, &dd, &dl)
+        } else {
+            ((0.0, 0.0), (0.0, 0.0))
+        };
+        if plan.coref_l1 {
+            accum_coref_cosym8_t!(
+                token, acc.cr_l1, &rl, &dl, &rh, &dh, &rv, &dv, &rd, &dd, rg, dg
+            );
+        }
 
         let gl_f = rg.1.1.max(dg.1.1);
         let gd_f = rg.1.0.max(dg.1.0);
@@ -427,59 +857,74 @@ fn eval_block16_prepared_impl(
         let gl = gl_f as f64;
         let gd = gd_f as f64;
 
-        let (cl, _) = tile_scov_16_t!(token, &rl, &dl, SCOV_LUMA_EPS);
-        let mcl = cl as f64 * gl;
-        let mcl2 = mcl * mcl;
-        acc.sc_l1[0] += mcl;
-        acc.sc_l1[1] += mcl2;
-        acc.sc_l1[2] += mcl2 * mcl2;
+        let cl = if plan.scov_l1_l {
+            let (cl, _) = tile_scov_16_t!(token, &rl, &dl, SCOV_LUMA_EPS);
+            let mcl = cl as f64 * gl;
+            let mcl2 = mcl * mcl;
+            acc.sc_l1[0] += mcl;
+            acc.sc_l1[1] += mcl2;
+            acc.sc_l1[2] += mcl2 * mcl2;
+            cl
+        } else {
+            0.0
+        };
 
-        let (ch, sh) = tile_scov_16_t!(token, &rh, &dh, SCOV_LUMA_EPS);
-        let (cv, sv) = tile_scov_16_t!(token, &rv, &dv, SCOV_LUMA_EPS);
-        for (c, s) in [(ch, sh), (cv, sv)] {
-            let mc = c as f64 * gd;
-            let mc2 = mc * mc;
-            let ms = s as f64 * gd;
-            let ms2 = ms * ms;
-            acc.sc_l1[3] += mc;
-            acc.sc_l1[4] += mc2;
-            acc.sc_l1[5] += mc2 * mc2;
-            acc.sc_l1[6] += ms2 * ms2;
-        }
-        let (cd, _) = tile_scov_16_t!(token, &rd, &dd, SCOV_LUMA_EPS);
-        let mcd = cd as f64 * gd;
-        let mcd2 = mcd * mcd;
-        acc.sc_l1[7] += mcd2;
-        acc.sc_l1[8] += mcd2 * mcd2;
+        let (ch, cv) = if plan.scov_l1_hv {
+            let (ch, sh) = tile_scov_16_t!(token, &rh, &dh, SCOV_LUMA_EPS);
+            let (cv, sv) = tile_scov_16_t!(token, &rv, &dv, SCOV_LUMA_EPS);
+            for (c, s) in [(ch, sh), (cv, sv)] {
+                let mc = c as f64 * gd;
+                let mc2 = mc * mc;
+                let ms = s as f64 * gd;
+                let ms2 = ms * ms;
+                acc.sc_l1[3] += mc;
+                acc.sc_l1[4] += mc2;
+                acc.sc_l1[5] += mc2 * mc2;
+                acc.sc_l1[6] += ms2 * ms2;
+            }
+            (ch, cv)
+        } else {
+            (0.0, 0.0)
+        };
+        let cd = if plan.scov_l1_d {
+            let (cd, _) = tile_scov_16_t!(token, &rd, &dd, SCOV_LUMA_EPS);
+            let mcd = cd as f64 * gd;
+            let mcd2 = mcd * mcd;
+            acc.sc_l1[7] += mcd2;
+            acc.sc_l1[8] += mcd2 * mcd2;
+            cd
+        } else {
+            0.0
+        };
         if out_map_block.is_some() {
             let (gd_m, gl_m, _) = l1_tile_g2[ti];
             l1_tile_scov[ti] = ((ch + cv + cd) * (1.0 / 3.0) * gd_m) + (cl * gl_m * 0.5);
         }
 
-        let (tc, te_num, te_den) =
-            tile_corr_env_16_t!(token, &rl, &dl, &rh, &rv, &rd, &dh, &dv, &dd);
-        acc.tc_l1 += tc;
-        acc.te_l1_num += te_num;
-        acc.te_l1_den += te_den;
-
-        let gch2 = f32x8::splat_t(token, rg.1.1 * rg.1.1);
-        let mut s_ch4 = f32x8::zero_t(token);
-        for off in [0usize, 8usize] {
-            let ea = f32x8::load_t(token, ra_t[off..off + 8].try_into().unwrap())
-                - f32x8::load_t(token, da_t[off..off + 8].try_into().unwrap());
-            let eb = f32x8::load_t(token, rb_t[off..off + 8].try_into().unwrap())
-                - f32x8::load_t(token, db_t[off..off + 8].try_into().unwrap());
-            let v2 = gch2 * (ea * ea + eb * eb);
-            s_ch4 += v2 * v2;
+        if plan.corr_env_l1 {
+            let (tc, te_num, te_den) =
+                tile_corr_env_16_t!(token, &rl, &dl, &rh, &rv, &rd, &dh, &dv, &dd);
+            acc.tc_l1 += tc;
+            acc.te_l1_num += te_num;
+            acc.te_l1_den += te_den;
         }
-        acc.ch_l1_cr4 += sum_arr8_f64(s_ch4.to_array());
 
-        let (ds1, cb1) = mad_lo_moments_16_t!(token, &rl, &dl);
-        acc.mad_l1_dsig2 += ds1 * ds1;
-        let cb1_2 = cb1 * cb1;
-        acc.mad_l1_comb4 += cb1_2 * cb1_2;
+        if plan.ch_l1_cr4 {
+            let gch2 = f32x16::splat_t(token, rg.1.1 * rg.1.1);
+            let ea = f32x16::load_t(token, &ra_t) - f32x16::load_t(token, &da_t);
+            let eb = f32x16::load_t(token, &rb_t) - f32x16::load_t(token, &db_t);
+            let v2 = gch2 * (ea * ea + eb * eb);
+            acc.ch_l1_cr4 += BlockSumExt::sum16_fold8_f64(token, v2 * v2);
+        }
 
-        if compute_v25_extra {
+        if plan.mad_l1_base {
+            let (ds1, cb1) = mad_lo_moments_16_t!(token, &rl, &dl);
+            acc.mad_l1_dsig2 += ds1 * ds1;
+            let cb1_2 = cb1 * cb1;
+            acc.mad_l1_comb4 += cb1_2 * cb1_2;
+        }
+
+        if plan.asym_l1_v25 {
             let al1 =
                 accum_asym_loss_v24_16_t!(token, &rh, &rv, &rd, &dh, &dv, &dd, rg.0.0, rg.1.0);
             acc.asym_loss_l1_1 += al1[0];
@@ -489,44 +934,40 @@ fn eval_block16_prepared_impl(
             acc.asym_loss_l1_unm_hv_2 += al1[4];
             acc.asym_loss_l0_hv_4 += al1[5];
             acc.asym_loss_l1_unm_d_2 += al1[6];
-
+        } else if plan.asym_l1_base {
+            let al1 = accum_asym_loss_r2_only_16_t!(token, &rh, &rv, &rd, &dh, &dv, &dd, rg.1.0);
+            acc.asym_loss_l1_1 += al1[0];
+            acc.asym_loss_l1_2 += al1[1];
+        }
+        if plan.act_l1 {
             let act1 = accum_act_pool_16_t!(
                 token, &rh, &rv, &rd, &dh, &dv, &dd, &ra_t, &da_t, &rb_t, &db_t, false
             );
             acc.act_l1_w += act1[0];
             acc.act_l1_rl2 += act1[1];
             acc.act_l1_y4 += act1[3];
-        } else {
-            let al1 = accum_asym_loss_r2_only_16_t!(token, &rh, &rv, &rd, &dh, &dv, &dd, rg.1.0);
-            acc.asym_loss_l1_1 += al1[0];
-            acc.asym_loss_l1_2 += al1[1];
         }
     }
 
-    // L1 SwdLite (4 Y + 4 A in batch 0, 4 B in batch 1) -> just 2 SIMD sorts!
-    let zeros = [0.0f32; 16];
-    let l1_batches = [
-        pack_8tiles_from_arrays([
+    // L1 SwdLite (4 Y + 4 A + 4 B = 12 tiles) -> ONE f32x16 Green-16 sort!
+    if plan.swd_l1 {
+        let l1_full = pack_12tiles_from_arrays([
             &dy1_tl[0], &dy1_tl[1], &dy1_tl[2], &dy1_tl[3], &da1_tl[0], &da1_tl[1], &da1_tl[2],
-            &da1_tl[3],
-        ]),
-        pack_8tiles_from_arrays([
-            &db1_tl[0], &db1_tl[1], &db1_tl[2], &db1_tl[3], &zeros, &zeros, &zeros, &zeros,
-        ]),
-    ];
-    let mut shp_out = [[0.0f32; 8]; 2];
-    for b_idx in 0..2 {
-        let mut vd = [f32x8::zero_t(token); 16];
-        let mut mr = f32x8::zero_t(token);
-        let mut md = f32x8::zero_t(token);
+            &da1_tl[3], &db1_tl[0], &db1_tl[1], &db1_tl[2], &db1_tl[3],
+        ]);
+        let mut vd = [f32x16::zero_t(token); 16];
+        let mut mr = f32x16::zero_t(token);
+        let mut md = f32x16::zero_t(token);
         for k in 0..16 {
-            vd[k] = f32x8::load_t(token, &l1_batches[b_idx][k]);
-            let vr = if b_idx == 0 {
-                f32x8::load_t(token, &r.l1_swd_ya_soa[k])
-            } else {
-                let b4 = r.l1_swd_b_soa[k];
-                f32x8::from_array_t(token, [b4[0], b4[1], b4[2], b4[3], 0.0, 0.0, 0.0, 0.0])
-            };
+            vd[k] = f32x16::load_t(token, &l1_full[k]);
+            let r12 = r.l1_swd_soa[k];
+            let vr = f32x16::from_array_t(
+                token,
+                [
+                    r12[0], r12[1], r12[2], r12[3], r12[4], r12[5], r12[6], r12[7], r12[8], r12[9],
+                    r12[10], r12[11], 0.0, 0.0, 0.0, 0.0,
+                ],
+            );
             mr += vr;
         }
         sort16_x8!(vd);
@@ -535,31 +976,33 @@ fn eval_block16_prepared_impl(
         }
         mr *= inv16;
         md *= inv16;
-        let mut shp = f32x8::zero_t(token);
+        let mut shp = f32x16::zero_t(token);
         for k in 0..16 {
-            let vr = if b_idx == 0 {
-                f32x8::load_t(token, &r.l1_swd_ya_soa[k])
-            } else {
-                let b4 = r.l1_swd_b_soa[k];
-                f32x8::from_array_t(token, [b4[0], b4[1], b4[2], b4[3], 0.0, 0.0, 0.0, 0.0])
-            };
+            let r12 = r.l1_swd_soa[k];
+            let vr = f32x16::from_array_t(
+                token,
+                [
+                    r12[0], r12[1], r12[2], r12[3], r12[4], r12[5], r12[6], r12[7], r12[8], r12[9],
+                    r12[10], r12[11], 0.0, 0.0, 0.0, 0.0,
+                ],
+            );
             shp += ((vr - mr) - (vd[k] - md)).abs();
         }
-        shp_out[b_idx] = (shp * inv16).to_array();
-    }
-    for ti in 0..4 {
-        let gch = r.rg1[ti].1.1 as f64;
-        let sy = shp_out[0][ti] as f64;
-        let sy2 = sy * sy;
-        acc.swd_y_l1_shp4 += sy2 * sy2;
+        let shp_arr = (shp * inv16).to_array();
+        for ti in 0..4 {
+            let gch = r.rg1[ti].1.1 as f64;
+            let sy = shp_arr[ti] as f64;
+            let sy2 = sy * sy;
+            acc.swd_y_l1_shp4 += sy2 * sy2;
 
-        let ma = (shp_out[0][4 + ti] as f64) * gch;
-        let ma2 = ma * ma;
-        acc.swd_a_l1_shpm4 += ma2 * ma2;
+            let ma = (shp_arr[4 + ti] as f64) * gch;
+            let ma2 = ma * ma;
+            acc.swd_a_l1_shpm4 += ma2 * ma2;
 
-        let mb = (shp_out[1][ti] as f64) * gch;
-        let mb2 = mb * mb;
-        acc.swd_b_l1_shpm4 += mb2 * mb2;
+            let mb = (shp_arr[8 + ti] as f64) * gch;
+            let mb2 = mb * mb;
+            acc.swd_b_l1_shpm4 += mb2 * mb2;
+        }
     }
 
     // L2 Haar (8×8 -> 4×4, candidate only)
@@ -570,106 +1013,114 @@ fn eval_block16_prepared_impl(
     haar2d_8x8_ll(&da1_l, &mut da2_l);
     haar2d_8x8_ll(&db1_l, &mut db2_l);
 
-    let mut sy2 = f32x8::zero_t(token);
-    for off in [0usize, 8usize] {
-        let el = f32x8::load_t(token, r.ry2_l[off..off + 8].try_into().unwrap())
-            - f32x8::load_t(token, dy2_l[off..off + 8].try_into().unwrap());
-        sy2 += el * el;
+    if plan.base_l2_y {
+        let el = f32x16::load_t(token, &r.ry2_l) - f32x16::load_t(token, &dy2_l);
+        acc.y_l2_l2 += BlockSumExt::sum16_fold8_f64(token, el * el);
     }
-    acc.y_l2_l2 = sum_arr8_f64(sy2.to_array());
 
-    let (wm2, wd2, wt2, _) =
-        accum_ss_sim_t!(token, &r.ry2_h, &r.ry2_v, &r.ry2_d, &dy2_h, &dy2_v, &dy2_d);
-    acc.ss_l2_wm = wm2;
-    acc.ss_l2_wd = wd2;
-    acc.ss_l2_wt = wt2;
+    if plan.ss_l2 {
+        let (wm2, wd2, wt2, _) =
+            accum_ss_sim_t!(token, &r.ry2_h, &r.ry2_v, &r.ry2_d, &dy2_h, &dy2_v, &dy2_d);
+        acc.ss_l2_wm += wm2;
+        acc.ss_l2_wd += wd2;
+        acc.ss_l2_wt += wt2;
+    }
 
     let rg2 = r.rg2;
-    let dg2 = tile_coact_gains_t!(token, &dy2_h, &dy2_v, &dy2_d, &dy2_l);
-    accum_coref_cosym8_t!(
-        token, acc.cr_l2, &r.ry2_l, &dy2_l, &r.ry2_h, &dy2_h, &r.ry2_v, &dy2_v, &r.ry2_d, &dy2_d,
-        rg2, dg2
-    );
-
-    let gl2_f = rg2.1.1.max(dg2.1.1);
-    let gd2_f = rg2.1.0.max(dg2.1.0);
-    let gl2 = gl2_f as f64;
-    let gd2 = gd2_f as f64;
-    let (cl2, _) = tile_scov_16_t!(token, &r.ry2_l, &dy2_l, SCOV_LUMA_EPS);
-    let mcl2 = cl2 as f64 * gl2;
-    acc.sc_l2[0] = mcl2;
-    acc.sc_l2[1] = mcl2 * mcl2;
-    let (ch2, sh2) = tile_scov_16_t!(token, &r.ry2_h, &dy2_h, SCOV_LUMA_EPS);
-    let (cv2, sv2) = tile_scov_16_t!(token, &r.ry2_v, &dy2_v, SCOV_LUMA_EPS);
-    for (c, s) in [(ch2, sh2), (cv2, sv2)] {
-        let mc = c as f64 * gd2;
-        let mc2 = mc * mc;
-        let ms = s as f64 * gd2;
-        let ms2 = ms * ms;
-        acc.sc_l2[2] += mc;
-        acc.sc_l2[3] += mc2;
-        acc.sc_l2[4] += mc2 * mc2;
-        acc.sc_l2[5] += ms2 * ms2;
+    let dg2 = if plan.coref_l2 || plan.scov_l2 {
+        tile_coact_gains_t!(token, &dy2_h, &dy2_v, &dy2_d, &dy2_l)
+    } else {
+        ((0.0, 0.0), (0.0, 0.0))
+    };
+    if plan.coref_l2 {
+        accum_coref_cosym8_t!(
+            token, acc.cr_l2, &r.ry2_l, &dy2_l, &r.ry2_h, &dy2_h, &r.ry2_v, &dy2_v, &r.ry2_d,
+            &dy2_d, rg2, dg2
+        );
     }
-    let (cd2, _) = tile_scov_16_t!(token, &r.ry2_d, &dy2_d, SCOV_LUMA_EPS);
-    let mcd2 = cd2 as f64 * gd2;
-    acc.sc_l2[6] = mcd2 * mcd2;
 
-    let (tc2, te2_num, te2_den) = tile_corr_env_16_t!(
-        token, &r.ry2_l, &dy2_l, &r.ry2_h, &r.ry2_v, &r.ry2_d, &dy2_h, &dy2_v, &dy2_d
-    );
-    acc.tc_l2 = tc2;
-    acc.te_l2_num = te2_num;
-    acc.te_l2_den = te2_den;
+    let (cl2, ch2, cv2, cd2) = if plan.scov_l2 {
+        let gl2 = rg2.1.1.max(dg2.1.1) as f64;
+        let gd2 = rg2.1.0.max(dg2.1.0) as f64;
+        let (cl2, _) = tile_scov_16_t!(token, &r.ry2_l, &dy2_l, SCOV_LUMA_EPS);
+        let mcl2 = cl2 as f64 * gl2;
+        acc.sc_l2[0] += mcl2;
+        acc.sc_l2[1] += mcl2 * mcl2;
+        let (ch2, sh2) = tile_scov_16_t!(token, &r.ry2_h, &dy2_h, SCOV_LUMA_EPS);
+        let (cv2, sv2) = tile_scov_16_t!(token, &r.ry2_v, &dy2_v, SCOV_LUMA_EPS);
+        for (c, s) in [(ch2, sh2), (cv2, sv2)] {
+            let mc = c as f64 * gd2;
+            let mc2 = mc * mc;
+            let ms = s as f64 * gd2;
+            let ms2 = ms * ms;
+            acc.sc_l2[2] += mc;
+            acc.sc_l2[3] += mc2;
+            acc.sc_l2[4] += mc2 * mc2;
+            acc.sc_l2[5] += ms2 * ms2;
+        }
+        let (cd2, _) = tile_scov_16_t!(token, &r.ry2_d, &dy2_d, SCOV_LUMA_EPS);
+        let mcd2 = cd2 as f64 * gd2;
+        acc.sc_l2[6] += mcd2 * mcd2;
+        (cl2, ch2, cv2, cd2)
+    } else {
+        (0.0, 0.0, 0.0, 0.0)
+    };
 
-    let gch2_sq = f32x8::splat_t(token, rg2.1.1 * rg2.1.1);
-    let mut s_ch2_2 = f32x8::zero_t(token);
-    let mut s_ch2_4 = f32x8::zero_t(token);
-    for off in [0usize, 8usize] {
-        let ea = f32x8::load_t(token, r.ra2_l[off..off + 8].try_into().unwrap())
-            - f32x8::load_t(token, da2_l[off..off + 8].try_into().unwrap());
-        let eb = f32x8::load_t(token, r.rb2_l[off..off + 8].try_into().unwrap())
-            - f32x8::load_t(token, db2_l[off..off + 8].try_into().unwrap());
+    if plan.corr_env_l2 {
+        let (tc2, te2_num, te2_den) = tile_corr_env_16_t!(
+            token, &r.ry2_l, &dy2_l, &r.ry2_h, &r.ry2_v, &r.ry2_d, &dy2_h, &dy2_v, &dy2_d
+        );
+        acc.tc_l2 += tc2;
+        acc.te_l2_num += te2_num;
+        acc.te_l2_den += te2_den;
+    }
+
+    if plan.ch_l2_cr {
+        let gch2_sq = f32x16::splat_t(token, rg2.1.1 * rg2.1.1);
+        let ea = f32x16::load_t(token, &r.ra2_l) - f32x16::load_t(token, &da2_l);
+        let eb = f32x16::load_t(token, &r.rb2_l) - f32x16::load_t(token, &db2_l);
         let v2 = gch2_sq * (ea * ea + eb * eb);
-        s_ch2_2 += v2;
-        s_ch2_4 += v2 * v2;
+        acc.ch_l2_cr2 += BlockSumExt::sum16_fold8_f64(token, v2);
+        acc.ch_l2_cr4 += BlockSumExt::sum16_fold8_f64(token, v2 * v2);
     }
-    acc.ch_l2_cr2 = sum_arr8_f64(s_ch2_2.to_array());
-    acc.ch_l2_cr4 = sum_arr8_f64(s_ch2_4.to_array());
 
-    let (_, cb2) = mad_lo_moments_16_t!(token, &r.ry2_l, &dy2_l);
-    let cb2_2 = cb2 * cb2;
-    acc.mad_l2_comb4 = cb2_2 * cb2_2;
+    if plan.mad_l2_base {
+        let (_, cb2) = mad_lo_moments_16_t!(token, &r.ry2_l, &dy2_l);
+        let cb2_2 = cb2 * cb2;
+        acc.mad_l2_comb4 += cb2_2 * cb2_2;
+    }
 
-    if compute_v25_extra {
+    if plan.asym_l2_v25 {
         let al2 = accum_asym_loss_v24_16_t!(
             token, &r.ry2_h, &r.ry2_v, &r.ry2_d, &dy2_h, &dy2_v, &dy2_d, rg2.0.0, rg2.1.0
         );
-        acc.asym_loss_l2_1 = al2[0];
-        acc.asym_loss_l2_2 = al2[1];
-        acc.asym_loss_l2_r2_4 = al2[2];
-        acc.asym_loss_l2_unm_hv_2 = al2[4];
-        acc.asym_loss_l2_unm_d_2 = al2[6];
-
+        acc.asym_loss_l2_1 += al2[0];
+        acc.asym_loss_l2_2 += al2[1];
+        acc.asym_loss_l2_r2_4 += al2[2];
+        acc.asym_loss_l2_unm_hv_2 += al2[4];
+        acc.asym_loss_l2_unm_d_2 += al2[6];
+    } else if plan.asym_l2_base {
+        let al2 = accum_asym_loss_r2_only_16_t!(
+            token, &r.ry2_h, &r.ry2_v, &r.ry2_d, &dy2_h, &dy2_v, &dy2_d, rg2.1.0
+        );
+        acc.asym_loss_l2_1 += al2[0];
+        acc.asym_loss_l2_2 += al2[1];
+    }
+    if plan.act_l2 {
         let act2 = accum_act_pool_16_t!(
             token, &r.ry2_h, &r.ry2_v, &r.ry2_d, &dy2_h, &dy2_v, &dy2_d, &r.ra2_l, &da2_l,
             &r.rb2_l, &db2_l, true
         );
-        acc.act_l2_w = act2[0];
-        acc.act_l2_rl2 = act2[1];
-        acc.act_l2_y2 = act2[2];
-        acc.act_l2_c2 = act2[4];
-
+        acc.act_l2_w += act2[0];
+        acc.act_l2_rl2 += act2[1];
+        acc.act_l2_y2 += act2[2];
+        acc.act_l2_c2 += act2[4];
+    }
+    if plan.flat_l2 {
         let fc2 = accum_flat_ch_weighted_16_t!(token, &r.wf2, &r.ra2_l, &da2_l, &r.rb2_l, &db2_l);
-        acc.flat_l2_a2 = fc2[0];
-        acc.flat_l2_b2 = fc2[1];
-        acc.flat_l2_b4 = fc2[2];
-    } else {
-        let al2 = accum_asym_loss_r2_only_16_t!(
-            token, &r.ry2_h, &r.ry2_v, &r.ry2_d, &dy2_h, &dy2_v, &dy2_d, rg2.1.0
-        );
-        acc.asym_loss_l2_1 = al2[0];
-        acc.asym_loss_l2_2 = al2[1];
+        acc.flat_l2_a2 += fc2[0];
+        acc.flat_l2_b2 += fc2[1];
+        acc.flat_l2_b4 += fc2[2];
     }
 
     // L3 Haar (4×4 -> 2×2, candidate only)
@@ -682,9 +1133,9 @@ fn eval_block16_prepared_impl(
 
     let (_, wd3, wt3, sd3) =
         accum_ss_sim_t!(token, &r.ry3_h, &r.ry3_v, &r.ry3_d, &dy3_h, &dy3_v, &dy3_d);
-    acc.ss_l3_sd = sd3;
-    acc.ss_l3_wd = wd3;
-    acc.ss_l3_wt = wt3;
+    acc.ss_l3_sd += sd3;
+    acc.ss_l3_wd += wd3;
+    acc.ss_l3_wt += wt3;
 
     for i in 0..4 {
         let e = (r.ry3_l[i] - dy3_l[i]) as f64;
@@ -695,17 +1146,17 @@ fn eval_block16_prepared_impl(
 
     let dy4 = 0.25 * (dy3_l[0] + dy3_l[1] + dy3_l[2] + dy3_l[3]) as f64;
     let ey4_2 = (r.ry4 - dy4) * (r.ry4 - dy4);
-    acc.y_p16_l4 = ey4_2 * ey4_2;
+    acc.y_p16_l4 += ey4_2 * ey4_2;
 
     let da4 = 0.25 * (da3_l[0] + da3_l[1] + da3_l[2] + da3_l[3]) as f64;
     let db4 = 0.25 * (db3_l[0] + db3_l[1] + db3_l[2] + db3_l[3]) as f64;
     let ea4_2 = (r.ra4 - da4) * (r.ra4 - da4);
     let eb4_2 = (r.rb4 - db4) * (r.rb4 - db4);
-    acc.ch_p16_a2 = ea4_2;
-    acc.ch_p16_b2 = eb4_2;
-    acc.ch_p16_v2 = ea4_2 + eb4_2;
+    acc.ch_p16_a2 += ea4_2;
+    acc.ch_p16_b2 += eb4_2;
+    acc.ch_p16_v2 += ea4_2 + eb4_2;
 
-    if compute_v25_extra {
+    if plan.v25_l3_l4 {
         // Zero-halo L3 (4 samples/block): Clean_ActPool L3, Clean_FlatCh L3, Clean_AsymLoss_L3_UnmD_L4, Patch8 ChMean
         for i in 0..4 {
             let rh = r.ry3_h[i] as f64;
@@ -761,18 +1212,20 @@ fn eval_block16_prepared_impl(
             let wr = er / (er + 0.12) + 0.03;
             let dl = (er - ed).max(0.0);
             let dy2 = (rh - dh) * (rh - dh) + (rv - dv) * (rv - dv) + (rd - dd) * (rd - dd);
-            acc.act_l4_w = wr;
-            acc.act_l4_rl2 = wr * (dl * dl);
-            acc.act_l4_y4 = wr * (dy2 * dy2);
-            acc.act_l4_c2 = wr * (ea4_2 + eb4_2);
+            acc.act_l4_w += wr;
+            acc.act_l4_rl2 += wr * (dl * dl);
+            acc.act_l4_y4 += wr * (dy2 * dy2);
+            acc.act_l4_c2 += wr * (ea4_2 + eb4_2);
 
             let d_unm = (rd.abs() - dd.abs()).max(0.0);
             let d_unm2 = d_unm * d_unm;
-            acc.asym_loss_l4_unm_d_4 = d_unm2 * d_unm2;
+            acc.asym_loss_l4_unm_d_4 += d_unm2 * d_unm2;
         }
-        acc.flat_l4_a2 = r.wf4 * ea4_2;
-        acc.flat_l4_b2 = r.wf4 * eb4_2;
+        acc.flat_l4_a2 += r.wf4 * ea4_2;
+        acc.flat_l4_b2 += r.wf4 * eb4_2;
+    }
 
+    if plan.p8_tex {
         // Clean_Patch8_TexLoss_L4 across the 4 zero-halo 8×8 sub-blocks
         let dist_p8_std = [
             subblock8_std_t!(token, dy0, 0, 0),
@@ -929,15 +1382,36 @@ fn eval_block16_prepared_impl(
         }
     }
 
-    (
-        acc,
-        Block16L2 {
-            dy: dy2_l,
-            dy_h: dy2_h,
-            dy_v: dy2_v,
-            da: da2_l,
-            db: db2_l,
-        },
+    if let Some(l1) = l1_out {
+        l1.dy1_l = dy1_l;
+        l1.dy1_v = dy1_h;
+        l1.da1_l = da1_l;
+        l1.db1_l = db1_l;
+    }
+    if let Some(l2) = l2_out {
+        l2.dy = dy2_l;
+        l2.dy_h = dy2_h;
+        l2.dy_v = dy2_v;
+        l2.da = da2_l;
+        l2.db = db2_l;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_block16_prepared_into(
+    r: &PreparedBlock16,
+    dy0: &[f32; 256],
+    da0: &[f32; 256],
+    db0: &[f32; 256],
+    out_map_block: Option<(&mut [f32; 256], Block16MapCoeffs)>,
+    plan: ModelExecPlan,
+    acc: &mut Patch16Acc,
+    l1_out: Option<&mut Block16L1Reuse>,
+    l2_out: Option<&mut Block16L2>,
+) {
+    attuned!(
+        eval_block16_prepared_into_impl(r, dy0, da0, db0, out_map_block, plan, acc, l1_out, l2_out),
+        [_v4(cfg(avx512)), _v3, _neon, _wasm128, _scalar]
     )
 }
 
@@ -949,18 +1423,29 @@ pub(crate) fn eval_block16_prepared_with_opt_map_mode(
     out_map_block: Option<(&mut [f32; 256], Block16MapCoeffs)>,
     compute_v25_extra: bool,
 ) -> (Patch16Acc, Block16L2) {
-    attuned!(
-        eval_block16_prepared_impl(r, dy0, da0, db0, out_map_block, compute_v25_extra),
-        [_v4(cfg(avx512)), _v3, _neon, _wasm128, _scalar]
-    )
-}
-
-pub(crate) fn eval_block16_prepared_with_opt_map(
-    r: &PreparedBlock16,
-    dy0: &[f32; 256],
-    da0: &[f32; 256],
-    db0: &[f32; 256],
-    out_map_block: Option<(&mut [f32; 256], Block16MapCoeffs)>,
-) -> (Patch16Acc, Block16L2) {
-    eval_block16_prepared_with_opt_map_mode(r, dy0, da0, db0, out_map_block, true)
+    let plan = if compute_v25_extra {
+        ModelExecPlan::FULL
+    } else {
+        ModelExecPlan::FULL.with_v25_disabled()
+    };
+    let mut acc = Patch16Acc::default();
+    let mut l2 = Block16L2 {
+        dy: [0.0; 16],
+        dy_h: [0.0; 16],
+        dy_v: [0.0; 16],
+        da: [0.0; 16],
+        db: [0.0; 16],
+    };
+    eval_block16_prepared_into(
+        r,
+        dy0,
+        da0,
+        db0,
+        out_map_block,
+        plan,
+        &mut acc,
+        None,
+        Some(&mut l2),
+    );
+    (acc, l2)
 }

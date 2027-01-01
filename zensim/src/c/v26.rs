@@ -12,7 +12,8 @@ use magemath::SimdMath as _;
 use magemath::log1pf::{Log1pfDomain, Log1pfOptions};
 
 use crate::c::block_accum::{tile_coact_gains_simd, tile_scov_16_simd};
-use crate::c::block_simd::PreparedBlock16;
+use crate::c::block_simd::{Block16L1Reuse, PreparedBlock16};
+use crate::c::model::ModelExecPlan;
 
 /// Bit-exact SIMD `ln(1 + x)` on strictly non-negative inputs (`x >= 0.0`).
 const V26_LOG1P: u128 = Log1pfOptions::new()
@@ -34,6 +35,28 @@ macro_rules! sum8_f64 {
             + a[5] as f64
             + a[6] as f64
             + a[7] as f64
+    }};
+}
+
+macro_rules! add_sum16_f64 {
+    ($acc:expr, $v:expr) => {{
+        let a = $v.to_array();
+        $acc += a[0] as f64
+            + a[1] as f64
+            + a[2] as f64
+            + a[3] as f64
+            + a[4] as f64
+            + a[5] as f64
+            + a[6] as f64
+            + a[7] as f64;
+        $acc += a[8] as f64
+            + a[9] as f64
+            + a[10] as f64
+            + a[11] as f64
+            + a[12] as f64
+            + a[13] as f64
+            + a[14] as f64
+            + a[15] as f64;
     }};
 }
 #[cfg(any(feature = "custom-models", feature = "training"))]
@@ -485,6 +508,72 @@ pub(crate) struct Block16MadPlanes {
     pub(crate) dy2_d: [f32; 16],
 }
 
+impl Default for Block16MadPlanes {
+    fn default() -> Self {
+        Self {
+            ry1_l: [0.0; 64],
+            ry1_h: [0.0; 64],
+            ry1_v: [0.0; 64],
+            ry1_d: [0.0; 64],
+            dy1_l: [0.0; 64],
+            dy1_h: [0.0; 64],
+            dy1_v: [0.0; 64],
+            dy1_d: [0.0; 64],
+            ry2_l: [0.0; 16],
+            ry2_h: [0.0; 16],
+            ry2_v: [0.0; 16],
+            ry2_d: [0.0; 16],
+            dy2_l: [0.0; 16],
+            dy2_h: [0.0; 16],
+            dy2_v: [0.0; 16],
+            dy2_d: [0.0; 16],
+        }
+    }
+}
+
+/// Compute exact `v2.6` reference `L1/L2` Haar detail planes for warm `MAD-LO` stat caching
+/// (bit-identical to `eval_block16_v26_extra_impl`).
+pub(crate) fn compute_ref_mad_lo_planes(
+    pb: &PreparedBlock16,
+    ry1_h: &mut [f32; 64],
+    ry1_d: &mut [f32; 64],
+    ry2_h: &mut [f32; 16],
+    ry2_v: &mut [f32; 16],
+    ry2_d: &mut [f32; 16],
+) {
+    for y in 0..8usize {
+        let r0 = (2 * y) * 16;
+        let r1 = r0 + 16;
+        let dst = y * 8;
+        for x in 0..8usize {
+            let c0 = 2 * x;
+            let c1 = c0 + 1;
+            let a = pb.ry0[r0 + c0];
+            let b = pb.ry0[r0 + c1];
+            let c = pb.ry0[r1 + c0];
+            let d = pb.ry0[r1 + c1];
+            ry1_h[dst + x] = 0.25 * ((a - b) + (c - d));
+            ry1_d[dst + x] = 0.25 * ((a - b) - (c - d));
+        }
+    }
+    for y in 0..4usize {
+        let r0 = (2 * y) * 8;
+        let r1 = r0 + 8;
+        for x in 0..4usize {
+            let c0 = 2 * x;
+            let c1 = c0 + 1;
+            let i = y * 4 + x;
+            let a = pb.ry1_l[r0 + c0];
+            let b = pb.ry1_l[r0 + c1];
+            let c = pb.ry1_l[r1 + c0];
+            let d = pb.ry1_l[r1 + c1];
+            ry2_h[i] = 0.25 * ((a - b) + (c - d));
+            ry2_v[i] = 0.25 * ((a + b) - (c + d));
+            ry2_d[i] = 0.25 * ((a - b) - (c - d));
+        }
+    }
+}
+
 /// Evaluate all 25 block-local `CleanCore v2.6` additive features on one `16×16` DRW-CO block
 /// and return the symmetric `L1/L2` Haar planes for zero-overhead `MadAcc` accumulation.
 pub(crate) fn eval_block16_v26_extra(
@@ -493,46 +582,465 @@ pub(crate) fn eval_block16_v26_extra(
     da0: &[f32; 256],
     db0: &[f32; 256],
 ) -> (V26BlockAcc, Block16MadPlanes) {
-    let mut planes = Block16MadPlanes {
-        ry1_l: pb.ry1_l,
-        ry1_h: [0.0; 64],
-        ry1_v: pb.ry1_h,
-        ry1_d: [0.0; 64],
-        dy1_l: [0.0; 64],
-        dy1_h: [0.0; 64],
-        dy1_v: [0.0; 64],
-        dy1_d: [0.0; 64],
-        ry2_l: [0.0; 16],
-        ry2_h: [0.0; 16],
-        ry2_v: [0.0; 16],
-        ry2_d: [0.0; 16],
-        dy2_l: [0.0; 16],
-        dy2_h: [0.0; 16],
-        dy2_v: [0.0; 16],
-        dy2_d: [0.0; 16],
-    };
-    let acc = attuned!(
-        eval_block16_v26_extra_impl(pb, dy0, da0, db0, Some(&mut planes)),
-        [_v4(cfg(avx512)), _v3, _neon, _wasm128, _scalar]
+    let mut acc = V26BlockAcc::default();
+    let mut planes = Block16MadPlanes::default();
+    eval_block16_v26_extra_into(
+        pb,
+        dy0,
+        da0,
+        db0,
+        None,
+        Some(&mut planes),
+        ModelExecPlan::FULL,
+        &mut acc,
     );
     (acc, planes)
 }
 
-/// Evaluate all 25 block-local `CleanCore v2.6` additive features without copying `Block16MadPlanes`
-/// (used by `PatchSession` and zero-MAD `Patch16` warm evaluations).
+/// Evaluate all 25 block-local `CleanCore v2.6` additive features without copying `Block16MadPlanes`.
 pub(crate) fn eval_block16_v26_extra_only(
     pb: &PreparedBlock16,
     dy0: &[f32; 256],
     da0: &[f32; 256],
     db0: &[f32; 256],
 ) -> V26BlockAcc {
+    let mut acc = V26BlockAcc::default();
+    eval_block16_v26_extra_into(pb, dy0, da0, db0, None, None, ModelExecPlan::FULL, &mut acc);
+    acc
+}
+
+/// Zero-allocation in-place plan-masked `v2.6` block evaluator that accumulates directly into
+/// `acc`, reuses candidate `L1` Haar subbands from `l1_reuse`, and optionally writes
+/// `Block16MadPlanes` into a caller-reused stack buffer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_block16_v26_extra_into(
+    pb: &PreparedBlock16,
+    dy0: &[f32; 256],
+    da0: &[f32; 256],
+    db0: &[f32; 256],
+    l1_reuse: Option<&Block16L1Reuse>,
+    planes_out: Option<&mut Block16MadPlanes>,
+    plan: ModelExecPlan,
+    acc: &mut V26BlockAcc,
+) {
     attuned!(
-        eval_block16_v26_extra_impl(pb, dy0, da0, db0, None),
+        eval_block16_v26_extra_impl(pb, dy0, da0, db0, l1_reuse, planes_out, plan, acc),
         [_v4(cfg(avx512)), _v3, _neon, _wasm128, _scalar]
     )
 }
 
-#[attune(_*_t, +v4(cfg(avx512)), define(f32x8))]
+/// Zero-gather AVX-512 Step 1 for `eval_block16_v26_extra_impl`: processes 2 output rows
+/// (16 lanes!) per iteration using contiguous row loads + `_mm512_permutex2var_ps` instead of
+/// 192 scalar deinterleaves, bit-exact with the scalar/V3 loop across all `f32`/`f64` outputs.
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[archmage::arcane(import_intrinsics)]
+#[allow(clippy::too_many_arguments)]
+fn v26_step1_l1_l0_v4(
+    _token: archmage::X64V4Token,
+    pb: &PreparedBlock16,
+    dy0: &[f32; 256],
+    da0: &[f32; 256],
+    db0: &[f32; 256],
+    compute_dy1_lv: bool,
+    need_l1_chroma_compute: bool,
+    need_l0_grad: bool,
+    ry1_h: &mut [f32; 64],
+    ry1_d: &mut [f32; 64],
+    dy1_h: &mut [f32; 64],
+    dy1_d: &mut [f32; 64],
+    dy1_l_buf: &mut [f32; 64],
+    dy1_v_buf: &mut [f32; 64],
+    da1_l_buf: &mut [f32; 64],
+    db1_l_buf: &mut [f32; 64],
+    acc: &mut V26BlockAcc,
+) {
+    let pe = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    let po = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+    let v_zero = _mm512_setzero_ps();
+    let v_one = _mm512_set1_ps(1.0);
+    let v_half = _mm512_set1_ps(0.5);
+    let v_025 = _mm512_set1_ps(0.25);
+    let v_0002 = _mm512_set1_ps(0.002);
+    let v_0015 = _mm512_set1_ps(0.015);
+    let v_004 = _mm512_set1_ps(0.04);
+    let v_012 = _mm512_set1_ps(0.12);
+    let v_003 = _mm512_set1_ps(0.03);
+    let v_4 = _mm512_set1_ps(4.0);
+    let sign_mask = _mm512_set1_epi32(0x7fff_ffff_u32 as i32);
+
+    macro_rules! load_2x2_pair {
+        ($src:expr, $pair:expr) => {{
+            let r0 = (4 * $pair) * 16;
+            let r1 = r0 + 16;
+            let r2 = r0 + 32;
+            let r3 = r0 + 48;
+            let v0 = _mm512_loadu_ps($src[r0..r0 + 16].try_into().unwrap());
+            let v1 = _mm512_loadu_ps($src[r1..r1 + 16].try_into().unwrap());
+            let v2 = _mm512_loadu_ps($src[r2..r2 + 16].try_into().unwrap());
+            let v3 = _mm512_loadu_ps($src[r3..r3 + 16].try_into().unwrap());
+            (
+                _mm512_permutex2var_ps(v0, pe, v2),
+                _mm512_permutex2var_ps(v0, po, v2),
+                _mm512_permutex2var_ps(v1, pe, v3),
+                _mm512_permutex2var_ps(v1, po, v3),
+            )
+        }};
+    }
+
+    macro_rules! add_split8_f64 {
+        ($dst:expr, $v:expr) => {{
+            let mut a = [0.0f32; 16];
+            _mm512_storeu_ps(&mut a, $v);
+            $dst += a[0] as f64
+                + a[1] as f64
+                + a[2] as f64
+                + a[3] as f64
+                + a[4] as f64
+                + a[5] as f64
+                + a[6] as f64
+                + a[7] as f64;
+            $dst += a[8] as f64
+                + a[9] as f64
+                + a[10] as f64
+                + a[11] as f64
+                + a[12] as f64
+                + a[13] as f64
+                + a[14] as f64
+                + a[15] as f64;
+        }};
+    }
+
+    for pair in 0..4usize {
+        let dst = pair * 16;
+        let (ra, rb, rc, rd) = load_2x2_pair!(&pb.ry0, pair);
+        let (da, db, dc, dd) = load_2x2_pair!(dy0, pair);
+
+        let rab = _mm512_sub_ps(ra, rb);
+        let rcd = _mm512_sub_ps(rc, rd);
+        let dab = _mm512_sub_ps(da, db);
+        let dcd = _mm512_sub_ps(dc, dd);
+        _mm512_storeu_ps(
+            (&mut ry1_h[dst..dst + 16]).try_into().unwrap(),
+            _mm512_mul_ps(v_025, _mm512_add_ps(rab, rcd)),
+        );
+        _mm512_storeu_ps(
+            (&mut ry1_d[dst..dst + 16]).try_into().unwrap(),
+            _mm512_mul_ps(v_025, _mm512_sub_ps(rab, rcd)),
+        );
+        _mm512_storeu_ps(
+            (&mut dy1_h[dst..dst + 16]).try_into().unwrap(),
+            _mm512_mul_ps(v_025, _mm512_add_ps(dab, dcd)),
+        );
+        _mm512_storeu_ps(
+            (&mut dy1_d[dst..dst + 16]).try_into().unwrap(),
+            _mm512_mul_ps(v_025, _mm512_sub_ps(dab, dcd)),
+        );
+        if compute_dy1_lv {
+            let dab_p = _mm512_add_ps(da, db);
+            let dcd_p = _mm512_add_ps(dc, dd);
+            _mm512_storeu_ps(
+                (&mut dy1_l_buf[dst..dst + 16]).try_into().unwrap(),
+                _mm512_mul_ps(v_025, _mm512_add_ps(dab_p, dcd_p)),
+            );
+            _mm512_storeu_ps(
+                (&mut dy1_v_buf[dst..dst + 16]).try_into().unwrap(),
+                _mm512_mul_ps(v_025, _mm512_sub_ps(dab_p, dcd_p)),
+            );
+        }
+
+        if need_l1_chroma_compute || need_l0_grad {
+            let (v_daa, v_dab, v_dac, v_dad) = load_2x2_pair!(da0, pair);
+            let (v_dba, v_dbb, v_dbc, v_dbd) = load_2x2_pair!(db0, pair);
+
+            if need_l1_chroma_compute {
+                _mm512_storeu_ps(
+                    (&mut da1_l_buf[dst..dst + 16]).try_into().unwrap(),
+                    _mm512_mul_ps(
+                        v_025,
+                        _mm512_add_ps(_mm512_add_ps(v_daa, v_dab), _mm512_add_ps(v_dac, v_dad)),
+                    ),
+                );
+                _mm512_storeu_ps(
+                    (&mut db1_l_buf[dst..dst + 16]).try_into().unwrap(),
+                    _mm512_mul_ps(
+                        v_025,
+                        _mm512_add_ps(_mm512_add_ps(v_dba, v_dbb), _mm512_add_ps(v_dbc, v_dbd)),
+                    ),
+                );
+            }
+
+            if need_l0_grad {
+                let (v_raa, v_rab, v_rac, v_rad) = load_2x2_pair!(&pb.ra0, pair);
+                let (v_rba, v_rbb, v_rbc, v_rbd) = load_2x2_pair!(&pb.rb0, pair);
+
+                let rgx = _mm512_mul_ps(
+                    v_half,
+                    _mm512_add_ps(_mm512_sub_ps(rb, ra), _mm512_sub_ps(rd, rc)),
+                );
+                let rgy = _mm512_mul_ps(
+                    v_half,
+                    _mm512_add_ps(_mm512_sub_ps(rc, ra), _mm512_sub_ps(rd, rb)),
+                );
+                let dgx = _mm512_mul_ps(
+                    v_half,
+                    _mm512_add_ps(_mm512_sub_ps(db, da), _mm512_sub_ps(dd, dc)),
+                );
+                let dgy = _mm512_mul_ps(
+                    v_half,
+                    _mm512_add_ps(_mm512_sub_ps(dc, da), _mm512_sub_ps(dd, db)),
+                );
+                let r2 = _mm512_add_ps(_mm512_mul_ps(rgx, rgx), _mm512_mul_ps(rgy, rgy));
+                let d2 = _mm512_add_ps(_mm512_mul_ps(dgx, dgx), _mm512_mul_ps(dgy, dgy));
+                let mr = _mm512_sqrt_ps(r2);
+                let md = _mm512_sqrt_ps(d2);
+                let dx = _mm512_sub_ps(rgx, dgx);
+                let dy = _mm512_sub_ps(rgy, dgy);
+                let den = _mm512_add_ps(_mm512_add_ps(r2, d2), v_0002);
+                let dm = _mm512_sub_ps(mr, md);
+                let em = _mm512_div_ps(_mm512_mul_ps(dm, dm), den);
+                let dxy2 = _mm512_add_ps(_mm512_mul_ps(dx, dx), _mm512_mul_ps(dy, dy));
+                let ed = _mm512_min_ps(_mm512_div_ps(_mm512_mul_ps(v_half, dxy2), den), v_one);
+                let wt = _mm512_add_ps(_mm512_max_ps(mr, md), v_0015);
+                add_split8_f64!(acc.ss_l0_wm, _mm512_mul_ps(wt, em));
+                add_split8_f64!(acc.ss_l0_wd, _mm512_mul_ps(wt, ed));
+                add_split8_f64!(acc.ss_l0_wt, wt);
+
+                let abs_rgx =
+                    _mm512_castsi512_ps(_mm512_and_epi32(_mm512_castps_si512(rgx), sign_mask));
+                let abs_rgy =
+                    _mm512_castsi512_ps(_mm512_and_epi32(_mm512_castps_si512(rgy), sign_mask));
+                let abs_dgx =
+                    _mm512_castsi512_ps(_mm512_and_epi32(_mm512_castps_si512(dgx), sign_mask));
+                let abs_dgy =
+                    _mm512_castsi512_ps(_mm512_and_epi32(_mm512_castps_si512(dgy), sign_mask));
+                let er_hv = _mm512_mul_ps(v_half, _mm512_add_ps(abs_rgx, abs_rgy));
+                let ed_hv = _mm512_mul_ps(v_half, _mm512_add_ps(abs_dgx, abs_dgy));
+                let g_hv = _mm512_mul_ps(
+                    _mm512_div_ps(
+                        _mm512_max_ps(_mm512_sub_ps(ed_hv, er_hv), v_zero),
+                        _mm512_add_ps(_mm512_add_ps(er_hv, ed_hv), v_004),
+                    ),
+                    _mm512_min_ps(ed_hv, v_025),
+                );
+                add_split8_f64!(acc.gain_l0_hv_s2, _mm512_mul_ps(g_hv, g_hv));
+
+                let wr = _mm512_add_ps(_mm512_div_ps(mr, _mm512_add_ps(mr, v_012)), v_003);
+                let ea0 = _mm512_sub_ps(v_raa, v_daa);
+                let eb0 = _mm512_sub_ps(v_rba, v_dba);
+                let ea1 = _mm512_sub_ps(v_rab, v_dab);
+                let eb1 = _mm512_sub_ps(v_rbb, v_dbb);
+                let ea2 = _mm512_sub_ps(v_rac, v_dac);
+                let eb2 = _mm512_sub_ps(v_rbc, v_dbc);
+                let ea3 = _mm512_sub_ps(v_rad, v_dad);
+                let eb3 = _mm512_sub_ps(v_rbd, v_dbd);
+                let c0 = _mm512_add_ps(_mm512_mul_ps(ea0, ea0), _mm512_mul_ps(eb0, eb0));
+                let c1 = _mm512_add_ps(_mm512_mul_ps(ea1, ea1), _mm512_mul_ps(eb1, eb1));
+                let c2 = _mm512_add_ps(_mm512_mul_ps(ea2, ea2), _mm512_mul_ps(eb2, eb2));
+                let c3 = _mm512_add_ps(_mm512_mul_ps(ea3, ea3), _mm512_mul_ps(eb3, eb3));
+                let c_err = _mm512_add_ps(_mm512_add_ps(_mm512_add_ps(c0, c1), c2), c3);
+                add_split8_f64!(acc.act_l0_c_num, _mm512_mul_ps(wr, c_err));
+                add_split8_f64!(acc.act_l0_c_den, _mm512_mul_ps(v_4, wr));
+            }
+        }
+    }
+}
+
+/// Zero-gather AVX-512 `L0 MadLo` over all 16 `4×4` sub-tiles simultaneously using contiguous
+/// row loads + register-only `unpacklo/hi` transpose (0-ULP bit-exact with scalar gather).
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[archmage::arcane(import_intrinsics)]
+fn madlo_l0_16tiles_v4(
+    _token: archmage::X64V4Token,
+    ry0: &[f32; 256],
+    dy0: &[f32; 256],
+) -> (f64, f64) {
+    let mut rt_v = [_mm512_setzero_ps(); 16];
+    let mut dt_v = [_mm512_setzero_ps(); 16];
+    let mut mr = _mm512_setzero_ps();
+    let mut md = _mm512_setzero_ps();
+    for ly in 0..4usize {
+        let rr0 = _mm512_loadu_ps(ry0[ly * 16..ly * 16 + 16].try_into().unwrap());
+        let rr1 = _mm512_loadu_ps(ry0[(ly + 4) * 16..(ly + 4) * 16 + 16].try_into().unwrap());
+        let rr2 = _mm512_loadu_ps(ry0[(ly + 8) * 16..(ly + 8) * 16 + 16].try_into().unwrap());
+        let rr3 = _mm512_loadu_ps(ry0[(ly + 12) * 16..(ly + 12) * 16 + 16].try_into().unwrap());
+        let ra0 = _mm512_unpacklo_ps(rr0, rr1);
+        let ra1 = _mm512_unpackhi_ps(rr0, rr1);
+        let ra2 = _mm512_unpacklo_ps(rr2, rr3);
+        let ra3 = _mm512_unpackhi_ps(rr2, rr3);
+        rt_v[ly * 4] = _mm512_castpd_ps(_mm512_unpacklo_pd(
+            _mm512_castps_pd(ra0),
+            _mm512_castps_pd(ra2),
+        ));
+        rt_v[ly * 4 + 1] = _mm512_castpd_ps(_mm512_unpackhi_pd(
+            _mm512_castps_pd(ra0),
+            _mm512_castps_pd(ra2),
+        ));
+        rt_v[ly * 4 + 2] = _mm512_castpd_ps(_mm512_unpacklo_pd(
+            _mm512_castps_pd(ra1),
+            _mm512_castps_pd(ra3),
+        ));
+        rt_v[ly * 4 + 3] = _mm512_castpd_ps(_mm512_unpackhi_pd(
+            _mm512_castps_pd(ra1),
+            _mm512_castps_pd(ra3),
+        ));
+
+        let dr0 = _mm512_loadu_ps(dy0[ly * 16..ly * 16 + 16].try_into().unwrap());
+        let dr1 = _mm512_loadu_ps(dy0[(ly + 4) * 16..(ly + 4) * 16 + 16].try_into().unwrap());
+        let dr2 = _mm512_loadu_ps(dy0[(ly + 8) * 16..(ly + 8) * 16 + 16].try_into().unwrap());
+        let dr3 = _mm512_loadu_ps(dy0[(ly + 12) * 16..(ly + 12) * 16 + 16].try_into().unwrap());
+        let da0 = _mm512_unpacklo_ps(dr0, dr1);
+        let da1 = _mm512_unpackhi_ps(dr0, dr1);
+        let da2 = _mm512_unpacklo_ps(dr2, dr3);
+        let da3 = _mm512_unpackhi_ps(dr2, dr3);
+        dt_v[ly * 4] = _mm512_castpd_ps(_mm512_unpacklo_pd(
+            _mm512_castps_pd(da0),
+            _mm512_castps_pd(da2),
+        ));
+        dt_v[ly * 4 + 1] = _mm512_castpd_ps(_mm512_unpackhi_pd(
+            _mm512_castps_pd(da0),
+            _mm512_castps_pd(da2),
+        ));
+        dt_v[ly * 4 + 2] = _mm512_castpd_ps(_mm512_unpacklo_pd(
+            _mm512_castps_pd(da1),
+            _mm512_castps_pd(da3),
+        ));
+        dt_v[ly * 4 + 3] = _mm512_castpd_ps(_mm512_unpackhi_pd(
+            _mm512_castps_pd(da1),
+            _mm512_castps_pd(da3),
+        ));
+
+        for j in 0..4usize {
+            mr = _mm512_add_ps(mr, rt_v[ly * 4 + j]);
+            md = _mm512_add_ps(md, dt_v[ly * 4 + j]);
+        }
+    }
+    let v_inv16 = _mm512_set1_ps(1.0 / 16.0);
+    mr = _mm512_mul_ps(mr, v_inv16);
+    md = _mm512_mul_ps(md, v_inv16);
+    let mut vr = _mm512_setzero_ps();
+    let mut vd = _mm512_setzero_ps();
+    let mut m3r = _mm512_setzero_ps();
+    let mut m3d = _mm512_setzero_ps();
+    let mut m4r = _mm512_setzero_ps();
+    let mut m4d = _mm512_setzero_ps();
+    for k in 0..16usize {
+        let dr = _mm512_sub_ps(rt_v[k], mr);
+        let dd = _mm512_sub_ps(dt_v[k], md);
+        let dr2 = _mm512_mul_ps(dr, dr);
+        let dd2 = _mm512_mul_ps(dd, dd);
+        vr = _mm512_add_ps(vr, dr2);
+        vd = _mm512_add_ps(vd, dd2);
+        m3r = _mm512_add_ps(m3r, _mm512_mul_ps(dr2, dr));
+        m3d = _mm512_add_ps(m3d, _mm512_mul_ps(dd2, dd));
+        m4r = _mm512_add_ps(m4r, _mm512_mul_ps(dr2, dr2));
+        m4d = _mm512_add_ps(m4d, _mm512_mul_ps(dd2, dd2));
+    }
+    vr = _mm512_mul_ps(vr, v_inv16);
+    vd = _mm512_mul_ps(vd, v_inv16);
+    m3r = _mm512_mul_ps(m3r, v_inv16);
+    m3d = _mm512_mul_ps(m3d, v_inv16);
+    m4r = _mm512_mul_ps(m4r, v_inv16);
+    m4d = _mm512_mul_ps(m4d, v_inv16);
+
+    let v_zero = _mm512_setzero_ps();
+    let v_one = _mm512_set1_ps(1.0);
+    let v_eps = _mm512_set1_ps(MAD_LO_EPS);
+    let v_n4 = _mm512_set1_ps(-4.0);
+    let v_4 = _mm512_set1_ps(4.0);
+    let v_10 = _mm512_set1_ps(10.0);
+    let v_002 = _mm512_set1_ps(0.02);
+    let v_005 = _mm512_set1_ps(0.05);
+    let abs_mask = _mm512_set1_epi32(0x7fff_ffff);
+    macro_rules! vabs {
+        ($x:expr) => {
+            _mm512_castsi512_ps(_mm512_and_epi32(_mm512_castps_si512($x), abs_mask))
+        };
+    }
+
+    let vre = _mm512_add_ps(vr, v_eps);
+    let vde = _mm512_add_ps(vd, v_eps);
+    let sig_r = _mm512_sqrt_ps(vre);
+    let sig_d = _mm512_sqrt_ps(vde);
+    let d_sig = vabs!(_mm512_sub_ps(sig_r, sig_d));
+    let sk_r = _mm512_min_ps(
+        _mm512_max_ps(
+            _mm512_div_ps(m3r, _mm512_mul_ps(_mm512_mul_ps(sig_r, sig_r), sig_r)),
+            v_n4,
+        ),
+        v_4,
+    );
+    let sk_d = _mm512_min_ps(
+        _mm512_max_ps(
+            _mm512_div_ps(m3d, _mm512_mul_ps(_mm512_mul_ps(sig_d, sig_d), sig_d)),
+            v_n4,
+        ),
+        v_4,
+    );
+    let ku_r = _mm512_min_ps(
+        _mm512_max_ps(_mm512_div_ps(m4r, _mm512_mul_ps(vre, vre)), v_zero),
+        v_10,
+    );
+    let ku_d = _mm512_min_ps(
+        _mm512_max_ps(_mm512_div_ps(m4d, _mm512_mul_ps(vde, vde)), v_zero),
+        v_10,
+    );
+    let smax = _mm512_max_ps(sig_r, sig_d);
+    let sal = _mm512_min_ps(_mm512_div_ps(smax, _mm512_add_ps(smax, v_002)), v_one);
+    let cb = _mm512_add_ps(
+        _mm512_add_ps(
+            d_sig,
+            _mm512_mul_ps(_mm512_mul_ps(vabs!(_mm512_sub_ps(sk_r, sk_d)), sal), v_005),
+        ),
+        _mm512_mul_ps(_mm512_mul_ps(vabs!(_mm512_sub_ps(ku_r, ku_d)), sal), v_002),
+    );
+    let cb2 = _mm512_mul_ps(cb, cb);
+    let perm = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+    let mut ds_arr = [0.0f32; 16];
+    let mut cb_arr = [0.0f32; 16];
+    _mm512_storeu_ps(
+        &mut ds_arr,
+        _mm512_permutexvar_ps(perm, _mm512_mul_ps(d_sig, d_sig)),
+    );
+    _mm512_storeu_ps(
+        &mut cb_arr,
+        _mm512_permutexvar_ps(perm, _mm512_mul_ps(cb2, cb2)),
+    );
+    let ds = (ds_arr[0] as f64
+        + ds_arr[1] as f64
+        + ds_arr[2] as f64
+        + ds_arr[3] as f64
+        + ds_arr[4] as f64
+        + ds_arr[5] as f64
+        + ds_arr[6] as f64
+        + ds_arr[7] as f64)
+        + (ds_arr[8] as f64
+            + ds_arr[9] as f64
+            + ds_arr[10] as f64
+            + ds_arr[11] as f64
+            + ds_arr[12] as f64
+            + ds_arr[13] as f64
+            + ds_arr[14] as f64
+            + ds_arr[15] as f64);
+    let cb4 = (cb_arr[0] as f64
+        + cb_arr[1] as f64
+        + cb_arr[2] as f64
+        + cb_arr[3] as f64
+        + cb_arr[4] as f64
+        + cb_arr[5] as f64
+        + cb_arr[6] as f64
+        + cb_arr[7] as f64)
+        + (cb_arr[8] as f64
+            + cb_arr[9] as f64
+            + cb_arr[10] as f64
+            + cb_arr[11] as f64
+            + cb_arr[12] as f64
+            + cb_arr[13] as f64
+            + cb_arr[14] as f64
+            + cb_arr[15] as f64);
+    (ds, cb4)
+}
+
+#[attune(_*_t, +v4(cfg(avx512)), define(f32x8, f32x16))]
 #[allow(clippy::too_many_lines)]
 fn eval_block16_v26_extra_impl(
     token: Token,
@@ -540,12 +1048,25 @@ fn eval_block16_v26_extra_impl(
     dy0: &[f32; 256],
     da0: &[f32; 256],
     db0: &[f32; 256],
+    l1_reuse: Option<&Block16L1Reuse>,
     planes_out: Option<&mut Block16MadPlanes>,
-) -> V26BlockAcc {
-    let mut acc = V26BlockAcc {
-        n_blocks: 1,
-        ..Default::default()
-    };
+    plan: ModelExecPlan,
+    acc: &mut V26BlockAcc,
+) {
+    acc.n_blocks += 1;
+    let need_planes = planes_out.is_some();
+    let need_l1_chroma = plan.v26_l1_sat
+        || plan.v26_l1_gain_act
+        || plan.v26_l2_swd
+        || plan.v26_l2_sat_hue
+        || plan.v26_l2_softpeak;
+    let need_l2_y = need_planes
+        || plan.v26_l1_fsim
+        || plan.v26_l2_swd
+        || plan.v26_l2_gain
+        || plan.v26_l2_coref
+        || plan.v26_l2_softpeak;
+    let need_l2_c = plan.v26_l2_swd || plan.v26_l2_sat_hue || plan.v26_l2_softpeak;
 
     let v_zero = f32x8::zero_t(token);
     let v_one = f32x8::splat_t(token, 1.0);
@@ -558,154 +1079,231 @@ fn eval_block16_v26_extra_impl(
     let v_003 = f32x8::splat_t(token, 0.03);
     let v_4 = f32x8::splat_t(token, 4.0);
 
+    let v16_zero = f32x16::zero_t(token);
+    let v16_one = f32x16::splat_t(token, 1.0);
+    let v16_half = f32x16::splat_t(token, 0.5);
+    let v16_025 = f32x16::splat_t(token, 0.25);
+    let v16_0002 = f32x16::splat_t(token, 0.002);
+    let v16_004 = f32x16::splat_t(token, 0.04);
+    let v16_012 = f32x16::splat_t(token, 0.12);
+    let v16_003 = f32x16::splat_t(token, 0.03);
+    let v16_005 = f32x16::splat_t(token, 0.05);
+    let v16_4 = f32x16::splat_t(token, 4.0);
+
     let ry1_l = &pb.ry1_l;
     let mut ry1_h = [0.0f32; 64];
     let ry1_v = &pb.ry1_h;
     let mut ry1_d = [0.0f32; 64];
     let ra1_l = &pb.ra1_l;
     let rb1_l = &pb.rb1_l;
-    let mut dy1_l = [0.0f32; 64];
+    let mut dy1_l_buf = [0.0f32; 64];
     let mut dy1_h = [0.0f32; 64];
-    let mut dy1_v = [0.0f32; 64];
+    let mut dy1_v_buf = [0.0f32; 64];
     let mut dy1_d = [0.0f32; 64];
-    let mut da1_l = [0.0f32; 64];
-    let mut db1_l = [0.0f32; 64];
+    let mut da1_l_buf = [0.0f32; 64];
+    let mut db1_l_buf = [0.0f32; 64];
 
-    // 1. Fused SIMD L1 Haar (dist only; ref reused from PreparedBlock16) AND L0 (8x8 cells)
-    for y in 0..8usize {
-        let r0 = (2 * y) * 16;
-        let r1 = r0 + 16;
-        let mut rya = [0.0f32; 8];
-        let mut ryb = [0.0f32; 8];
-        let mut ryc = [0.0f32; 8];
-        let mut ryd = [0.0f32; 8];
-        let mut dya = [0.0f32; 8];
-        let mut dyb = [0.0f32; 8];
-        let mut dyc = [0.0f32; 8];
-        let mut dyd = [0.0f32; 8];
-        let mut raa = [0.0f32; 8];
-        let mut rab = [0.0f32; 8];
-        let mut rac = [0.0f32; 8];
-        let mut rad = [0.0f32; 8];
-        let mut rba = [0.0f32; 8];
-        let mut rbb = [0.0f32; 8];
-        let mut rbc = [0.0f32; 8];
-        let mut rbd = [0.0f32; 8];
-        let mut daa = [0.0f32; 8];
-        let mut dab = [0.0f32; 8];
-        let mut dac = [0.0f32; 8];
-        let mut dad = [0.0f32; 8];
-        let mut dba = [0.0f32; 8];
-        let mut dbb = [0.0f32; 8];
-        let mut dbc = [0.0f32; 8];
-        let mut dbd = [0.0f32; 8];
-        for x in 0..8usize {
-            let c0 = 2 * x;
-            let c1 = c0 + 1;
-            rya[x] = pb.ry0[r0 + c0];
-            ryb[x] = pb.ry0[r0 + c1];
-            ryc[x] = pb.ry0[r1 + c0];
-            ryd[x] = pb.ry0[r1 + c1];
-            dya[x] = dy0[r0 + c0];
-            dyb[x] = dy0[r0 + c1];
-            dyc[x] = dy0[r1 + c0];
-            dyd[x] = dy0[r1 + c1];
-            raa[x] = pb.ra0[r0 + c0];
-            rab[x] = pb.ra0[r0 + c1];
-            rac[x] = pb.ra0[r1 + c0];
-            rad[x] = pb.ra0[r1 + c1];
-            rba[x] = pb.rb0[r0 + c0];
-            rbb[x] = pb.rb0[r0 + c1];
-            rbc[x] = pb.rb0[r1 + c0];
-            rbd[x] = pb.rb0[r1 + c1];
-            daa[x] = da0[r0 + c0];
-            dab[x] = da0[r0 + c1];
-            dac[x] = da0[r1 + c0];
-            dad[x] = da0[r1 + c1];
-            dba[x] = db0[r0 + c0];
-            dbb[x] = db0[r0 + c1];
-            dbc[x] = db0[r1 + c0];
-            dbd[x] = db0[r1 + c1];
+    let need_l1_chroma_compute = need_l1_chroma && l1_reuse.is_none();
+    let need_l1_y_compute = need_planes
+        || plan.v26_l0_grad
+        || plan.v26_l1_gain_act
+        || plan.v26_l1_fsim
+        || plan.v26_l1_softpeak
+        || (need_l2_y && l1_reuse.is_none())
+        || need_l1_chroma_compute;
+
+    // 1. Fused SIMD L1 Haar (reusing dy1_l/dy1_v/da1_l/db1_l from block_simd when available) AND L0
+    if need_l1_y_compute {
+        #[allow(unused_mut)]
+        let mut did_v4 = false;
+        #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+        if let Some(t4) = archmage::X64V4Token::summon() {
+            v26_step1_l1_l0_v4(
+                t4,
+                pb,
+                dy0,
+                da0,
+                db0,
+                l1_reuse.is_none(),
+                need_l1_chroma_compute,
+                plan.v26_l0_grad,
+                &mut ry1_h,
+                &mut ry1_d,
+                &mut dy1_h,
+                &mut dy1_d,
+                &mut dy1_l_buf,
+                &mut dy1_v_buf,
+                &mut da1_l_buf,
+                &mut db1_l_buf,
+                acc,
+            );
+            did_v4 = true;
         }
-        let ra = f32x8::load_t(token, &rya);
-        let rb = f32x8::load_t(token, &ryb);
-        let rc = f32x8::load_t(token, &ryc);
-        let rd = f32x8::load_t(token, &ryd);
-        let da = f32x8::load_t(token, &dya);
-        let db = f32x8::load_t(token, &dyb);
-        let dc = f32x8::load_t(token, &dyc);
-        let dd = f32x8::load_t(token, &dyd);
+        if !did_v4 {
+            for y in 0..8usize {
+                let r0 = (2 * y) * 16;
+                let r1 = r0 + 16;
+                let dst = y * 8;
+                let mut rya = [0.0f32; 8];
+                let mut ryb = [0.0f32; 8];
+                let mut ryc = [0.0f32; 8];
+                let mut ryd = [0.0f32; 8];
+                let mut dya = [0.0f32; 8];
+                let mut dyb = [0.0f32; 8];
+                let mut dyc = [0.0f32; 8];
+                let mut dyd = [0.0f32; 8];
+                for x in 0..8usize {
+                    let c0 = 2 * x;
+                    let c1 = c0 + 1;
+                    rya[x] = pb.ry0[r0 + c0];
+                    ryb[x] = pb.ry0[r0 + c1];
+                    ryc[x] = pb.ry0[r1 + c0];
+                    ryd[x] = pb.ry0[r1 + c1];
+                    dya[x] = dy0[r0 + c0];
+                    dyb[x] = dy0[r0 + c1];
+                    dyc[x] = dy0[r1 + c0];
+                    dyd[x] = dy0[r1 + c1];
+                }
+                let ra = f32x8::load_t(token, &rya);
+                let rb = f32x8::load_t(token, &ryb);
+                let rc = f32x8::load_t(token, &ryc);
+                let rd = f32x8::load_t(token, &ryd);
+                let da = f32x8::load_t(token, &dya);
+                let db = f32x8::load_t(token, &dyb);
+                let dc = f32x8::load_t(token, &dyc);
+                let dd = f32x8::load_t(token, &dyd);
 
-        let dst = y * 8;
-        (v_025 * ((ra - rb) + (rc - rd))).store((&mut ry1_h[dst..dst + 8]).try_into().unwrap());
-        (v_025 * ((ra - rb) - (rc - rd))).store((&mut ry1_d[dst..dst + 8]).try_into().unwrap());
-        (v_025 * ((da + db) + (dc + dd))).store((&mut dy1_l[dst..dst + 8]).try_into().unwrap());
-        (v_025 * ((da - db) + (dc - dd))).store((&mut dy1_h[dst..dst + 8]).try_into().unwrap());
-        (v_025 * ((da + db) - (dc + dd))).store((&mut dy1_v[dst..dst + 8]).try_into().unwrap());
-        (v_025 * ((da - db) - (dc - dd))).store((&mut dy1_d[dst..dst + 8]).try_into().unwrap());
+                (v_025 * ((ra - rb) + (rc - rd)))
+                    .store((&mut ry1_h[dst..dst + 8]).try_into().unwrap());
+                (v_025 * ((ra - rb) - (rc - rd)))
+                    .store((&mut ry1_d[dst..dst + 8]).try_into().unwrap());
+                (v_025 * ((da - db) + (dc - dd)))
+                    .store((&mut dy1_h[dst..dst + 8]).try_into().unwrap());
+                (v_025 * ((da - db) - (dc - dd)))
+                    .store((&mut dy1_d[dst..dst + 8]).try_into().unwrap());
+                if l1_reuse.is_none() {
+                    (v_025 * ((da + db) + (dc + dd)))
+                        .store((&mut dy1_l_buf[dst..dst + 8]).try_into().unwrap());
+                    (v_025 * ((da + db) - (dc + dd)))
+                        .store((&mut dy1_v_buf[dst..dst + 8]).try_into().unwrap());
+                }
 
-        let v_raa = f32x8::load_t(token, &raa);
-        let v_rab = f32x8::load_t(token, &rab);
-        let v_rac = f32x8::load_t(token, &rac);
-        let v_rad = f32x8::load_t(token, &rad);
-        let v_rba = f32x8::load_t(token, &rba);
-        let v_rbb = f32x8::load_t(token, &rbb);
-        let v_rbc = f32x8::load_t(token, &rbc);
-        let v_rbd = f32x8::load_t(token, &rbd);
-        let v_daa = f32x8::load_t(token, &daa);
-        let v_dab = f32x8::load_t(token, &dab);
-        let v_dac = f32x8::load_t(token, &dac);
-        let v_dad = f32x8::load_t(token, &dad);
-        let v_dba = f32x8::load_t(token, &dba);
-        let v_dbb = f32x8::load_t(token, &dbb);
-        let v_dbc = f32x8::load_t(token, &dbc);
-        let v_dbd = f32x8::load_t(token, &dbd);
+                if need_l1_chroma_compute || plan.v26_l0_grad {
+                    let mut daa = [0.0f32; 8];
+                    let mut dab = [0.0f32; 8];
+                    let mut dac = [0.0f32; 8];
+                    let mut dad = [0.0f32; 8];
+                    let mut dba = [0.0f32; 8];
+                    let mut dbb = [0.0f32; 8];
+                    let mut dbc = [0.0f32; 8];
+                    let mut dbd = [0.0f32; 8];
+                    for x in 0..8usize {
+                        let c0 = 2 * x;
+                        let c1 = c0 + 1;
+                        daa[x] = da0[r0 + c0];
+                        dab[x] = da0[r0 + c1];
+                        dac[x] = da0[r1 + c0];
+                        dad[x] = da0[r1 + c1];
+                        dba[x] = db0[r0 + c0];
+                        dbb[x] = db0[r0 + c1];
+                        dbc[x] = db0[r1 + c0];
+                        dbd[x] = db0[r1 + c1];
+                    }
+                    let v_daa = f32x8::load_t(token, &daa);
+                    let v_dab = f32x8::load_t(token, &dab);
+                    let v_dac = f32x8::load_t(token, &dac);
+                    let v_dad = f32x8::load_t(token, &dad);
+                    let v_dba = f32x8::load_t(token, &dba);
+                    let v_dbb = f32x8::load_t(token, &dbb);
+                    let v_dbc = f32x8::load_t(token, &dbc);
+                    let v_dbd = f32x8::load_t(token, &dbd);
 
-        (v_025 * ((v_daa + v_dab) + (v_dac + v_dad)))
-            .store((&mut da1_l[dst..dst + 8]).try_into().unwrap());
-        (v_025 * ((v_dba + v_dbb) + (v_dbc + v_dbd)))
-            .store((&mut db1_l[dst..dst + 8]).try_into().unwrap());
+                    if need_l1_chroma_compute {
+                        (v_025 * ((v_daa + v_dab) + (v_dac + v_dad)))
+                            .store((&mut da1_l_buf[dst..dst + 8]).try_into().unwrap());
+                        (v_025 * ((v_dba + v_dbb) + (v_dbc + v_dbd)))
+                            .store((&mut db1_l_buf[dst..dst + 8]).try_into().unwrap());
+                    }
 
-        // L0 SS_L0, Gain_L0_HV, Act_L0_ActC
-        let rgx = v_half * ((rb - ra) + (rd - rc));
-        let rgy = v_half * ((rc - ra) + (rd - rb));
-        let dgx = v_half * ((db - da) + (dd - dc));
-        let dgy = v_half * ((dc - da) + (dd - db));
-        let r2 = rgx * rgx + rgy * rgy;
-        let d2 = dgx * dgx + dgy * dgy;
-        let mr = r2.sqrt();
-        let md = d2.sqrt();
-        let dx = rgx - dgx;
-        let dy = rgy - dgy;
-        let den = r2 + d2 + v_0002;
-        let em = ((mr - md) * (mr - md)) / den;
-        let ed = (v_half * (dx * dx + dy * dy) / den).min(v_one);
-        let wt = mr.max(md) + v_0015;
-        acc.ss_l0_wm += sum8_f64!(wt * em);
-        acc.ss_l0_wd += sum8_f64!(wt * ed);
-        acc.ss_l0_wt += sum8_f64!(wt);
+                    if plan.v26_l0_grad {
+                        let mut raa = [0.0f32; 8];
+                        let mut rab = [0.0f32; 8];
+                        let mut rac = [0.0f32; 8];
+                        let mut rad = [0.0f32; 8];
+                        let mut rba = [0.0f32; 8];
+                        let mut rbb = [0.0f32; 8];
+                        let mut rbc = [0.0f32; 8];
+                        let mut rbd = [0.0f32; 8];
+                        for x in 0..8usize {
+                            let c0 = 2 * x;
+                            let c1 = c0 + 1;
+                            raa[x] = pb.ra0[r0 + c0];
+                            rab[x] = pb.ra0[r0 + c1];
+                            rac[x] = pb.ra0[r1 + c0];
+                            rad[x] = pb.ra0[r1 + c1];
+                            rba[x] = pb.rb0[r0 + c0];
+                            rbb[x] = pb.rb0[r0 + c1];
+                            rbc[x] = pb.rb0[r1 + c0];
+                            rbd[x] = pb.rb0[r1 + c1];
+                        }
+                        let v_raa = f32x8::load_t(token, &raa);
+                        let v_rab = f32x8::load_t(token, &rab);
+                        let v_rac = f32x8::load_t(token, &rac);
+                        let v_rad = f32x8::load_t(token, &rad);
+                        let v_rba = f32x8::load_t(token, &rba);
+                        let v_rbb = f32x8::load_t(token, &rbb);
+                        let v_rbc = f32x8::load_t(token, &rbc);
+                        let v_rbd = f32x8::load_t(token, &rbd);
 
-        let er_hv = v_half * (rgx.abs() + rgy.abs());
-        let ed_hv = v_half * (dgx.abs() + dgy.abs());
-        let g_hv = ((ed_hv - er_hv).max(v_zero) / (er_hv + ed_hv + v_004)) * ed_hv.min(v_025);
-        acc.gain_l0_hv_s2 += sum8_f64!(g_hv * g_hv);
+                        // L0 SS_L0, Gain_L0_HV, Act_L0_ActC
+                        let rgx = v_half * ((rb - ra) + (rd - rc));
+                        let rgy = v_half * ((rc - ra) + (rd - rb));
+                        let dgx = v_half * ((db - da) + (dd - dc));
+                        let dgy = v_half * ((dc - da) + (dd - db));
+                        let r2 = rgx * rgx + rgy * rgy;
+                        let d2 = dgx * dgx + dgy * dgy;
+                        let mr = r2.sqrt();
+                        let md = d2.sqrt();
+                        let dx = rgx - dgx;
+                        let dy = rgy - dgy;
+                        let den = r2 + d2 + v_0002;
+                        let em = ((mr - md) * (mr - md)) / den;
+                        let ed = (v_half * (dx * dx + dy * dy) / den).min(v_one);
+                        let wt = mr.max(md) + v_0015;
+                        acc.ss_l0_wm += sum8_f64!(wt * em);
+                        acc.ss_l0_wd += sum8_f64!(wt * ed);
+                        acc.ss_l0_wt += sum8_f64!(wt);
 
-        let wr = mr / (mr + v_012) + v_003;
-        let ea0 = v_raa - v_daa;
-        let eb0 = v_rba - v_dba;
-        let ea1 = v_rab - v_dab;
-        let eb1 = v_rbb - v_dbb;
-        let ea2 = v_rac - v_dac;
-        let eb2 = v_rbc - v_dbc;
-        let ea3 = v_rad - v_dad;
-        let eb3 = v_rbd - v_dbd;
-        let c_err = (ea0 * ea0 + eb0 * eb0)
-            + (ea1 * ea1 + eb1 * eb1)
-            + (ea2 * ea2 + eb2 * eb2)
-            + (ea3 * ea3 + eb3 * eb3);
-        acc.act_l0_c_num += sum8_f64!(wr * c_err);
-        acc.act_l0_c_den += sum8_f64!(v_4 * wr);
+                        let er_hv = v_half * (rgx.abs() + rgy.abs());
+                        let ed_hv = v_half * (dgx.abs() + dgy.abs());
+                        let g_hv = ((ed_hv - er_hv).max(v_zero) / (er_hv + ed_hv + v_004))
+                            * ed_hv.min(v_025);
+                        acc.gain_l0_hv_s2 += sum8_f64!(g_hv * g_hv);
+
+                        let wr = mr / (mr + v_012) + v_003;
+                        let ea0 = v_raa - v_daa;
+                        let eb0 = v_rba - v_dba;
+                        let ea1 = v_rab - v_dab;
+                        let eb1 = v_rbb - v_dbb;
+                        let ea2 = v_rac - v_dac;
+                        let eb2 = v_rbc - v_dbc;
+                        let ea3 = v_rad - v_dad;
+                        let eb3 = v_rbd - v_dbd;
+                        let c_err = (ea0 * ea0 + eb0 * eb0)
+                            + (ea1 * ea1 + eb1 * eb1)
+                            + (ea2 * ea2 + eb2 * eb2)
+                            + (ea3 * ea3 + eb3 * eb3);
+                        acc.act_l0_c_num += sum8_f64!(wr * c_err);
+                        acc.act_l0_c_den += sum8_f64!(v_4 * wr);
+                    }
+                }
+            }
+        }
     }
+    let dy1_l: &[f32; 64] = l1_reuse.map_or(&dy1_l_buf, |u| &u.dy1_l);
+    let dy1_v: &[f32; 64] = l1_reuse.map_or(&dy1_v_buf, |u| &u.dy1_v);
+    let da1_l: &[f32; 64] = l1_reuse.map_or(&da1_l_buf, |u| &u.da1_l);
+    let db1_l: &[f32; 64] = l1_reuse.map_or(&db1_l_buf, |u| &u.db1_l);
 
     // L2 Haar (4x4) for ref + dist (exact association matching existing v2.6/v2.7 pins)
     let mut ry2_l = [0.0f32; 16];
@@ -720,433 +1318,534 @@ fn eval_block16_v26_extra_impl(
     let mut dy2_d = [0.0f32; 16];
     let mut da2_l = [0.0f32; 16];
     let mut db2_l = [0.0f32; 16];
-    for y in 0..4usize {
-        let r0 = (2 * y) * 8;
-        let r1 = r0 + 8;
-        for x in 0..4usize {
-            let c0 = 2 * x;
-            let c1 = c0 + 1;
-            let i = y * 4 + x;
-            let a = ry1_l[r0 + c0];
-            let b = ry1_l[r0 + c1];
-            let c = ry1_l[r1 + c0];
-            let d = ry1_l[r1 + c1];
-            ry2_l[i] = 0.25 * ((a + b) + (c + d));
-            ry2_h[i] = 0.25 * ((a - b) + (c - d));
-            ry2_v[i] = 0.25 * ((a + b) - (c + d));
-            ry2_d[i] = 0.25 * ((a - b) - (c - d));
-            ra2_l[i] =
-                0.25 * ((ra1_l[r0 + c0] + ra1_l[r0 + c1]) + (ra1_l[r1 + c0] + ra1_l[r1 + c1]));
-            rb2_l[i] =
-                0.25 * ((rb1_l[r0 + c0] + rb1_l[r0 + c1]) + (rb1_l[r1 + c0] + rb1_l[r1 + c1]));
+    if need_l2_y || need_l2_c {
+        for y in 0..4usize {
+            let r0 = (2 * y) * 8;
+            let r1 = r0 + 8;
+            for x in 0..4usize {
+                let c0 = 2 * x;
+                let c1 = c0 + 1;
+                let i = y * 4 + x;
+                if need_l2_y {
+                    let a = ry1_l[r0 + c0];
+                    let b = ry1_l[r0 + c1];
+                    let c = ry1_l[r1 + c0];
+                    let d = ry1_l[r1 + c1];
+                    ry2_l[i] = 0.25 * ((a + b) + (c + d));
+                    ry2_h[i] = 0.25 * ((a - b) + (c - d));
+                    ry2_v[i] = 0.25 * ((a + b) - (c + d));
+                    ry2_d[i] = 0.25 * ((a - b) - (c - d));
 
-            let a = dy1_l[r0 + c0];
-            let b = dy1_l[r0 + c1];
-            let c = dy1_l[r1 + c0];
-            let d = dy1_l[r1 + c1];
-            dy2_l[i] = 0.25 * ((a + b) + (c + d));
-            dy2_h[i] = 0.25 * ((a - b) + (c - d));
-            dy2_v[i] = 0.25 * ((a + b) - (c + d));
-            dy2_d[i] = 0.25 * ((a - b) - (c - d));
-            da2_l[i] =
-                0.25 * ((da1_l[r0 + c0] + da1_l[r0 + c1]) + (da1_l[r1 + c0] + da1_l[r1 + c1]));
-            db2_l[i] =
-                0.25 * ((db1_l[r0 + c0] + db1_l[r0 + c1]) + (db1_l[r1 + c0] + db1_l[r1 + c1]));
-        }
-    }
-
-    // 1b. SIMD 4-neighbor Laplacian HF Gain (14x14 interior: x = 1..9 and x = 9..15)
-    for y in 1..15usize {
-        let rm = (y - 1) * 16;
-        let r0 = y * 16;
-        let rp = (y + 1) * 16;
-        // First 8 interior pixels: x = 1..9
-        let rc0 = f32x8::load_t(token, pb.ry0[r0 + 1..r0 + 9].try_into().unwrap());
-        let ru0 = f32x8::load_t(token, pb.ry0[rm + 1..rm + 9].try_into().unwrap());
-        let rd0 = f32x8::load_t(token, pb.ry0[rp + 1..rp + 9].try_into().unwrap());
-        let rl0 = f32x8::load_t(token, pb.ry0[r0..r0 + 8].try_into().unwrap());
-        let rr0 = f32x8::load_t(token, pb.ry0[r0 + 2..r0 + 10].try_into().unwrap());
-        let lr0 = (rc0 - v_025 * (ru0 + rd0 + rl0 + rr0)).abs();
-
-        let dc0 = f32x8::load_t(token, dy0[r0 + 1..r0 + 9].try_into().unwrap());
-        let du0 = f32x8::load_t(token, dy0[rm + 1..rm + 9].try_into().unwrap());
-        let dd0 = f32x8::load_t(token, dy0[rp + 1..rp + 9].try_into().unwrap());
-        let dl0 = f32x8::load_t(token, dy0[r0..r0 + 8].try_into().unwrap());
-        let dr0 = f32x8::load_t(token, dy0[r0 + 2..r0 + 10].try_into().unwrap());
-        let ld0 = (dc0 - v_025 * (du0 + dd0 + dl0 + dr0)).abs();
-
-        let gl0 = ((ld0 - lr0).max(v_zero) / (lr0 + ld0 + v_004)) * ld0.min(v_025);
-        acc.gain_l0_d_s2 += sum8_f64!(gl0 * gl0);
-
-        // Last 6 interior pixels: x = 9..15 (loaded at x = 7..15; lanes 2..8 summed, skipping 0..2)
-        let rc1 = f32x8::load_t(token, pb.ry0[r0 + 7..r0 + 15].try_into().unwrap());
-        let ru1 = f32x8::load_t(token, pb.ry0[rm + 7..rm + 15].try_into().unwrap());
-        let rd1 = f32x8::load_t(token, pb.ry0[rp + 7..rp + 15].try_into().unwrap());
-        let rl1 = f32x8::load_t(token, pb.ry0[r0 + 6..r0 + 14].try_into().unwrap());
-        let rr1 = f32x8::load_t(token, pb.ry0[r0 + 8..r0 + 16].try_into().unwrap());
-        let lr1 = (rc1 - v_025 * (ru1 + rd1 + rl1 + rr1)).abs();
-
-        let dc1 = f32x8::load_t(token, dy0[r0 + 7..r0 + 15].try_into().unwrap());
-        let du1 = f32x8::load_t(token, dy0[rm + 7..rm + 15].try_into().unwrap());
-        let dd1 = f32x8::load_t(token, dy0[rp + 7..rp + 15].try_into().unwrap());
-        let dl1 = f32x8::load_t(token, dy0[r0 + 6..r0 + 14].try_into().unwrap());
-        let dr1 = f32x8::load_t(token, dy0[r0 + 8..r0 + 16].try_into().unwrap());
-        let ld1 = (dc1 - v_025 * (du1 + dd1 + dl1 + dr1)).abs();
-
-        let gl1 = ((ld1 - lr1).max(v_zero) / (lr1 + ld1 + v_004)) * ld1.min(v_025);
-        let gl1_a = (gl1 * gl1).to_array();
-        acc.gain_l0_d_s2 += gl1_a[2] as f64
-            + gl1_a[3] as f64
-            + gl1_a[4] as f64
-            + gl1_a[5] as f64
-            + gl1_a[6] as f64
-            + gl1_a[7] as f64;
-    }
-
-    // 2. SIMD L0 MadLo on 16 non-overlapping 4x4 sub-tiles (2 batches of 8 tiles simultaneously!)
-    let v_inv16 = f32x8::splat_t(token, 1.0 / 16.0);
-    let v_eps = f32x8::splat_t(token, MAD_LO_EPS);
-    let v_n4 = f32x8::splat_t(token, -4.0);
-    let v_10 = f32x8::splat_t(token, 10.0);
-    let v_002 = f32x8::splat_t(token, 0.02);
-    let v_005 = f32x8::splat_t(token, 0.05);
-    for batch in 0..2usize {
-        let mut rt_v = [v_zero; 16];
-        let mut dt_v = [v_zero; 16];
-        let mut mr = v_zero;
-        let mut md = v_zero;
-        for ly in 0..4usize {
-            for lx in 0..4usize {
-                let k = ly * 4 + lx;
-                let mut ra_k = [0.0f32; 8];
-                let mut da_k = [0.0f32; 8];
-                for lane in 0..8usize {
-                    let ti = batch * 8 + lane;
-                    let ty = ti >> 2;
-                    let tx = ti & 3;
-                    let idx = (ty * 4 + ly) * 16 + tx * 4 + lx;
-                    ra_k[lane] = pb.ry0[idx];
-                    da_k[lane] = dy0[idx];
+                    let a = dy1_l[r0 + c0];
+                    let b = dy1_l[r0 + c1];
+                    let c = dy1_l[r1 + c0];
+                    let d = dy1_l[r1 + c1];
+                    dy2_l[i] = 0.25 * ((a + b) + (c + d));
+                    dy2_h[i] = 0.25 * ((a - b) + (c - d));
+                    dy2_v[i] = 0.25 * ((a + b) - (c + d));
+                    dy2_d[i] = 0.25 * ((a - b) - (c - d));
                 }
-                let rv = f32x8::load_t(token, &ra_k);
-                let dv = f32x8::load_t(token, &da_k);
-                rt_v[k] = rv;
-                dt_v[k] = dv;
-                mr += rv;
-                md += dv;
+                if need_l2_c {
+                    ra2_l[i] = 0.25
+                        * ((ra1_l[r0 + c0] + ra1_l[r0 + c1]) + (ra1_l[r1 + c0] + ra1_l[r1 + c1]));
+                    rb2_l[i] = 0.25
+                        * ((rb1_l[r0 + c0] + rb1_l[r0 + c1]) + (rb1_l[r1 + c0] + rb1_l[r1 + c1]));
+                    da2_l[i] = 0.25
+                        * ((da1_l[r0 + c0] + da1_l[r0 + c1]) + (da1_l[r1 + c0] + da1_l[r1 + c1]));
+                    db2_l[i] = 0.25
+                        * ((db1_l[r0 + c0] + db1_l[r0 + c1]) + (db1_l[r1 + c0] + db1_l[r1 + c1]));
+                }
             }
         }
-        mr *= v_inv16;
-        md *= v_inv16;
-        let mut vr = v_zero;
-        let mut vd = v_zero;
-        let mut m3r = v_zero;
-        let mut m3d = v_zero;
-        let mut m4r = v_zero;
-        let mut m4d = v_zero;
-        for k in 0..16usize {
-            let dr = rt_v[k] - mr;
-            let dd = dt_v[k] - md;
-            let dr2 = dr * dr;
-            let dd2 = dd * dd;
-            vr += dr2;
-            vd += dd2;
-            m3r += dr2 * dr;
-            m3d += dd2 * dd;
-            m4r += dr2 * dr2;
-            m4d += dd2 * dd2;
+    }
+
+    // 1b. SIMD 4-neighbor Laplacian HF Gain (14x14 interior: ONE f32x16 per row!)
+    if plan.v26_l0_lap {
+        for y in 1..15usize {
+            let rm = (y - 1) * 16;
+            let r0 = y * 16;
+            let rp = (y + 1) * 16;
+            let rc = f32x16::load_t(token, pb.ry0[r0 + 1..r0 + 17].try_into().unwrap());
+            let ru = f32x16::load_t(token, pb.ry0[rm + 1..rm + 17].try_into().unwrap());
+            let rl = f32x16::load_t(token, pb.ry0[r0..r0 + 16].try_into().unwrap());
+            let rr = f32x16::load_t(token, pb.ry0[r0 + 2..r0 + 18].try_into().unwrap());
+            let dc = f32x16::load_t(token, dy0[r0 + 1..r0 + 17].try_into().unwrap());
+            let du = f32x16::load_t(token, dy0[rm + 1..rm + 17].try_into().unwrap());
+            let dl = f32x16::load_t(token, dy0[r0..r0 + 16].try_into().unwrap());
+            let dr = f32x16::load_t(token, dy0[r0 + 2..r0 + 18].try_into().unwrap());
+            let (rd, dd) = if y < 14 {
+                (
+                    f32x16::load_t(token, pb.ry0[rp + 1..rp + 17].try_into().unwrap()),
+                    f32x16::load_t(token, dy0[rp + 1..rp + 17].try_into().unwrap()),
+                )
+            } else {
+                let mut ra = [0.0f32; 16];
+                let mut da = [0.0f32; 16];
+                ra[0..15].copy_from_slice(&pb.ry0[rp + 1..rp + 16]);
+                da[0..15].copy_from_slice(&dy0[rp + 1..rp + 16]);
+                (f32x16::load_t(token, &ra), f32x16::load_t(token, &da))
+            };
+            let lr = (rc - v16_025 * (ru + rd + rl + rr)).abs();
+            let ld = (dc - v16_025 * (du + dd + dl + dr)).abs();
+            let gl = ((ld - lr).max(v16_zero) / (lr + ld + v16_004)) * ld.min(v16_025);
+            let a = (gl * gl).to_array();
+            acc.gain_l0_d_s2 += a[0] as f64
+                + a[1] as f64
+                + a[2] as f64
+                + a[3] as f64
+                + a[4] as f64
+                + a[5] as f64
+                + a[6] as f64
+                + a[7] as f64;
+            acc.gain_l0_d_s2 += a[8] as f64
+                + a[9] as f64
+                + a[10] as f64
+                + a[11] as f64
+                + a[12] as f64
+                + a[13] as f64;
         }
-        vr *= v_inv16;
-        vd *= v_inv16;
-        m3r *= v_inv16;
-        m3d *= v_inv16;
-        m4r *= v_inv16;
-        m4d *= v_inv16;
-
-        let vre = vr + v_eps;
-        let vde = vd + v_eps;
-        let sig_r = vre.sqrt();
-        let sig_d = vde.sqrt();
-        let d_sig = (sig_r - sig_d).abs();
-        let sk_r = (m3r / (sig_r * sig_r * sig_r)).max(v_n4).min(v_4);
-        let sk_d = (m3d / (sig_d * sig_d * sig_d)).max(v_n4).min(v_4);
-        let ku_r = (m4r / (vre * vre)).max(v_zero).min(v_10);
-        let ku_d = (m4d / (vde * vde)).max(v_zero).min(v_10);
-        let smax = sig_r.max(sig_d);
-        let sal = (smax / (smax + v_002)).min(v_one);
-        let cb = d_sig + (sk_r - sk_d).abs() * sal * v_005 + (ku_r - ku_d).abs() * sal * v_002;
-        let cb2 = cb * cb;
-        acc.mad_l0_dsig2 += sum8_f64!(d_sig * d_sig);
-        acc.mad_l0_comb4 += sum8_f64!(cb2 * cb2);
     }
 
-    // 3. SIMD L1 (8x8): ChSatLoss_L1, Gain_L1_D/HV, Act_L1_ActC, Fsim_L1_gmPcw/dirPcw, SoftPeak_L1_Y
-    let v_pc_tau = f32x8::splat_t(token, 0.0025);
-    let v_pc_eps = f32x8::splat_t(token, 1e-4);
-    let v_095 = f32x8::splat_t(token, 0.95);
-    let v_inv3 = f32x8::splat_t(token, 1.0 / 3.0);
-    let v_inv008 = f32x8::splat_t(token, 1.0 / 0.08);
-    for y in 0..8usize {
-        let base = y * 8;
-        let ty = y >> 2;
-        let y2 = y >> 1;
-        let g0 = pb.rg1[ty * 2].1.0;
-        let g1 = pb.rg1[ty * 2 + 1].1.0;
-        let rg1_d = f32x8::from_array_t(token, [g0, g0, g0, g0, g1, g1, g1, g1]);
+    // 2. SIMD L0 MadLo on ALL 16 non-overlapping 4x4 sub-tiles simultaneously in ONE f32x16 pass!
+    if plan.v26_l0_madlo {
+        #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+        let done_v4 = if let Some(v4) = archmage::X64V4Token::summon() {
+            let (ds, cb4) = madlo_l0_16tiles_v4(v4, &pb.ry0, dy0);
+            acc.mad_l0_dsig2 += ds;
+            acc.mad_l0_comb4 += cb4;
+            true
+        } else {
+            false
+        };
+        #[cfg(not(all(target_arch = "x86_64", feature = "avx512")))]
+        let done_v4 = false;
+        if !done_v4 {
+            let v_inv16 = f32x16::splat_t(token, 1.0 / 16.0);
+            let v_eps = f32x16::splat_t(token, MAD_LO_EPS);
+            let v_n4 = f32x16::splat_t(token, -4.0);
+            let v_10 = f32x16::splat_t(token, 10.0);
+            let v_002 = f32x16::splat_t(token, 0.02);
+            let mut rt_v = [v16_zero; 16];
+            let mut dt_v = [v16_zero; 16];
+            let mut mr = v16_zero;
+            let mut md = v16_zero;
+            for ly in 0..4usize {
+                for lx in 0..4usize {
+                    let k = ly * 4 + lx;
+                    let mut ra_k = [0.0f32; 16];
+                    let mut da_k = [0.0f32; 16];
+                    for lane in 0..16usize {
+                        let ty = lane >> 2;
+                        let tx = lane & 3;
+                        let idx = (ty * 4 + ly) * 16 + tx * 4 + lx;
+                        ra_k[lane] = pb.ry0[idx];
+                        da_k[lane] = dy0[idx];
+                    }
+                    let rv = f32x16::load_t(token, &ra_k);
+                    let dv = f32x16::load_t(token, &da_k);
+                    rt_v[k] = rv;
+                    dt_v[k] = dv;
+                    mr += rv;
+                    md += dv;
+                }
+            }
+            mr *= v_inv16;
+            md *= v_inv16;
+            let mut vr = v16_zero;
+            let mut vd = v16_zero;
+            let mut m3r = v16_zero;
+            let mut m3d = v16_zero;
+            let mut m4r = v16_zero;
+            let mut m4d = v16_zero;
+            for k in 0..16usize {
+                let dr = rt_v[k] - mr;
+                let dd = dt_v[k] - md;
+                let dr2 = dr * dr;
+                let dd2 = dd * dd;
+                vr += dr2;
+                vd += dd2;
+                m3r += dr2 * dr;
+                m3d += dd2 * dd;
+                m4r += dr2 * dr2;
+                m4d += dd2 * dd2;
+            }
+            vr *= v_inv16;
+            vd *= v_inv16;
+            m3r *= v_inv16;
+            m3d *= v_inv16;
+            m4r *= v_inv16;
+            m4d *= v_inv16;
 
-        let ra = f32x8::load_t(token, ra1_l[base..base + 8].try_into().unwrap());
-        let rb = f32x8::load_t(token, rb1_l[base..base + 8].try_into().unwrap());
-        let da = f32x8::load_t(token, da1_l[base..base + 8].try_into().unwrap());
-        let db = f32x8::load_t(token, db1_l[base..base + 8].try_into().unwrap());
-
-        let sr = (ra * ra + rb * rb).sqrt();
-        let sd = (da * da + db * db).sqrt();
-        let sloss = (sr - sd).max(v_zero) / (sr + v_004);
-        let w_sat = sr / (sr + v_004);
-        acc.ch_satloss_l1_s2 += sum8_f64!(w_sat * sloss * sloss);
-
-        let rh = f32x8::load_t(token, ry1_h[base..base + 8].try_into().unwrap());
-        let rv = f32x8::load_t(token, ry1_v[base..base + 8].try_into().unwrap());
-        let rd = f32x8::load_t(token, ry1_d[base..base + 8].try_into().unwrap());
-        let dh = f32x8::load_t(token, dy1_h[base..base + 8].try_into().unwrap());
-        let dv = f32x8::load_t(token, dy1_v[base..base + 8].try_into().unwrap());
-        let dd = f32x8::load_t(token, dy1_d[base..base + 8].try_into().unwrap());
-
-        let arh = rh.abs();
-        let arv = rv.abs();
-        let ard = rd.abs();
-        let adh = dh.abs();
-        let adv = dv.abs();
-        let add = dd.abs();
-
-        let g_d = ((add - ard).max(v_zero) / (ard + add + v_004)) * add.min(v_025);
-        acc.gain_l1_d_s2 += sum8_f64!(g_d * g_d);
-
-        let er_hv = v_half * (arh + arv);
-        let ed_hv = v_half * (adh + adv);
-        let g_hv = ((ed_hv - er_hv).max(v_zero) / (er_hv + ed_hv + v_004)) * ed_hv.min(v_025);
-        acc.gain_l1_hv_s2 += sum8_f64!(g_hv * g_hv);
-
-        let er_act = arh + arv + ard;
-        let wr = er_act / (er_act + v_012) + v_003;
-        let ea = ra - da;
-        let eb = rb - db;
-        acc.act_l1_c_num += sum8_f64!(wr * (ea * ea + eb * eb));
-        acc.act_l1_c_den += sum8_f64!(wr);
-
-        let b2 = y2 * 4;
-        let rh2 = f32x8::from_array_t(
-            token,
-            [
-                ry2_h[b2],
-                ry2_h[b2],
-                ry2_h[b2 + 1],
-                ry2_h[b2 + 1],
-                ry2_h[b2 + 2],
-                ry2_h[b2 + 2],
-                ry2_h[b2 + 3],
-                ry2_h[b2 + 3],
-            ],
-        );
-        let rv2 = f32x8::from_array_t(
-            token,
-            [
-                ry2_v[b2],
-                ry2_v[b2],
-                ry2_v[b2 + 1],
-                ry2_v[b2 + 1],
-                ry2_v[b2 + 2],
-                ry2_v[b2 + 2],
-                ry2_v[b2 + 3],
-                ry2_v[b2 + 3],
-            ],
-        );
-        let dh2 = f32x8::from_array_t(
-            token,
-            [
-                dy2_h[b2],
-                dy2_h[b2],
-                dy2_h[b2 + 1],
-                dy2_h[b2 + 1],
-                dy2_h[b2 + 2],
-                dy2_h[b2 + 2],
-                dy2_h[b2 + 3],
-                dy2_h[b2 + 3],
-            ],
-        );
-        let dv2 = f32x8::from_array_t(
-            token,
-            [
-                dy2_v[b2],
-                dy2_v[b2],
-                dy2_v[b2 + 1],
-                dy2_v[b2 + 1],
-                dy2_v[b2 + 2],
-                dy2_v[b2 + 2],
-                dy2_v[b2 + 3],
-                dy2_v[b2 + 3],
-            ],
-        );
-
-        let rch_x = rh + rh2;
-        let rch_y = rv + rv2;
-        let r_coh = (rch_x * rch_x + rch_y * rch_y).sqrt();
-        let rtx = arh + rh2.abs();
-        let rty = arv + rv2.abs();
-        let r_tot = (rtx * rtx + rty * rty).sqrt();
-        let rpc = ((r_coh - v_pc_tau).max(v_zero) / (r_tot + v_pc_eps)).min(v_one);
-
-        let dch_x = dh + dh2;
-        let dch_y = dv + dv2;
-        let d_coh = (dch_x * dch_x + dch_y * dch_y).sqrt();
-        let dtx = adh + dh2.abs();
-        let dty = adv + dv2.abs();
-        let d_tot = (dtx * dtx + dty * dty).sqrt();
-        let dpc = ((d_coh - v_pc_tau).max(v_zero) / (d_tot + v_pc_eps)).min(v_one);
-
-        let r2 = rh * rh + rv * rv;
-        let d2 = dh * dh + dv * dv;
-        let mr = r2.sqrt();
-        let md = d2.sqrt();
-        let den_g = r2 + d2 + v_0002;
-        let fg_m = (((mr - md) * (mr - md)) / den_g).max(v_zero).min(v_one);
-        let dgh = rh - dh;
-        let dgv = rv - dv;
-        let fg_dir = (v_half * (dgh * dgh + dgv * dgv) / den_g)
-            .max(v_zero)
-            .min(v_one);
-        let w_pc = v_005 + v_095 * rpc.max(dpc);
-        acc.fsim_l1_gm_num += sum8_f64!(fg_m * w_pc);
-        acc.fsim_l1_dir_num += sum8_f64!(fg_dir * w_pc);
-        acc.fsim_l1_den += sum8_f64!(w_pc);
-
-        let e_y = rg1_d * (dgh.abs() + dgv.abs() + (rd - dd).abs()) * v_inv3;
-        let ly = (e_y * v_inv008).log1p::<V26_LOG1P>();
-        let ly2 = ly * ly;
-        acc.softpeak_l1_y_s6 += sum8_f64!(ly2 * ly2 * ly2);
-    }
-
-    // 4. L2 (4x4 block): ONE 6-lane SIMD Green-16 sort for Swd_L2 (Y, A, B) + 2x f32x8 for L2 features
-    let dg2 = tile_coact_gains_simd(&dy2_h, &dy2_v, &dy2_d, &dy2_l);
-    let rg2_d = pb.rg2.1.0 as f64;
-    let rg2_c = pb.rg2.1.1 as f64;
-    let sym_g2_d = rg2_d.min(dg2.1.0 as f64);
-
-    let mut swd_v = [v_zero; 16];
-    for i in 0..16usize {
-        swd_v[i] = f32x8::from_array_t(
-            token,
-            [
-                ry2_l[i], dy2_l[i], ra2_l[i], da2_l[i], rb2_l[i], db2_l[i], 0.0, 0.0,
-            ],
-        );
-    }
-    sort16_x8!(swd_v);
-    let mut s_cols = [[0.0f64; 6]; 16];
-    let mut means = [0.0f64; 6];
-    let mut wy2 = 0.0f64;
-    for i in 0..16usize {
-        let a = swd_v[i].to_array();
-        for c in 0..6usize {
-            let v = a[c] as f64;
-            s_cols[i][c] = v;
-            means[c] += v;
+            let vre = vr + v_eps;
+            let vde = vd + v_eps;
+            let sig_r = vre.sqrt();
+            let sig_d = vde.sqrt();
+            let d_sig = (sig_r - sig_d).abs();
+            let sk_r = (m3r / (sig_r * sig_r * sig_r)).max(v_n4).min(v16_4);
+            let sk_d = (m3d / (sig_d * sig_d * sig_d)).max(v_n4).min(v16_4);
+            let ku_r = (m4r / (vre * vre)).max(v16_zero).min(v_10);
+            let ku_d = (m4d / (vde * vde)).max(v16_zero).min(v_10);
+            let smax = sig_r.max(sig_d);
+            let sal = (smax / (smax + v_002)).min(v16_one);
+            let cb =
+                d_sig + (sk_r - sk_d).abs() * sal * v16_005 + (ku_r - ku_d).abs() * sal * v_002;
+            let cb2 = cb * cb;
+            add_sum16_f64!(acc.mad_l0_dsig2, d_sig * d_sig);
+            add_sum16_f64!(acc.mad_l0_comb4, cb2 * cb2);
         }
-        wy2 += (s_cols[i][0] - s_cols[i][1]).abs();
     }
-    for m in &mut means {
-        *m *= 1.0 / 16.0;
+
+    // 3. SIMD L1 (8x8 in 4x f32x16 pairs of rows): ChSatLoss_L1, Gain_L1_D/HV, Act_L1_ActC, Fsim_L1, SoftPeak_L1_Y
+    if plan.v26_l1_sat || plan.v26_l1_gain_act || plan.v26_l1_fsim || plan.v26_l1_softpeak {
+        let v_pc_tau = f32x16::splat_t(token, 0.0025);
+        let v_pc_eps = f32x16::splat_t(token, 1e-4);
+        let v_095 = f32x16::splat_t(token, 0.95);
+        let v_inv3 = f32x16::splat_t(token, 1.0 / 3.0);
+        let v_inv008 = f32x16::splat_t(token, 1.0 / 0.08);
+        for pair in 0..4usize {
+            let base = pair * 16;
+            let ty = pair >> 1;
+            let y2 = pair;
+
+            let (ra, rb, da, db) = if plan.v26_l1_sat || plan.v26_l1_gain_act {
+                (
+                    f32x16::load_t(token, ra1_l[base..base + 16].try_into().unwrap()),
+                    f32x16::load_t(token, rb1_l[base..base + 16].try_into().unwrap()),
+                    f32x16::load_t(token, da1_l[base..base + 16].try_into().unwrap()),
+                    f32x16::load_t(token, db1_l[base..base + 16].try_into().unwrap()),
+                )
+            } else {
+                (v16_zero, v16_zero, v16_zero, v16_zero)
+            };
+
+            if plan.v26_l1_sat {
+                let sr = (ra * ra + rb * rb).sqrt();
+                let sd = (da * da + db * db).sqrt();
+                let sloss = (sr - sd).max(v16_zero) / (sr + v16_004);
+                let w_sat = sr / (sr + v16_004);
+                add_sum16_f64!(acc.ch_satloss_l1_s2, w_sat * sloss * sloss);
+            }
+
+            if plan.v26_l1_gain_act || plan.v26_l1_fsim || plan.v26_l1_softpeak {
+                let rh = f32x16::load_t(token, ry1_h[base..base + 16].try_into().unwrap());
+                let rv = f32x16::load_t(token, ry1_v[base..base + 16].try_into().unwrap());
+                let dh = f32x16::load_t(token, dy1_h[base..base + 16].try_into().unwrap());
+                let dv = f32x16::load_t(token, dy1_v[base..base + 16].try_into().unwrap());
+                let arh = rh.abs();
+                let arv = rv.abs();
+                let adh = dh.abs();
+                let adv = dv.abs();
+
+                if plan.v26_l1_gain_act {
+                    let rd = f32x16::load_t(token, ry1_d[base..base + 16].try_into().unwrap());
+                    let dd = f32x16::load_t(token, dy1_d[base..base + 16].try_into().unwrap());
+                    let ard = rd.abs();
+                    let add = dd.abs();
+
+                    let g_d =
+                        ((add - ard).max(v16_zero) / (ard + add + v16_004)) * add.min(v16_025);
+                    add_sum16_f64!(acc.gain_l1_d_s2, g_d * g_d);
+
+                    let er_hv = v16_half * (arh + arv);
+                    let ed_hv = v16_half * (adh + adv);
+                    let g_hv = ((ed_hv - er_hv).max(v16_zero) / (er_hv + ed_hv + v16_004))
+                        * ed_hv.min(v16_025);
+                    add_sum16_f64!(acc.gain_l1_hv_s2, g_hv * g_hv);
+
+                    let er_act = arh + arv + ard;
+                    let wr = er_act / (er_act + v16_012) + v16_003;
+                    let ea = ra - da;
+                    let eb = rb - db;
+                    add_sum16_f64!(acc.act_l1_c_num, wr * (ea * ea + eb * eb));
+                    add_sum16_f64!(acc.act_l1_c_den, wr);
+                }
+
+                let dgh = rh - dh;
+                let dgv = rv - dv;
+
+                if plan.v26_l1_fsim {
+                    let b2 = y2 * 4;
+                    let rh2 = f32x16::from_array_t(
+                        token,
+                        [
+                            ry2_h[b2],
+                            ry2_h[b2],
+                            ry2_h[b2 + 1],
+                            ry2_h[b2 + 1],
+                            ry2_h[b2 + 2],
+                            ry2_h[b2 + 2],
+                            ry2_h[b2 + 3],
+                            ry2_h[b2 + 3],
+                            ry2_h[b2],
+                            ry2_h[b2],
+                            ry2_h[b2 + 1],
+                            ry2_h[b2 + 1],
+                            ry2_h[b2 + 2],
+                            ry2_h[b2 + 2],
+                            ry2_h[b2 + 3],
+                            ry2_h[b2 + 3],
+                        ],
+                    );
+                    let rv2 = f32x16::from_array_t(
+                        token,
+                        [
+                            ry2_v[b2],
+                            ry2_v[b2],
+                            ry2_v[b2 + 1],
+                            ry2_v[b2 + 1],
+                            ry2_v[b2 + 2],
+                            ry2_v[b2 + 2],
+                            ry2_v[b2 + 3],
+                            ry2_v[b2 + 3],
+                            ry2_v[b2],
+                            ry2_v[b2],
+                            ry2_v[b2 + 1],
+                            ry2_v[b2 + 1],
+                            ry2_v[b2 + 2],
+                            ry2_v[b2 + 2],
+                            ry2_v[b2 + 3],
+                            ry2_v[b2 + 3],
+                        ],
+                    );
+                    let dh2 = f32x16::from_array_t(
+                        token,
+                        [
+                            dy2_h[b2],
+                            dy2_h[b2],
+                            dy2_h[b2 + 1],
+                            dy2_h[b2 + 1],
+                            dy2_h[b2 + 2],
+                            dy2_h[b2 + 2],
+                            dy2_h[b2 + 3],
+                            dy2_h[b2 + 3],
+                            dy2_h[b2],
+                            dy2_h[b2],
+                            dy2_h[b2 + 1],
+                            dy2_h[b2 + 1],
+                            dy2_h[b2 + 2],
+                            dy2_h[b2 + 2],
+                            dy2_h[b2 + 3],
+                            dy2_h[b2 + 3],
+                        ],
+                    );
+                    let dv2 = f32x16::from_array_t(
+                        token,
+                        [
+                            dy2_v[b2],
+                            dy2_v[b2],
+                            dy2_v[b2 + 1],
+                            dy2_v[b2 + 1],
+                            dy2_v[b2 + 2],
+                            dy2_v[b2 + 2],
+                            dy2_v[b2 + 3],
+                            dy2_v[b2 + 3],
+                            dy2_v[b2],
+                            dy2_v[b2],
+                            dy2_v[b2 + 1],
+                            dy2_v[b2 + 1],
+                            dy2_v[b2 + 2],
+                            dy2_v[b2 + 2],
+                            dy2_v[b2 + 3],
+                            dy2_v[b2 + 3],
+                        ],
+                    );
+
+                    let rch_x = rh + rh2;
+                    let rch_y = rv + rv2;
+                    let r_coh = (rch_x * rch_x + rch_y * rch_y).sqrt();
+                    let rtx = arh + rh2.abs();
+                    let rty = arv + rv2.abs();
+                    let r_tot = (rtx * rtx + rty * rty).sqrt();
+                    let rpc = ((r_coh - v_pc_tau).max(v16_zero) / (r_tot + v_pc_eps)).min(v16_one);
+
+                    let dch_x = dh + dh2;
+                    let dch_y = dv + dv2;
+                    let d_coh = (dch_x * dch_x + dch_y * dch_y).sqrt();
+                    let dtx = adh + dh2.abs();
+                    let dty = adv + dv2.abs();
+                    let d_tot = (dtx * dtx + dty * dty).sqrt();
+                    let dpc = ((d_coh - v_pc_tau).max(v16_zero) / (d_tot + v_pc_eps)).min(v16_one);
+
+                    let r2 = rh * rh + rv * rv;
+                    let d2 = dh * dh + dv * dv;
+                    let mr = r2.sqrt();
+                    let md = d2.sqrt();
+                    let den_g = r2 + d2 + v16_0002;
+                    let fg_m = (((mr - md) * (mr - md)) / den_g).max(v16_zero).min(v16_one);
+                    let fg_dir = (v16_half * (dgh * dgh + dgv * dgv) / den_g)
+                        .max(v16_zero)
+                        .min(v16_one);
+                    let w_pc = v16_005 + v_095 * rpc.max(dpc);
+                    add_sum16_f64!(acc.fsim_l1_gm_num, fg_m * w_pc);
+                    add_sum16_f64!(acc.fsim_l1_dir_num, fg_dir * w_pc);
+                    add_sum16_f64!(acc.fsim_l1_den, w_pc);
+                }
+
+                if plan.v26_l1_softpeak {
+                    let g0 = pb.rg1[ty * 2].1.0;
+                    let g1 = pb.rg1[ty * 2 + 1].1.0;
+                    let rg1_d = f32x16::from_array_t(
+                        token,
+                        [
+                            g0, g0, g0, g0, g1, g1, g1, g1, g0, g0, g0, g0, g1, g1, g1, g1,
+                        ],
+                    );
+                    let rd = f32x16::load_t(token, ry1_d[base..base + 16].try_into().unwrap());
+                    let dd = f32x16::load_t(token, dy1_d[base..base + 16].try_into().unwrap());
+                    let e_y = rg1_d * (dgh.abs() + dgv.abs() + (rd - dd).abs()) * v_inv3;
+                    let ly = (e_y * v_inv008).log1p::<V26_LOG1P>();
+                    let ly2 = ly * ly;
+                    add_sum16_f64!(acc.softpeak_l1_y_s6, ly2 * ly2 * ly2);
+                }
+            }
+        }
     }
-    let (mut sy2, mut sa2, mut sb2) = (0.0f64, 0.0f64, 0.0f64);
-    for row in &s_cols {
-        sy2 += ((row[0] - means[0]) - (row[1] - means[1])).abs();
-        sa2 += ((row[2] - means[2]) - (row[3] - means[3])).abs();
-        sb2 += ((row[4] - means[4]) - (row[5] - means[5])).abs();
+
+    // 4. L2 (4x4 block): ONE 6-lane SIMD Green-16 sort for Swd_L2 (Y, A, B) + 1x f32x16 for L2 features
+    if plan.v26_l2_swd {
+        let rg2_c = pb.rg2.1.1 as f64;
+        let mut swd_v = [v_zero; 16];
+        for i in 0..16usize {
+            swd_v[i] = f32x8::from_array_t(
+                token,
+                [
+                    ry2_l[i], dy2_l[i], ra2_l[i], da2_l[i], rb2_l[i], db2_l[i], 0.0, 0.0,
+                ],
+            );
+        }
+        sort16_x8!(swd_v);
+        let mut s_cols = [[0.0f64; 6]; 16];
+        let mut means = [0.0f64; 6];
+        let mut wy2 = 0.0f64;
+        for i in 0..16usize {
+            let a = swd_v[i].to_array();
+            for c in 0..6usize {
+                let v = a[c] as f64;
+                s_cols[i][c] = v;
+                means[c] += v;
+            }
+            wy2 += (s_cols[i][0] - s_cols[i][1]).abs();
+        }
+        for m in &mut means {
+            *m *= 1.0 / 16.0;
+        }
+        let (mut sy2, mut sa2, mut sb2) = (0.0f64, 0.0f64, 0.0f64);
+        for row in &s_cols {
+            sy2 += ((row[0] - means[0]) - (row[1] - means[1])).abs();
+            sa2 += ((row[2] - means[2]) - (row[3] - means[3])).abs();
+            sb2 += ((row[4] - means[4]) - (row[5] - means[5])).abs();
+        }
+        wy2 *= 1.0 / 16.0;
+        sy2 *= 1.0 / 16.0;
+        sa2 *= 1.0 / 16.0;
+        sb2 *= 1.0 / 16.0;
+
+        acc.swd_y_l2_w1_2 += wy2 * wy2;
+        let sy2_2 = sy2 * sy2;
+        acc.swd_y_l2_shp4 += sy2_2 * sy2_2;
+        let msa2 = sa2 * rg2_c;
+        let msa2_2 = msa2 * msa2;
+        acc.swd_a_l2_shpm4 += msa2_2 * msa2_2;
+        let msb2 = sb2 * rg2_c;
+        let msb2_2 = msb2 * msb2;
+        acc.swd_b_l2_shpm4 += msb2_2 * msb2_2;
     }
-    wy2 *= 1.0 / 16.0;
-    sy2 *= 1.0 / 16.0;
-    sa2 *= 1.0 / 16.0;
-    sb2 *= 1.0 / 16.0;
 
-    acc.swd_y_l2_w1_2 = wy2 * wy2;
-    let sy2_2 = sy2 * sy2;
-    acc.swd_y_l2_shp4 = sy2_2 * sy2_2;
-    let msa2 = sa2 * rg2_c;
-    let msa2_2 = msa2 * msa2;
-    acc.swd_a_l2_shpm4 = msa2_2 * msa2_2;
-    let msb2 = sb2 * rg2_c;
-    let msb2_2 = msb2 * msb2;
-    acc.swd_b_l2_shpm4 = msb2_2 * msb2_2;
+    if plan.v26_l2_sat_hue || plan.v26_l2_gain || plan.v26_l2_coref || plan.v26_l2_softpeak {
+        let sym_g2_d = if plan.v26_l2_gain {
+            let dg2 = tile_coact_gains_simd(&dy2_h, &dy2_v, &dy2_d, &dy2_l);
+            (pb.rg2.1.0 as f64).min(dg2.1.0 as f64)
+        } else {
+            0.0
+        };
+        let v_1e6 = f32x16::splat_t(token, 1e-6);
+        let v_030 = f32x16::splat_t(token, 0.30);
+        let v_sym_g2_d = f32x16::splat_t(token, sym_g2_d as f32);
+        let v_rg2_d = f32x16::splat_t(token, pb.rg2.1.0);
+        let v_rg2_c = f32x16::splat_t(token, pb.rg2.1.1);
+        let v_inv3 = f32x16::splat_t(token, 1.0 / 3.0);
+        let v_inv008 = f32x16::splat_t(token, 1.0 / 0.08);
+        let v_inv006 = f32x16::splat_t(token, 1.0 / 0.06);
 
-    let v_1e6 = f32x8::splat_t(token, 1e-6);
-    let v_030 = f32x8::splat_t(token, 0.30);
-    let v_sym_g2_d = f32x8::splat_t(token, sym_g2_d as f32);
-    let v_rg2_d = f32x8::splat_t(token, pb.rg2.1.0);
-    let v_rg2_c = f32x8::splat_t(token, pb.rg2.1.1);
-    let v_inv006 = f32x8::splat_t(token, 1.0 / 0.06);
+        if plan.v26_l2_sat_hue || plan.v26_l2_softpeak {
+            let ra = f32x16::load_t(token, &ra2_l);
+            let rb = f32x16::load_t(token, &rb2_l);
+            let da = f32x16::load_t(token, &da2_l);
+            let db = f32x16::load_t(token, &db2_l);
 
-    for chunk in 0..2usize {
-        let base = chunk * 8;
-        let ra = f32x8::load_t(token, ra2_l[base..base + 8].try_into().unwrap());
-        let rb = f32x8::load_t(token, rb2_l[base..base + 8].try_into().unwrap());
-        let da = f32x8::load_t(token, da2_l[base..base + 8].try_into().unwrap());
-        let db = f32x8::load_t(token, db2_l[base..base + 8].try_into().unwrap());
+            if plan.v26_l2_sat_hue {
+                let sr = (ra * ra + rb * rb).sqrt();
+                let sd = (da * da + db * db).sqrt();
+                let sloss = (sr - sd).max(v16_zero) / (sr + v16_004);
+                let w_sat = sr / (sr + v16_004);
+                add_sum16_f64!(acc.ch_satloss_l2_s2, w_sat * sloss * sloss);
 
-        let sr = (ra * ra + rb * rb).sqrt();
-        let sd = (da * da + db * db).sqrt();
-        let sloss = (sr - sd).max(v_zero) / (sr + v_004);
-        let w_sat = sr / (sr + v_004);
-        acc.ch_satloss_l2_s2 += sum8_f64!(w_sat * sloss * sloss);
+                let smin = sr.min(sd);
+                let valid = smin.simd_gt(v_1e6);
+                let sr_s = f32x16::blend(valid, sr, v16_one);
+                let sd_s = f32x16::blend(valid, sd, v16_one);
+                let dx = ra / sr_s - da / sd_s;
+                let dy = rb / sr_s - db / sd_s;
+                let eh = (v16_025 * (dx * dx + dy * dy)).min(v16_one);
+                let w_h = smin / (smin + v16_004);
+                add_sum16_f64!(acc.ch_hue_l2_s2, f32x16::blend(valid, w_h * eh, v16_zero));
+            }
 
-        let smin = sr.min(sd);
-        let valid = smin.simd_gt(v_1e6);
-        let sr_s = f32x8::blend(valid, sr, v_one);
-        let sd_s = f32x8::blend(valid, sd, v_one);
-        let dx = ra / sr_s - da / sd_s;
-        let dy = rb / sr_s - db / sd_s;
-        let eh = (v_025 * (dx * dx + dy * dy)).min(v_one);
-        let w_h = smin / (smin + v_004);
-        acc.ch_hue_l2_s2 += sum8_f64!(f32x8::blend(valid, w_h * eh, v_zero));
+            if plan.v26_l2_softpeak {
+                let ea = ra - da;
+                let eb = rb - db;
+                let e_c2 = v_rg2_c * (ea * ea + eb * eb).sqrt();
+                let lc2 = (e_c2 * v_inv006).log1p::<V26_LOG1P>();
+                let lc2_2 = lc2 * lc2;
+                add_sum16_f64!(acc.softpeak_l2_c_s6, lc2_2 * lc2_2 * lc2_2);
+            }
+        }
 
-        let rh = f32x8::load_t(token, ry2_h[base..base + 8].try_into().unwrap());
-        let rv = f32x8::load_t(token, ry2_v[base..base + 8].try_into().unwrap());
-        let rd = f32x8::load_t(token, ry2_d[base..base + 8].try_into().unwrap());
-        let dh = f32x8::load_t(token, dy2_h[base..base + 8].try_into().unwrap());
-        let dv = f32x8::load_t(token, dy2_v[base..base + 8].try_into().unwrap());
-        let dd = f32x8::load_t(token, dy2_d[base..base + 8].try_into().unwrap());
+        if plan.v26_l2_gain || plan.v26_l2_coref || plan.v26_l2_softpeak {
+            let rh = f32x16::load_t(token, &ry2_h);
+            let rv = f32x16::load_t(token, &ry2_v);
+            let dh = f32x16::load_t(token, &dy2_h);
+            let dv = f32x16::load_t(token, &dy2_v);
+            let dgh = rh - dh;
+            let dgv = rv - dv;
 
-        let cr = (rh * rh + rv * rv + rd * rd).sqrt();
-        let cd = (dh * dh + dv * dv + dd * dd).sqrt();
-        let g2 = ((cd - cr).max(v_zero) / (cr + cd + v_004)) * cd.min(v_030) * v_sym_g2_d;
-        let g2_2 = g2 * g2;
-        acc.gain_l2_iso_s4 += sum8_f64!(g2_2 * g2_2);
+            if plan.v26_l2_coref {
+                let eh_m = v_rg2_d * dgh;
+                let ev_m = v_rg2_d * dgv;
+                add_sum16_f64!(acc.coref_l2_h_s2, eh_m * eh_m);
+                add_sum16_f64!(acc.coref_l2_v_s2, ev_m * ev_m);
+            }
 
-        let dgh = rh - dh;
-        let dgv = rv - dv;
-        let eh_m = v_rg2_d * dgh;
-        let ev_m = v_rg2_d * dgv;
-        acc.coref_l2_h_s2 += sum8_f64!(eh_m * eh_m);
-        acc.coref_l2_v_s2 += sum8_f64!(ev_m * ev_m);
-
-        let e_y2 = v_rg2_d * (dgh.abs() + dgv.abs() + (rd - dd).abs()) * v_inv3;
-        let ly2 = (e_y2 * v_inv008).log1p::<V26_LOG1P>();
-        let ly2_2 = ly2 * ly2;
-        acc.softpeak_l2_y_s6 += sum8_f64!(ly2_2 * ly2_2 * ly2_2);
-
-        let ea = ra - da;
-        let eb = rb - db;
-        let e_c2 = v_rg2_c * (ea * ea + eb * eb).sqrt();
-        let lc2 = (e_c2 * v_inv006).log1p::<V26_LOG1P>();
-        let lc2_2 = lc2 * lc2;
-        acc.softpeak_l2_c_s6 += sum8_f64!(lc2_2 * lc2_2 * lc2_2);
+            if plan.v26_l2_gain || plan.v26_l2_softpeak {
+                let rd = f32x16::load_t(token, &ry2_d);
+                let dd = f32x16::load_t(token, &dy2_d);
+                if plan.v26_l2_gain {
+                    let cr = (rh * rh + rv * rv + rd * rd).sqrt();
+                    let cd = (dh * dh + dv * dv + dd * dd).sqrt();
+                    let g2 = ((cd - cr).max(v16_zero) / (cr + cd + v16_004))
+                        * cd.min(v_030)
+                        * v_sym_g2_d;
+                    let g2_2 = g2 * g2;
+                    add_sum16_f64!(acc.gain_l2_iso_s4, g2_2 * g2_2);
+                }
+                if plan.v26_l2_softpeak {
+                    let e_y2 = v_rg2_d * (dgh.abs() + dgv.abs() + (rd - dd).abs()) * v_inv3;
+                    let ly2 = (e_y2 * v_inv008).log1p::<V26_LOG1P>();
+                    let ly2_2 = ly2 * ly2;
+                    add_sum16_f64!(acc.softpeak_l2_y_s6, ly2_2 * ly2_2 * ly2_2);
+                }
+            }
+        }
     }
 
     if let Some(planes) = planes_out {
+        planes.ry1_l = pb.ry1_l;
         planes.ry1_h = ry1_h;
+        planes.ry1_v = pb.ry1_h;
         planes.ry1_d = ry1_d;
-        planes.dy1_l = dy1_l;
+        planes.dy1_l = *dy1_l;
         planes.dy1_h = dy1_h;
-        planes.dy1_v = dy1_v;
+        planes.dy1_v = *dy1_v;
         planes.dy1_d = dy1_d;
         planes.ry2_l = ry2_l;
         planes.ry2_h = ry2_h;
@@ -1157,7 +1856,6 @@ fn eval_block16_v26_extra_impl(
         planes.dy2_v = dy2_v;
         planes.dy2_d = dy2_d;
     }
-    acc
 }
 
 /// Evaluate all 21 coarse (`L2` Fsim gmPcw + `L3` + `L4` + `L5`) `CleanCore v2.6` features and
@@ -1165,12 +1863,7 @@ fn eval_block16_v26_extra_impl(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_v26_extra_into_out(
     blk: &V26BlockAcc,
-    ry_l2: &[f32],
-    dy_l2: &[f32],
-    r_pc_l2: &[f32],
-    d_pc_l2: &[f32],
-    w_l2: usize,
-    h_l2: usize,
+    fsim_l2_gm_pcw: f32,
     ry3_l: &[f32],
     ry3_h: &[f32],
     ry3_v: &[f32],
@@ -1200,60 +1893,13 @@ pub(crate) fn write_v26_extra_into_out(
     w4: usize,
     h4: usize,
     out: &mut [f32; D_CLEAN_V26],
+    plan: ModelExecPlan,
     pulse: Option<&dyn how_far::Pulse>,
 ) -> crate::c::error::ZensimCResult<()> {
     let nb = blk.n_blocks.max(1) as f64;
     let l2 = |s: f64, cnt: f64| (s.max(0.0) / cnt.max(1.0)).sqrt() as f32;
     let l4 = |s: f64, cnt: f64| (s.max(0.0) / cnt.max(1.0)).sqrt().sqrt() as f32;
     let l6 = |s: f64, cnt: f64| (s.max(0.0) / cnt.max(1.0)).powf(1.0 / 6.0) as f32;
-
-    // --- 1. L2 matched-denominator Fsim gmPcw (col 183) ---
-    let fsim_l2_gm_pcw = if w_l2 >= 3 && h_l2 >= 3 {
-        const SCHARR_NORM: f32 = 1.0 / 16.0;
-        const FSIM_T_G: f32 = 0.0020;
-        let mut num = 0.0f64;
-        let mut den = 0.0f64;
-        for y in 0..h_l2 {
-            if y & 31 == 0 {
-                crate::c::error::check_pulse(pulse)?;
-            }
-            let ym = y.saturating_sub(1) * w_l2;
-            let r0 = y * w_l2;
-            let yp = (y + 1).min(h_l2 - 1) * w_l2;
-            for x in 0..w_l2 {
-                let xm = x.saturating_sub(1);
-                let xp = (x + 1).min(w_l2 - 1);
-                let r_gx = (3.0 * (ry_l2[ym + xp] - ry_l2[ym + xm])
-                    + 10.0 * (ry_l2[r0 + xp] - ry_l2[r0 + xm])
-                    + 3.0 * (ry_l2[yp + xp] - ry_l2[yp + xm]))
-                    * SCHARR_NORM;
-                let r_gy = (3.0 * (ry_l2[yp + xm] - ry_l2[ym + xm])
-                    + 10.0 * (ry_l2[yp + x] - ry_l2[ym + x])
-                    + 3.0 * (ry_l2[yp + xp] - ry_l2[ym + xp]))
-                    * SCHARR_NORM;
-                let d_gx = (3.0 * (dy_l2[ym + xp] - dy_l2[ym + xm])
-                    + 10.0 * (dy_l2[r0 + xp] - dy_l2[r0 + xm])
-                    + 3.0 * (dy_l2[yp + xp] - dy_l2[yp + xm]))
-                    * SCHARR_NORM;
-                let d_gy = (3.0 * (dy_l2[yp + xm] - dy_l2[ym + xm])
-                    + 10.0 * (dy_l2[yp + x] - dy_l2[ym + x])
-                    + 3.0 * (dy_l2[yp + xp] - dy_l2[ym + xp]))
-                    * SCHARR_NORM;
-                let r2 = r_gx * r_gx + r_gy * r_gy;
-                let d2 = d_gx * d_gx + d_gy * d_gy;
-                let mr = r2.sqrt();
-                let md = d2.sqrt();
-                let fg_m = (((mr - md) * (mr - md)) / (r2 + d2 + FSIM_T_G)).clamp(0.0, 1.0) as f64;
-                let idx = r0 + x;
-                let w_pc = 0.05 + 0.95 * (r_pc_l2[idx].max(d_pc_l2[idx]) as f64);
-                num += fg_m * w_pc;
-                den += w_pc;
-            }
-        }
-        if den > 1e-12 { (num / den) as f32 } else { 0.0 }
-    } else {
-        0.0
-    };
 
     // --- 2. L3 coarse v2.6 features ---
     let n3 = (w3 * h3).max(1);
@@ -1324,15 +1970,19 @@ pub(crate) fn write_v26_extra_into_out(
                 let gd_max = rg.1.0.max(dg.1.0) as f64;
                 let sym_gd = rg_d.min(dg.1.0 as f64);
 
-                let (ds3, cb3) = mad_lo_moments_16_scalar(&rl, &dl);
-                mad3_dsig2 += ds3 * ds3;
-                let cb3_2 = cb3 * cb3;
-                mad3_comb4 += cb3_2 * cb3_2;
+                if plan.coarse_l3_v26_madlo {
+                    let (ds3, cb3) = mad_lo_moments_16_scalar(&rl, &dl);
+                    mad3_dsig2 += ds3 * ds3;
+                    let cb3_2 = cb3 * cb3;
+                    mad3_comb4 += cb3_2 * cb3_2;
+                }
 
-                let (w1_3, shp_3) = swd_16_w1_and_shape(&rl, &dl);
-                swd3_w1_2 += w1_3 * w1_3;
-                let shp3_2 = shp_3 * shp_3;
-                swd3_shp4 += shp3_2 * shp3_2;
+                if plan.coarse_l3_v26_swd {
+                    let (w1_3, shp_3) = swd_16_w1_and_shape(&rl, &dl);
+                    swd3_w1_2 += w1_3 * w1_3;
+                    let shp3_2 = shp_3 * shp_3;
+                    swd3_shp4 += shp3_2 * shp3_2;
+                }
 
                 let (ch, _) = tile_scov_16_simd(&rh, &dh, SCOV_LUMA_EPS);
                 let (cv, _) = tile_scov_16_simd(&rv, &dv, SCOV_LUMA_EPS);
@@ -1342,26 +1992,32 @@ pub(crate) fn write_v26_extra_into_out(
                 for i in 0..16 {
                     let erh = rh[i] as f64;
                     let erv = rv[i] as f64;
-                    let erd = rd[i] as f64;
                     let edh = dh[i] as f64;
                     let edv = dv[i] as f64;
-                    let edd = dd[i] as f64;
-
-                    let cr = (erh * erh + erv * erv + erd * erd).sqrt();
-                    let cd = (edh * edh + edv * edv + edd * edd).sqrt();
-                    let g3 = ((cd - cr).max(0.0) / (cr + cd + 0.04)) * cd.min(0.30) * sym_gd;
-                    let g3_2 = g3 * g3;
-                    gain3_iso_s4 += g3_2 * g3_2;
 
                     let mh = rg_d * (erh - edh);
                     let mv = rg_d * (erv - edv);
                     coref3_h_s2 += mh * mh;
                     coref3_v_s2 += mv * mv;
 
-                    let e_y3 = rg_d
-                        * ((erh - edh).abs() + (erv - edv).abs() + (erd - edd).abs())
-                        * (1.0 / 3.0);
-                    softpeak3_y_s6 += pow6((e_y3 / 0.08).ln_1p());
+                    if plan.coarse_l3_v26_gain || plan.coarse_l3_v26_softpeak {
+                        let erd = rd[i] as f64;
+                        let edd = dd[i] as f64;
+                        if plan.coarse_l3_v26_gain {
+                            let cr = (erh * erh + erv * erv + erd * erd).sqrt();
+                            let cd = (edh * edh + edv * edv + edd * edd).sqrt();
+                            let g3 =
+                                ((cd - cr).max(0.0) / (cr + cd + 0.04)) * cd.min(0.30) * sym_gd;
+                            let g3_2 = g3 * g3;
+                            gain3_iso_s4 += g3_2 * g3_2;
+                        }
+                        if plan.coarse_l3_v26_softpeak {
+                            let e_y3 = rg_d
+                                * ((erh - edh).abs() + (erv - edv).abs() + (erd - edd).abs())
+                                * (1.0 / 3.0);
+                            softpeak3_y_s6 += pow6((e_y3 / 0.08).ln_1p());
+                        }
+                    }
                 }
             }
         }
@@ -1392,8 +2048,10 @@ pub(crate) fn write_v26_extra_into_out(
                 let dg = tile_coact_gains_simd(&dh, &dv, &dd, &dl);
                 let gd_max = rg.1.0.max(dg.1.0) as f64;
 
-                let (w1_4, _) = swd_16_w1_and_shape(&rl, &dl);
-                swd4_w1_2 += w1_4 * w1_4;
+                if plan.coarse_l4_v26_swd {
+                    let (w1_4, _) = swd_16_w1_and_shape(&rl, &dl);
+                    swd4_w1_2 += w1_4 * w1_4;
+                }
                 let (ch, _) = tile_scov_16_simd(&rh, &dh, SCOV_LUMA_EPS);
                 let (cv, _) = tile_scov_16_simd(&rv, &dv, SCOV_LUMA_EPS);
                 scov4_h_l1 += ch as f64 * gd_max;
@@ -1408,7 +2066,7 @@ pub(crate) fn write_v26_extra_into_out(
     let mut ch5_a_s2 = 0.0f64;
     let mut ch5_b_s2 = 0.0f64;
     let mut n_pix5 = 1.0f64;
-    if w4 >= 2 && h4 >= 2 {
+    if plan.coarse_l5 && w4 >= 2 && h4 >= 2 {
         crate::c::error::check_pulse(pulse)?;
         let (w5, h5, ry5_l, ry5_h, ry5_v, ry5_d) = haar2d_plane(ry4_l, w4, h4, pulse)?;
         let (_, _, dy5_l, dy5_h, dy5_v, dy5_d) = haar2d_plane(dy4_l, w4, h4, pulse)?;

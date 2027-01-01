@@ -540,6 +540,251 @@ impl CleanCoreHead {
     }
 }
 
+/// Fine-grained internal execution plan derived from non-zero weights in a [`ZensimCModel`].
+///
+/// Every flag gates an independent, self-contained feature subgroup whose columns have zero
+/// weight in the model, yielding 0-ULP bit-exact scores while skipping dead feature math.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ModelExecPlan {
+    // 16×16 base block (`eval_block16_prepared_impl`)
+    pub(crate) base_l0_ych: bool,
+    pub(crate) swd_l0: bool,
+    pub(crate) base_l1_ych: bool,
+    pub(crate) ss_l1: bool,
+    pub(crate) coref_l1: bool,
+    pub(crate) scov_l1_l: bool,
+    pub(crate) scov_l1_hv: bool,
+    pub(crate) scov_l1_d: bool,
+    pub(crate) corr_env_l1: bool,
+    pub(crate) ch_l1_cr4: bool,
+    pub(crate) mad_l1_base: bool,
+    pub(crate) asym_l1_base: bool,
+    pub(crate) asym_l1_v25: bool,
+    pub(crate) act_l1: bool,
+    pub(crate) swd_l1: bool,
+    pub(crate) base_l2_y: bool,
+    pub(crate) ss_l2: bool,
+    pub(crate) coref_l2: bool,
+    pub(crate) scov_l2: bool,
+    pub(crate) corr_env_l2: bool,
+    pub(crate) ch_l2_cr: bool,
+    pub(crate) mad_l2_base: bool,
+    pub(crate) asym_l2_base: bool,
+    pub(crate) asym_l2_v25: bool,
+    pub(crate) act_l2: bool,
+    pub(crate) flat_l2: bool,
+    pub(crate) v25_l3_l4: bool,
+    pub(crate) p8_tex: bool,
+    // 16×16 v2.6 block extras (`eval_block16_v26_extra_impl`)
+    pub(crate) v26_block: bool,
+    pub(crate) v26_l0_grad: bool,
+    pub(crate) v26_l0_lap: bool,
+    pub(crate) v26_l0_madlo: bool,
+    pub(crate) v26_l1_sat: bool,
+    pub(crate) v26_l1_gain_act: bool,
+    pub(crate) v26_l1_fsim: bool,
+    pub(crate) v26_l1_softpeak: bool,
+    pub(crate) v26_l2_swd: bool,
+    pub(crate) v26_l2_sat_hue: bool,
+    pub(crate) v26_l2_gain: bool,
+    pub(crate) v26_l2_coref: bool,
+    pub(crate) v26_l2_softpeak: bool,
+    // MAD bands: bit 0..3 = MadHi L0..L3, bit 4..5 = MadLo L1..L2
+    pub(crate) mad_mask: u8,
+    // Coarse v2.6 flags
+    pub(crate) coarse_l3_v26_madlo: bool,
+    pub(crate) coarse_l3_v26_swd: bool,
+    pub(crate) coarse_l3_v26_gain: bool,
+    pub(crate) coarse_l3_v26_softpeak: bool,
+    pub(crate) coarse_l4_v26_swd: bool,
+    pub(crate) coarse_l5: bool,
+    // Context
+    pub(crate) need_ref_ctx: bool,
+}
+
+impl ModelExecPlan {
+    pub(crate) const FULL: Self = Self {
+        base_l0_ych: true,
+        swd_l0: true,
+        base_l1_ych: true,
+        ss_l1: true,
+        coref_l1: true,
+        scov_l1_l: true,
+        scov_l1_hv: true,
+        scov_l1_d: true,
+        corr_env_l1: true,
+        ch_l1_cr4: true,
+        mad_l1_base: true,
+        asym_l1_base: true,
+        asym_l1_v25: true,
+        act_l1: true,
+        swd_l1: true,
+        base_l2_y: true,
+        ss_l2: true,
+        coref_l2: true,
+        scov_l2: true,
+        corr_env_l2: true,
+        ch_l2_cr: true,
+        mad_l2_base: true,
+        asym_l2_base: true,
+        asym_l2_v25: true,
+        act_l2: true,
+        flat_l2: true,
+        v25_l3_l4: true,
+        p8_tex: true,
+        v26_block: true,
+        v26_l0_grad: true,
+        v26_l0_lap: true,
+        v26_l0_madlo: true,
+        v26_l1_sat: true,
+        v26_l1_gain_act: true,
+        v26_l1_fsim: true,
+        v26_l1_softpeak: true,
+        v26_l2_swd: true,
+        v26_l2_sat_hue: true,
+        v26_l2_gain: true,
+        v26_l2_coref: true,
+        v26_l2_softpeak: true,
+        mad_mask: 0x3f,
+        coarse_l3_v26_madlo: true,
+        coarse_l3_v26_swd: true,
+        coarse_l3_v26_gain: true,
+        coarse_l3_v26_softpeak: true,
+        coarse_l4_v26_swd: true,
+        coarse_l5: true,
+        need_ref_ctx: true,
+    };
+
+    #[inline]
+    pub(crate) const fn with_v25_disabled(mut self) -> Self {
+        self.asym_l1_v25 = false;
+        self.act_l1 = false;
+        self.asym_l2_v25 = false;
+        self.act_l2 = false;
+        self.flat_l2 = false;
+        self.v25_l3_l4 = false;
+        self.p8_tex = false;
+        self
+    }
+
+    #[inline]
+    pub(crate) const fn with_map_requirements(mut self) -> Self {
+        self.scov_l1_l = true;
+        self.scov_l1_hv = true;
+        self.scov_l1_d = true;
+        self.scov_l2 = true;
+        self
+    }
+
+    /// True iff `MadHi L1/L2` or `MadLo L1/L2` need `Block16MadPlanes`.
+    #[inline]
+    pub(crate) const fn mad_needs_l1_l2_planes(self) -> bool {
+        (self.mad_mask & 0b11_0110) != 0
+    }
+
+    fn from_active<F: Fn(usize) -> bool>(col_active: F, need_ref_ctx: bool) -> Self {
+        let any_of = |cols: &[usize]| cols.iter().copied().any(&col_active);
+        let any_range = |mut r: core::ops::Range<usize>| r.any(&col_active);
+
+        let v26_l0_grad = any_of(&[164, 165, 187, 192]);
+        let v26_l0_lap = col_active(186);
+        let v26_l0_madlo = any_of(&[172, 173]);
+        let v26_l1_sat = col_active(168);
+        let v26_l1_gain_act = any_of(&[188, 189, 193]);
+        let v26_l1_fsim = any_of(&[184, 185]);
+        let v26_l1_softpeak = col_active(206);
+        let v26_l2_swd = any_of(&[176, 177, 181, 182]);
+        let v26_l2_sat_hue = any_of(&[169, 171]);
+        let v26_l2_gain = col_active(190);
+        let v26_l2_coref = any_of(&[194, 195]);
+        let v26_l2_softpeak = any_of(&[207, 209]);
+        let v26_block = v26_l0_grad
+            || v26_l0_lap
+            || v26_l0_madlo
+            || v26_l1_sat
+            || v26_l1_gain_act
+            || v26_l1_fsim
+            || v26_l1_softpeak
+            || v26_l2_swd
+            || v26_l2_sat_hue
+            || v26_l2_gain
+            || v26_l2_coref
+            || v26_l2_softpeak;
+
+        let mut mad_mask = 0u8;
+        if any_range(210..214) {
+            mad_mask |= 1 << 0;
+        }
+        if any_range(214..218) {
+            mad_mask |= 1 << 1;
+        }
+        if any_range(218..222) {
+            mad_mask |= 1 << 2;
+        }
+        if any_range(222..226) {
+            mad_mask |= 1 << 3;
+        }
+        if any_range(226..230) {
+            mad_mask |= 1 << 4;
+        }
+        if any_range(230..234) {
+            mad_mask |= 1 << 5;
+        }
+
+        Self {
+            base_l0_ych: any_of(&[0, 1, 49, 50]),
+            swd_l0: col_active(59),
+            base_l1_ych: any_of(&[2, 51, 52]),
+            ss_l1: any_of(&[43, 44]),
+            coref_l1: any_range(7..15),
+            scov_l1_l: any_range(23..26),
+            scov_l1_hv: any_range(26..30),
+            scov_l1_d: any_of(&[30, 31]),
+            corr_env_l1: any_of(&[39, 41]),
+            ch_l1_cr4: col_active(53),
+            mad_l1_base: any_of(&[63, 64]),
+            asym_l1_base: any_of(&[120, 121]),
+            asym_l1_v25: any_range(144..149),
+            act_l1: any_of(&[126, 127]),
+            swd_l1: any_range(60..63),
+            base_l2_y: col_active(3),
+            ss_l2: any_of(&[45, 46]),
+            coref_l2: any_range(15..23),
+            scov_l2: any_range(32..39),
+            corr_env_l2: any_of(&[40, 42]),
+            ch_l2_cr: any_of(&[54, 55]),
+            mad_l2_base: col_active(65),
+            asym_l2_base: any_of(&[122, 123]),
+            asym_l2_v25: any_range(149..152),
+            act_l2: any_range(128..131),
+            flat_l2: any_range(137..140),
+            v25_l3_l4: any_range(131..137) || any_range(140..144) || any_of(&[152, 153, 163]),
+            p8_tex: col_active(162),
+            v26_block,
+            v26_l0_grad,
+            v26_l0_lap,
+            v26_l0_madlo,
+            v26_l1_sat,
+            v26_l1_gain_act,
+            v26_l1_fsim,
+            v26_l1_softpeak,
+            v26_l2_swd,
+            v26_l2_sat_hue,
+            v26_l2_gain,
+            v26_l2_coref,
+            v26_l2_softpeak,
+            mad_mask,
+            coarse_l3_v26_madlo: any_of(&[174, 175]),
+            coarse_l3_v26_swd: any_of(&[178, 179]),
+            coarse_l3_v26_gain: col_active(191),
+            coarse_l3_v26_softpeak: col_active(208),
+            coarse_l4_v26_swd: col_active(180),
+            coarse_l5: any_range(202..206),
+            need_ref_ctx,
+        }
+    }
+}
+
 /// Loaded `ZensimC` (`D = 234`, full-frame or strict zero-halo `16×16` RDO subset)
 /// perceptual scoring model (single head or `EnsK` convex ensemble of heads).
 #[derive(Clone, Debug)]
@@ -550,6 +795,7 @@ pub struct ZensimCModel {
     color_space: CleanCoreColorSpace,
     l2_kernel: CleanCoreL2Kernel,
     feature_mask: ZensimCFeatureMask,
+    exec_plan: ModelExecPlan,
     members: Vec<CleanCoreHead>,
     member_weights: Vec<f64>,
     fingerprint: u64,
@@ -797,6 +1043,8 @@ impl ZensimCModel {
             }
             ZensimCFeatureMask::from_bits(bits)
         };
+        let need_ref_ctx = members.iter().any(|m| m.alpha_f1 > 0.0);
+        let exec_plan = ModelExecPlan::from_active(col_active, need_ref_ctx);
         if let Some(ref mv) = model_version {
             h ^= 0x6d76_0001;
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
@@ -817,6 +1065,7 @@ impl ZensimCModel {
             color_space,
             l2_kernel: CleanCoreL2Kernel::Haar2x2,
             feature_mask,
+            exec_plan,
             members,
             member_weights,
             fingerprint: h,
@@ -944,6 +1193,11 @@ impl ZensimCModel {
     #[must_use]
     pub const fn feature_mask(&self) -> ZensimCFeatureMask {
         self.feature_mask
+    }
+
+    #[must_use]
+    pub(crate) const fn exec_plan(&self) -> ModelExecPlan {
+        self.exec_plan
     }
 
     /// Combined Rust engine version, optional middle subset/sparse-mode ID (present only when

@@ -30,10 +30,7 @@ use crate::c::metric::{ZensimC, ZensimCEval};
 use crate::c::model::{ZensimCModel, ZensimCScaleKind};
 use crate::c::patch16::{Patch16Acc, StagedBlockUpdate, ZensimCPatch16Session};
 use crate::c::prepared::ZensimCPreparedRef;
-use crate::c::pyramid::{
-    extract_clean_core_v26_in_color_space_with_kernel,
-    extract_clean_core_v26_with_opt_map_in_color_space,
-};
+use crate::c::pyramid::extract_clean_core_v26_with_opt_map_in_color_space;
 use crate::c::spatial_map::ZensimCMapWeights;
 
 fn effective_scaling_threads(max_threads: usize) -> u16 {
@@ -68,8 +65,24 @@ fn prep_memory_bounds(w: u32, h: u32, is_bin4: bool) -> (u64, u64, u64) {
         .saturating_add(m3.saturating_mul(6))
         .saturating_add(m4.saturating_mul(6))
         .saturating_mul(4);
+    let mad_cache = w64
+        .div_ceil(8)
+        .saturating_mul(h64.div_ceil(8))
+        .saturating_mul(4)
+        .saturating_add(
+            w64.div_ceil(2)
+                .div_ceil(4)
+                .saturating_mul(h64.div_ceil(2).div_ceil(4))
+                .saturating_mul(12),
+        )
+        .saturating_add(
+            w64.div_ceil(4)
+                .div_ceil(4)
+                .saturating_mul(h64.div_ceil(4).div_ceil(4))
+                .saturating_mul(12),
+        );
     let ret_lo = blk_bytes.saturating_add(plane_bytes);
-    let ret_hi = ret_lo.saturating_add(16_384);
+    let ret_hi = ret_lo.saturating_add(mad_cache).saturating_add(16_384);
     let temp = m2
         .saturating_mul(if is_bin4 { 16 } else { 8 })
         .saturating_add(w64.saturating_mul(16).saturating_mul(20))
@@ -426,40 +439,21 @@ impl Metric for ZensimC {
 
         let mw = self.effective_map_weights();
         let pulse: Option<&dyn Pulse> = Some(opts.pulse());
-        let (score, map) = if !want_map {
-            let (feats26, ctx) = with_native_input(reference, r_dom, |rinp| {
-                with_native_input(candidate, c_dom, |cinp| {
-                    extract_clean_core_v26_in_color_space_with_kernel(
-                        rinp,
-                        cinp,
-                        self.color_space,
-                        self.model.l2_kernel_internal(),
-                        self.max_threads,
-                        pulse,
-                    )
-                    .map_err(map_zensimc_err)
-                })
-            })???;
-            let sc = (!opts.skip_scores())
-                .then(|| self.model.score_clean_v26_internal(&feats26, Some(&ctx)));
-            (sc, Vec::new())
-        } else {
-            let (_, _, sc, map) = with_native_input(reference, r_dom, |rinp| {
-                with_native_input(candidate, c_dom, |cinp| {
-                    extract_clean_core_v26_with_opt_map_in_color_space(
-                        rinp,
-                        cinp,
-                        self.color_space,
-                        &self.model,
-                        Some(mw),
-                        self.max_threads,
-                        pulse,
-                    )
-                    .map_err(map_zensimc_err)
-                })
-            })???;
-            ((!opts.skip_scores()).then_some(sc), map)
-        };
+        let (_, _, sc, map) = with_native_input(reference, r_dom, |rinp| {
+            with_native_input(candidate, c_dom, |cinp| {
+                extract_clean_core_v26_with_opt_map_in_color_space(
+                    rinp,
+                    cinp,
+                    self.color_space,
+                    &self.model,
+                    want_map.then_some(mw),
+                    self.max_threads,
+                    pulse,
+                )
+                .map_err(map_zensimc_err)
+            })
+        })???;
+        let score = (!opts.skip_scores()).then_some(sc);
 
         if let Some(s) = score
             && !s.is_finite()
@@ -549,11 +543,32 @@ impl PrepareReference for ZensimC {
         let r_dom = classify_frame_spec(&rspec)?;
         validate_active_f32_finite(reference, r_dom)?;
         let pulse: Option<&dyn Pulse> = Some(opts.pulse());
+        let plan = self.model.exec_plan();
+        let (swd0, swd1, p8) = if let Some(ref pm) = self.patch_model {
+            let pp = pm.exec_plan();
+            (
+                plan.swd_l0 || pp.swd_l0,
+                plan.swd_l1 || pp.swd_l1,
+                plan.p8_tex || pp.p8_tex,
+            )
+        } else {
+            (plan.swd_l0, plan.swd_l1, plan.p8_tex)
+        };
+        let need_mad_l0_theta = (!self.model.is_patch16() && (plan.mad_mask & (1 << 0)) != 0)
+            || (self.model.is_patch16()
+                && (self.model.mad_zh_mask() & crate::c::v26_mad::MAD_ZH_HI_L0) != 0);
+        let need_mad_lo_stats =
+            !self.model.is_patch16() && (plan.mad_mask & ((1 << 4) | (1 << 5))) != 0;
         let prep = with_native_input(reference, r_dom, |rinp| {
-            ZensimCPreparedRef::try_new_in_color_space_with_kernel(
+            ZensimCPreparedRef::try_new_in_color_space_with_kernel_and_flags(
                 rinp,
                 self.color_space,
                 self.model.l2_kernel_internal(),
+                swd0,
+                swd1,
+                p8,
+                need_mad_l0_theta,
+                need_mad_lo_stats,
                 pulse,
             )
             .map_err(map_zensimc_err)

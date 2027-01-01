@@ -4,17 +4,22 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::c::block_simd::{PreparedBlock16, eval_block16_prepared_with_opt_map_mode};
+use crate::c::block_simd::{
+    Block16L1Reuse, PreparedBlock16, eval_block16_prepared_into,
+    eval_block16_prepared_with_opt_map_mode,
+};
 use crate::c::color_space::CleanCoreColorSpace;
 use crate::c::error::{ZensimCError, ZensimCResult, check_pulse, try_vec_with_capacity};
 use crate::c::features::{D_CLEAN, D_PATCH16};
 use crate::c::input::{
     ImageInput, convert_rows_to_color_space, validate_image_finite, validate_image_input,
 };
+use crate::c::model::ModelExecPlan;
 use crate::c::prepared::ZensimCPreparedRef;
 use crate::c::pyramid::{StripeScratch, extract_block16_from_stripe};
 use crate::c::v26::{
-    D_CLEAN_V26, V26BlockAcc, eval_block16_v26_extra, eval_block16_v26_extra_only,
+    Block16MadPlanes, D_CLEAN_V26, V26BlockAcc, eval_block16_v26_extra,
+    eval_block16_v26_extra_into, eval_block16_v26_extra_only,
 };
 use crate::c::v26_mad::{MAD_ZH_NEEDS_PLANES, MadZhAcc};
 
@@ -433,6 +438,7 @@ impl Patch16Acc {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct Block16L2 {
     pub(crate) dy: [f32; 16],
     pub(crate) dy_h: [f32; 16],
@@ -501,6 +507,103 @@ fn build_reduction_tree(
     Ok((levels, total))
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(crate) fn eval_block16_sparse_into<
+    const V26B: bool,
+    const MAD_PLANES: bool,
+    const HAS_MAD: bool,
+>(
+    pb: &PreparedBlock16,
+    b_dy: &[f32; 256],
+    b_da: &[f32; 256],
+    b_db: &[f32; 256],
+    out_map_block: Option<(&mut [f32; 256], crate::c::block_simd::Block16MapCoeffs)>,
+    bw: usize,
+    bh: usize,
+    mad_zh_mask: u8,
+    l2_pair: bool,
+    precomp_l0_theta: Option<&[f32]>,
+    plan: ModelExecPlan,
+    acc: &mut Patch16Acc,
+    l1_buf: &mut Block16L1Reuse,
+    mp_buf: &mut Block16MadPlanes,
+) {
+    let need_l1 = V26B || MAD_PLANES;
+    eval_block16_prepared_into(
+        pb,
+        b_dy,
+        b_da,
+        b_db,
+        out_map_block,
+        plan,
+        acc,
+        if need_l1 { Some(l1_buf) } else { None },
+        None,
+    );
+    if MAD_PLANES {
+        if V26B {
+            eval_block16_v26_extra_into(
+                pb,
+                b_dy,
+                b_da,
+                b_db,
+                Some(l1_buf),
+                Some(mp_buf),
+                plan,
+                &mut acc.v26,
+            );
+        } else {
+            let mut tmp_v26 = V26BlockAcc::default();
+            eval_block16_v26_extra_into(
+                pb,
+                b_dy,
+                b_da,
+                b_db,
+                Some(l1_buf),
+                Some(mp_buf),
+                plan,
+                &mut tmp_v26,
+            );
+        }
+        acc.mad_zh.push_block16(
+            &pb.ry0,
+            b_dy,
+            Some(&*mp_buf),
+            bw,
+            bh,
+            mad_zh_mask,
+            l2_pair,
+            precomp_l0_theta,
+        );
+    } else {
+        if V26B {
+            eval_block16_v26_extra_into(
+                pb,
+                b_dy,
+                b_da,
+                b_db,
+                Some(l1_buf),
+                None,
+                plan,
+                &mut acc.v26,
+            );
+        }
+        if HAS_MAD {
+            acc.mad_zh.push_block16(
+                &pb.ry0,
+                b_dy,
+                None,
+                bw,
+                bh,
+                mad_zh_mask,
+                l2_pair,
+                precomp_l0_theta,
+            );
+        }
+    }
+}
+
 /// Const-generic zero-halo `16×16` block evaluator monomorphized over the executed sparse feature
 /// subset (`V25X`, `V26B`, `MAD_PLANES`, `HAS_MAD`) so dead branches are eliminated at compile time.
 #[allow(clippy::too_many_arguments)]
@@ -529,14 +632,14 @@ pub(crate) fn eval_block16_sparse_const<
             acc.v26 = v26;
         }
         acc.mad_zh
-            .push_block16(&pb.ry0, b_dy, Some(&mp), bw, bh, mad_zh_mask, l2_pair);
+            .push_block16(&pb.ry0, b_dy, Some(&mp), bw, bh, mad_zh_mask, l2_pair, None);
     } else {
         if V26B {
             acc.v26 = eval_block16_v26_extra_only(pb, b_dy, b_da, b_db);
         }
         if HAS_MAD {
             acc.mad_zh
-                .push_block16(&pb.ry0, b_dy, None, bw, bh, mad_zh_mask, l2_pair);
+                .push_block16(&pb.ry0, b_dy, None, bw, bh, mad_zh_mask, l2_pair, None);
         }
     }
     acc

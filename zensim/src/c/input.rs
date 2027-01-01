@@ -428,11 +428,14 @@ pub(crate) fn convert_rows_to_color_space(
                         }
                     }
                     _ => {
-                        for x in 0..w {
-                            lrs[x] = lut[src[x * 3] as usize];
-                            lgs[x] = lut[src[x * 3 + 1] as usize];
-                            lbs[x] = lut[src[x * 3 + 2] as usize];
-                        }
+                        color_space::convert_srgb_u8_slice(
+                            color_space,
+                            src,
+                            &mut out_y[dst..dst + w],
+                            &mut out_a[dst..dst + w],
+                            &mut out_b[dst..dst + w],
+                        );
+                        continue;
                     }
                 }
             }
@@ -476,9 +479,16 @@ pub(crate) fn convert_rows_to_color_space(
                 if !all_finite_f32(pr) || !all_finite_f32(pg) || !all_finite_f32(pb) {
                     return Err(whereat::at(ZensimCError::NonFiniteInput));
                 }
-                lrs.copy_from_slice(pr);
-                lgs.copy_from_slice(pg);
-                lbs.copy_from_slice(pb);
+                color_space::convert_lin709_slice(
+                    color_space,
+                    pr,
+                    pg,
+                    pb,
+                    &mut out_y[dst..dst + w],
+                    &mut out_a[dst..dst + w],
+                    &mut out_b[dst..dst + w],
+                );
+                continue;
             }
             ImageInput::Linear709RgbF32 {
                 rgb, stride_floats, ..

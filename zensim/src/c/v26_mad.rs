@@ -685,6 +685,232 @@ fn push_lo_level_impl(
     (sums, (ntw * nth) as u64)
 }
 
+#[attune(_*_t, +v4(cfg(avx512)), define(f32x8))]
+fn precompute_hi_l0_theta_impl(
+    token: Token,
+    r_plane: &[f32],
+    nw: usize,
+    nh: usize,
+    dst: &mut alloc::vec::Vec<f32>,
+) {
+    let ntw = nw.div_ceil(8);
+    let nth = nh.div_ceil(8);
+    let full_ty = nh / 8;
+    let full_tx = nw / 8;
+    let v_zero = f32x8::zero_t(token);
+    let v_sub = f32x8::splat_t(token, SUBNORMAL_FLUSH);
+    let v_fmax = f32x8::splat_t(token, f32::MAX);
+
+    macro_rules! san_v {
+        ($x:expr) => {{
+            let x = $x;
+            let ax = x.abs();
+            f32x8::blend(ax.simd_ge(v_sub) & ax.simd_le(v_fmax), x, v_zero)
+        }};
+    }
+
+    for ty in 0..nth {
+        let yb = ty * 8;
+        let interior_y = ty < full_ty;
+        for tx in 0..ntw {
+            let xb = tx * 8;
+            let theta_r = if interior_y && tx < full_tx {
+                let r0 = san_v!(f32x8::load_t(
+                    token,
+                    r_plane[yb * nw + xb..yb * nw + xb + 8].try_into().unwrap()
+                ));
+                let r1 = san_v!(f32x8::load_t(
+                    token,
+                    r_plane[(yb + 1) * nw + xb..(yb + 1) * nw + xb + 8]
+                        .try_into()
+                        .unwrap()
+                ));
+                let r2 = san_v!(f32x8::load_t(
+                    token,
+                    r_plane[(yb + 2) * nw + xb..(yb + 2) * nw + xb + 8]
+                        .try_into()
+                        .unwrap()
+                ));
+                let r3 = san_v!(f32x8::load_t(
+                    token,
+                    r_plane[(yb + 3) * nw + xb..(yb + 3) * nw + xb + 8]
+                        .try_into()
+                        .unwrap()
+                ));
+                let r4 = san_v!(f32x8::load_t(
+                    token,
+                    r_plane[(yb + 4) * nw + xb..(yb + 4) * nw + xb + 8]
+                        .try_into()
+                        .unwrap()
+                ));
+                let r5 = san_v!(f32x8::load_t(
+                    token,
+                    r_plane[(yb + 5) * nw + xb..(yb + 5) * nw + xb + 8]
+                        .try_into()
+                        .unwrap()
+                ));
+                let r6 = san_v!(f32x8::load_t(
+                    token,
+                    r_plane[(yb + 6) * nw + xb..(yb + 6) * nw + xb + 8]
+                        .try_into()
+                        .unwrap()
+                ));
+                let r7 = san_v!(f32x8::load_t(
+                    token,
+                    r_plane[(yb + 7) * nw + xb..(yb + 7) * nw + xb + 8]
+                        .try_into()
+                        .unwrap()
+                ));
+                let st = (r0 + r1 + r2 + r3).to_array();
+                let sq0 = st[0] + st[1] + st[2] + st[3];
+                let sq1 = st[4] + st[5] + st[6] + st[7];
+                let mu0 = sq0 * (1.0 / 16.0);
+                let mu1 = sq1 * (1.0 / 16.0);
+                let vmu_t = f32x8::from_array_t(token, [mu0, mu0, mu0, mu0, mu1, mu1, mu1, mu1]);
+                let z0 = r0 - vmu_t;
+                let z1 = r1 - vmu_t;
+                let z2 = r2 - vmu_t;
+                let z3 = r3 - vmu_t;
+                let vt = (z0 * z0 + z1 * z1 + z2 * z2 + z3 * z3).to_array();
+                let var0 = (vt[0] + vt[1] + vt[2] + vt[3]) * (1.0 / 16.0);
+                let var1 = (vt[4] + vt[5] + vt[6] + vt[7]) * (1.0 / 16.0);
+
+                let sb = (r4 + r5 + r6 + r7).to_array();
+                let sq2 = sb[0] + sb[1] + sb[2] + sb[3];
+                let sq3 = sb[4] + sb[5] + sb[6] + sb[7];
+                let mu2 = sq2 * (1.0 / 16.0);
+                let mu3 = sq3 * (1.0 / 16.0);
+                let vmu_b = f32x8::from_array_t(token, [mu2, mu2, mu2, mu2, mu3, mu3, mu3, mu3]);
+                let z4 = r4 - vmu_b;
+                let z5 = r5 - vmu_b;
+                let z6 = r6 - vmu_b;
+                let z7 = r7 - vmu_b;
+                let vb = (z4 * z4 + z5 * z5 + z6 * z6 + z7 * z7).to_array();
+                let var2 = (vb[0] + vb[1] + vb[2] + vb[3]) * (1.0 / 16.0);
+                let var3 = (vb[4] + vb[5] + vb[6] + vb[7]) * (1.0 / 16.0);
+
+                let sig_min = var0.min(var1).min(var2.min(var3)).max(0.0).sqrt();
+                let mu_r = ((sq0 + sq1 + sq2 + sq3) * (1.0 / 64.0)).max(MU_FLOOR);
+                sig_min.max(TAU_C * mu_r).max(THETA_FLOOR)
+            } else {
+                tile_theta_8x8_border(r_plane, nw, nh, xb, yb)
+            };
+            dst.push(theta_r);
+        }
+    }
+}
+
+pub(crate) fn precompute_hi_l0_theta(
+    r_plane: &[f32],
+    nw: usize,
+    nh: usize,
+    dst: &mut alloc::vec::Vec<f32>,
+) {
+    if nw == 0 || nh == 0 || r_plane.is_empty() {
+        return;
+    }
+    attuned!(
+        precompute_hi_l0_theta_impl(r_plane, nw, nh, dst),
+        [_v4(cfg(avx512)), _v3, _neon, _wasm128, _scalar]
+    );
+}
+
+#[attune(_*_t, +v4(cfg(avx512)), define(f32x16))]
+fn precompute_lo_r_stats_impl(
+    token: Token,
+    r_bh: &[f32],
+    r_bv: &[f32],
+    r_bd: &[f32],
+    nw: usize,
+    nh: usize,
+    dst: &mut alloc::vec::Vec<[f32; 3]>,
+) {
+    let ntw = nw.div_ceil(4);
+    let nth = nh.div_ceil(4);
+    let full_ty = nh / 4;
+    let full_tx = nw / 4;
+    let v_zero = f32x16::zero_t(token);
+    let v_sub = f32x16::splat_t(token, SUBNORMAL_FLUSH);
+    let v_fmax = f32x16::splat_t(token, f32::MAX);
+    let v_third = f32x16::splat_t(token, 1.0 / 3.0);
+
+    macro_rules! load_tile16 {
+        ($p:expr, $yb:expr, $xb:expr) => {{
+            let r0 = &$p[$yb * nw + $xb..$yb * nw + $xb + 4];
+            let r1 = &$p[($yb + 1) * nw + $xb..($yb + 1) * nw + $xb + 4];
+            let r2 = &$p[($yb + 2) * nw + $xb..($yb + 2) * nw + $xb + 4];
+            let r3 = &$p[($yb + 3) * nw + $xb..($yb + 3) * nw + $xb + 4];
+            let x = f32x16::from_array_t(
+                token,
+                [
+                    r0[0], r0[1], r0[2], r0[3], r1[0], r1[1], r1[2], r1[3], r2[0], r2[1], r2[2],
+                    r2[3], r3[0], r3[1], r3[2], r3[3],
+                ],
+            );
+            let ax = x.abs();
+            f32x16::blend(ax.simd_ge(v_sub) & ax.simd_le(v_fmax), x, v_zero)
+        }};
+    }
+
+    for ty in 0..nth {
+        let yb = ty * 4;
+        let interior_y = ty < full_ty;
+        for tx in 0..ntw {
+            let xb = tx * 4;
+            let rs = if interior_y && tx < full_tx {
+                let rh = load_tile16!(r_bh, yb, xb);
+                let rv = load_tile16!(r_bv, yb, xb);
+                let rd = load_tile16!(r_bd, yb, xb);
+                let e = ((rh * rh + rv * rv + rd * rd) * v_third).sqrt();
+                let mu = f32x16::splat_t(token, sum16_exact(e.to_array()) * (1.0 / 16.0));
+                let d = e - mu;
+                let d2 = d * d;
+                let m2 = sum16_exact(d2.to_array());
+                let m3 = sum16_exact((d2 * d).to_array());
+                let m4 = sum16_exact((d2 * d2).to_array());
+                let var = (m2 * (1.0 / 16.0)).max(0.0);
+                let sig = var.sqrt();
+                let v_stab = var + LO_EPS_V;
+                let s_stab = v_stab.sqrt();
+                let skew = ((m3 * (1.0 / 16.0)) / (s_stab * v_stab)).clamp(-4.0, 4.0);
+                let kurt = ((m4 * (1.0 / 16.0)) / (v_stab * v_stab)).clamp(0.0, 12.0);
+                [sig, skew, kurt]
+            } else {
+                let mut rv = [0.0f32; 16];
+                let mut k = 0usize;
+                for dy in 0..4 {
+                    let row = (yb + dy).min(nh - 1) * nw;
+                    for dx in 0..4 {
+                        let idx = row + (xb + dx).min(nw - 1);
+                        let (h, v, d) = (san(r_bh[idx]), san(r_bv[idx]), san(r_bd[idx]));
+                        rv[k] = ((h * h + v * v + d * d) * (1.0 / 3.0)).sqrt();
+                        k += 1;
+                    }
+                }
+                tile_lo_moments_scalar(&rv)
+            };
+            dst.push(rs);
+        }
+    }
+}
+
+pub(crate) fn precompute_lo_r_stats(
+    r_bh: &[f32],
+    r_bv: &[f32],
+    r_bd: &[f32],
+    nw: usize,
+    nh: usize,
+    dst: &mut alloc::vec::Vec<[f32; 3]>,
+) {
+    if nw == 0 || nh == 0 || r_bh.is_empty() {
+        return;
+    }
+    attuned!(
+        precompute_lo_r_stats_impl(r_bh, r_bv, r_bd, nw, nh, dst),
+        [_v4(cfg(avx512)), _v3, _neon, _wasm128, _scalar]
+    );
+}
+
 /// Zero-halo streaming accumulator for `MadVis` (`24` features: `16` HI + `8` LO),
 /// bit-exact between strip-streaming oneshot and warm prepared evaluation.
 #[derive(Clone, Default)]
@@ -871,9 +1097,17 @@ impl MadZhAcc {
     }
 
     #[inline]
-    fn push_hi(&mut self, lvl: usize, r: &[f32], d: &[f32], nw: usize, nh: usize) {
+    fn push_hi(
+        &mut self,
+        lvl: usize,
+        r: &[f32],
+        d: &[f32],
+        nw: usize,
+        nh: usize,
+        precomp_theta: Option<&[f32]>,
+    ) {
         let (s, cnt) = attuned!(
-            push_hi_level_impl(lvl, r, d, nw, nh, None),
+            push_hi_level_impl(lvl, r, d, nw, nh, precomp_theta),
             [_v4(cfg(avx512)), _v3, _neon, _wasm128, _scalar]
         );
         for k in 0..4 {
@@ -908,6 +1142,7 @@ impl MadZhAcc {
 
     /// Accumulate enabled zero-halo MAD bands for one `16×16` block with valid pixel extent
     /// `(bw, bh)` in `1..=16`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_block16(
         &mut self,
         ry0: &[f32; 256],
@@ -917,6 +1152,7 @@ impl MadZhAcc {
         bh: usize,
         mask: u8,
         l2_pair: bool,
+        precomp_l0_theta: Option<&[f32]>,
     ) {
         if mask == 0 || bw == 0 || bh == 0 {
             return;
@@ -924,13 +1160,13 @@ impl MadZhAcc {
         let interior = bw == 16 && bh == 16;
         if (mask & MAD_ZH_HI_L0) != 0 {
             if interior {
-                self.push_hi(0, ry0, dy0, 16, 16);
+                self.push_hi(0, ry0, dy0, 16, 16, precomp_l0_theta);
             } else {
                 let mut rb = [0.0f32; 256];
                 let mut db = [0.0f32; 256];
                 let n = pack_subplane(ry0, 16, bw, bh, &mut rb);
                 pack_subplane(dy0, 16, bw, bh, &mut db);
-                self.push_hi(0, &rb[..n], &db[..n], bw, bh);
+                self.push_hi(0, &rb[..n], &db[..n], bw, bh, precomp_l0_theta);
             }
         }
         let Some(mp) = mp else {
@@ -941,7 +1177,7 @@ impl MadZhAcc {
             let bh1 = bh.div_ceil(2);
             if interior {
                 if (mask & MAD_ZH_HI_L1) != 0 {
-                    self.push_hi(1, &mp.ry1_l, &mp.dy1_l, 8, 8);
+                    self.push_hi(1, &mp.ry1_l, &mp.dy1_l, 8, 8, None);
                 }
                 if (mask & MAD_ZH_LO_L1) != 0 {
                     self.push_lo(
@@ -954,7 +1190,7 @@ impl MadZhAcc {
                     let mut db = [0.0f32; 64];
                     let n = pack_subplane(&mp.ry1_l, 8, bw1, bh1, &mut rb);
                     pack_subplane(&mp.dy1_l, 8, bw1, bh1, &mut db);
-                    self.push_hi(1, &rb[..n], &db[..n], bw1, bh1);
+                    self.push_hi(1, &rb[..n], &db[..n], bw1, bh1, None);
                 }
                 if (mask & MAD_ZH_LO_L1) != 0 {
                     let mut rh = [0.0f32; 64];
@@ -1007,7 +1243,7 @@ impl MadZhAcc {
             }
             if interior {
                 if (mask & MAD_ZH_HI_L2) != 0 && !l2_simd {
-                    self.push_hi(2, &mp.ry2_l, &mp.dy2_l, 4, 4);
+                    self.push_hi(2, &mp.ry2_l, &mp.dy2_l, 4, 4, None);
                 }
                 if (mask & MAD_ZH_LO_L2) != 0 {
                     self.push_lo(
@@ -1020,7 +1256,7 @@ impl MadZhAcc {
                     let mut db = [0.0f32; 16];
                     let n = pack_subplane(&mp.ry2_l, 4, bw2, bh2, &mut rb);
                     pack_subplane(&mp.dy2_l, 4, bw2, bh2, &mut db);
-                    self.push_hi(2, &rb[..n], &db[..n], bw2, bh2);
+                    self.push_hi(2, &rb[..n], &db[..n], bw2, bh2, None);
                 }
                 if (mask & MAD_ZH_LO_L2) != 0 {
                     let mut rh = [0.0f32; 16];

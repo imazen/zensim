@@ -18,10 +18,7 @@ use crate::c::input::PixelFrame;
 use crate::c::model::ZensimCScaleKind;
 use crate::c::model::{ZensimCModel, ZensimCPreset, ZensimCVersionId};
 use crate::c::prepared::ZensimCPreparedRef;
-use crate::c::pyramid::{
-    extract_clean_core_v26_in_color_space_with_kernel,
-    extract_clean_core_v26_with_opt_map_in_color_space,
-};
+use crate::c::pyramid::extract_clean_core_v26_with_opt_map_in_color_space;
 use crate::c::spatial_map::ZensimCMapWeights;
 
 /// Owned evaluation output from [`ZensimC`] (and, under `feature = "zenpsy"`,
@@ -393,15 +390,15 @@ impl ZensimC {
         distorted: PixelFrame<'_>,
         pulse: Option<&dyn how_far::Pulse>,
     ) -> ZensimCResult<f64> {
-        let (feats, ctx) = extract_clean_core_v26_in_color_space_with_kernel(
+        let (_, _, sc, _) = extract_clean_core_v26_with_opt_map_in_color_space(
             reference.as_input(),
             distorted.as_input(),
             self.color_space,
-            self.model.l2_kernel_internal(),
+            &self.model,
+            None,
             self.max_threads,
             pulse,
         )?;
-        let sc = self.model.score_clean_v26_internal(&feats, Some(&ctx));
         if !sc.is_finite() {
             return Err(whereat::at(ZensimCError::NonFiniteInput));
         }
@@ -438,10 +435,31 @@ impl ZensimC {
         reference: PixelFrame<'_>,
         pulse: Option<&dyn how_far::Pulse>,
     ) -> ZensimCResult<ZensimCPreparedRef> {
-        ZensimCPreparedRef::try_new_in_color_space_with_kernel(
+        let plan = self.model.exec_plan();
+        let (swd0, swd1, p8) = if let Some(ref pm) = self.patch_model {
+            let pp = pm.exec_plan();
+            (
+                plan.swd_l0 || pp.swd_l0,
+                plan.swd_l1 || pp.swd_l1,
+                plan.p8_tex || pp.p8_tex,
+            )
+        } else {
+            (plan.swd_l0, plan.swd_l1, plan.p8_tex)
+        };
+        let need_mad_l0_theta = (!self.model.is_patch16() && (plan.mad_mask & (1 << 0)) != 0)
+            || (self.model.is_patch16()
+                && (self.model.mad_zh_mask() & crate::c::v26_mad::MAD_ZH_HI_L0) != 0);
+        let need_mad_lo_stats =
+            !self.model.is_patch16() && (plan.mad_mask & ((1 << 4) | (1 << 5))) != 0;
+        ZensimCPreparedRef::try_new_in_color_space_with_kernel_and_flags(
             reference.as_input(),
             self.color_space,
             self.model.l2_kernel_internal(),
+            swd0,
+            swd1,
+            p8,
+            need_mad_l0_theta,
+            need_mad_lo_stats,
             pulse,
         )
     }
