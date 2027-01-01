@@ -1131,7 +1131,7 @@ fn resize_rgba(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
     {
         let config = zenresize::ResizeConfig::builder(sw, sh, dw, dh)
             .filter(zenresize::Filter::Triangle)
-            .format(zenresize::PixelDescriptor::RGBA8_SRGB)
+            .format(zenresize::PixelFormat::RGBA8_SRGB)
             .build();
         zenresize::Resizer::new(&config).resize(src)
     }
