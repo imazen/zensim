@@ -15,21 +15,27 @@ include = [
     "src/**/*.rs",
     "weights/rev7_mix_h128_2026-11-03.bin",
     "weights/zensim_b_d1_2026-11-28.bin",
+    "weights/zensim_c_quality_v1.bin",
+    "weights/zensim_c_rdo_v1.bin",
+    "weights/zensim_c_map_rdo_v1.bin",
 ]
 
 [package.metadata.docs.rs]
 all-features = true
 
 [features]
-default = ["avx512", "imgref", "threads"]
+default = ["avx512", "imgref", "threads", "c"]
 ## Opt in to the 0.1/0.2 linear profiles for score continuity.
 legacy-models = []
-avx512 = ["archmage/avx512", "magetypes/avx512"]
+avx512 = ["archmage/avx512", "magetypes/avx512", "magemath?/avx512"]
 ## Enable multi-threaded computation via rayon. Disable for wasm or single-threaded use.
 threads = ["dep:rayon"]
+## Enable Zensim-C (`zensim::c`) SDR+HDR perceptual metric, 1:1 diffmap, and zero-halo PatchSession.
+c = ["dep:magemath", "dep:whereat", "magetypes/w512"]
+## Enable custom JSON model loading (`ZensimC::from_json_str` / `ZensimCModel::from_json_str`).
+custom-models = ["c", "dep:serde", "dep:serde_json"]
 ## Exposes training/research API: ZensimConfig, score_from_features, WEIGHTS,
-## FEATURES_PER_SCALE. These items control metric internals (blur kernel, scale
-## count) whose outputs are incomparable with the default trained weights.
+## FEATURES_PER_SCALE, and (with `c`) `zensim::c::training` raw feature extractors.
 training = ["legacy-models"]
 ## Exposes classification API: classify(), ClassifiedResult, ErrorClassification,
 ## DeltaStats, AlphaStratifiedStats. Used by zensim-regress for regression testing.
@@ -48,8 +54,12 @@ zenpsy = ["dep:zenpsy-api"]
 archmage = { workspace = true }
 bytemuck = { workspace = true }
 magetypes = { workspace = true }
+magemath = { workspace = true, optional = true }
+whereat = { workspace = true, optional = true }
 libm = { workspace = true }
 rayon = { workspace = true, optional = true }
+serde = { version = "1.0.229", default-features = false, features = ["std", "derive"], optional = true }
+serde_json = { version = "1.0.151", default-features = false, features = ["std", "float_roundtrip"], optional = true }
 thiserror = { workspace = true }
 linear-srgb = { workspace = true }
 imgref = { workspace = true, optional = true }
@@ -82,7 +92,7 @@ too_many_arguments = "allow"
 
 [lints.rust.unexpected_cfgs]
 level = "warn"
-check-cfg = ['cfg(feature, values("training", "imgref", "classification", "zenpixels", "threads"))']
+check-cfg = ['cfg(feature, values("training", "imgref", "classification", "zenpixels", "threads", "zenpsy", "c", "custom-models"))']
 
 [[example]]
 name = "split_parity_check"

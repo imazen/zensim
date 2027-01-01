@@ -348,3 +348,23 @@ supported. B's `with_evaluation` lends its retained `WarmBScratch` map;
 the reference cache. Closed-form CPU and host-memory plans (`plan_resources`,
 `plan_prepare`, `plan_eval`, `plan_region`, `plan_patch_session`, `plan_patch`)
 cover cold, warm, region, and dual-slot staged patch operations.
+
+## Zensim-C (`zensim::c`)
+
+Enabled by default via the `c` feature, `zensim::c` provides a Pure safe-Rust
+unified SDR+HDR perceptual metric on a lower-is-better JND / distortion scale
+(`0.0` = identical, unbounded upper tail), a 1:1 masked spatial error density map
+(`zensimc.diffmap`, `mean(map) == score`), and a strict zero-halo `16×16`
+`PatchSession` / `StagedPatchSession` under `feature = "zenpsy"`.
+
+Weights are embedded as compact zero-dependency `ZSC1` binary payloads (optional
+custom JSON model loading lives behind `feature = "custom-models"`):
+
+| Preset | Pinned ID | Bake | SHA-256 | Map `ScoreScale` | Role |
+|---|---|---|---|---|---|
+| `ZensimCPreset::QualityV1` (`ZensimC::quality()`) | `quality-1` | `weights/zensim_c_quality_v1.bin` (`6,827 B`) | `02295e46f7ce29b01bf4632b1bafc01d13f14bf385beb867dc71a2e9ca2e22c6` | `PerceptualDistance` | Calibrated SDR+HDR JND scorer (`Bin4Grad4` L2) |
+| `ZensimCPreset::RdoV1` (`ZensimC::rdo()`) | `rdo-1` | `weights/zensim_c_rdo_v1.bin` (`6,445 B`) | `984d35b7d48563ed56c7e4cb87ee013c5520d1af0d2c69c1edf9b7f35106fcb9` | `PerceptualDistance` | Fast zero-halo `16×16` RDO core (`PatchSession` + `zenjpeg`/`zenwebp`/`zenav1`/`imi`) |
+| `ZensimCPreset::MapRdoV1` (`ZensimC::map_rdo()`) | `map-rdo-1` | `weights/zensim_c_map_rdo_v1.bin` (`9,347 B`) | `752f29dd674870dfce0090ecc155dfd6a8abde0a6038d6c9bcb8b53a79d6253f` | `LinearEnergy` | Full-frame spatial-map RDO core (`jxl-encoder` Lagrangian loop) |
+
+See [RDO_PROFILES.md](RDO_PROFILES.md) for the three-layer cross-codec RDO
+coupling and revision-safety contract.

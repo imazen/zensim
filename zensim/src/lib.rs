@@ -204,6 +204,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "c")]
+extern crate alloc;
+
 pub(crate) mod bake_metadata;
 mod blur;
 mod color;
@@ -295,5 +298,10 @@ pub(crate) const NUM_SCALES: usize = 4;
 /// Opt-in typed metric and warm-cache adapter for zenpsy-api.
 #[cfg(feature = "zenpsy")]
 pub mod zenpsy;
+
+/// Pure safe-Rust Zensim-C perceptual metric (`quality-1`, `rdo-1`, `map-rdo-1`),
+/// 1:1 masked spatial error density map, and exact zero-halo `16×16` `PatchSession`.
+#[cfg(feature = "c")]
+pub mod c;
 
 mod progress;
