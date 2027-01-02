@@ -1844,7 +1844,7 @@ fn extract_clean_core_patch16_cold(
 
             let mut patch = Patch16Acc::default();
             let mut ref_g = [0.0f64; 3];
-            let mut ref_ctx = v26::RefCtxAcc::default();
+            let ref_ctx = v26::RefCtxAcc::default();
             let (mut b_ry, mut b_ra, mut b_rb) = ([0.0f32; 256], [0.0f32; 256], [0.0f32; 256]);
             let (mut b_dy, mut b_da, mut b_db) = ([0.0f32; 256], [0.0f32; 256], [0.0f32; 256]);
             let mut b_map = [0.0f32; 256];
@@ -1875,7 +1875,6 @@ fn extract_clean_core_patch16_cold(
                             ref_g[0] += pb.ref_g[0];
                             ref_g[1] += pb.ref_g[1];
                             ref_g[2] += pb.ref_g[2];
-                            ref_ctx.add_block(&pb);
                         }
                         eval_block16_sparse_into::<$v26b, $mp, $hm>(
                             &pb,
@@ -2153,7 +2152,9 @@ fn extract_clean_core_v26_core_in_color_space(
                     ref_g[0] += pb.ref_g[0];
                     ref_g[1] += pb.ref_g[1];
                     ref_g[2] += pb.ref_g[2];
-                    ref_ctx.add_block(&pb);
+                    if plan.need_ref_ctx_extras {
+                        ref_ctx.add_block(&pb);
+                    }
                 }
 
                 eval_block16_prepared_into(

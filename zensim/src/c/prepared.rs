@@ -101,6 +101,7 @@ impl ZensimCPreparedRef {
             plan.p8_tex,
             need_mad_l0_theta,
             need_mad_lo_stats,
+            plan.need_ref_ctx_extras,
             pulse,
         )
     }
@@ -136,6 +137,7 @@ impl ZensimCPreparedRef {
             true,
             true,
             true,
+            true,
             pulse,
         )
     }
@@ -150,6 +152,7 @@ impl ZensimCPreparedRef {
         need_p8_std: bool,
         need_mad_l0_theta: bool,
         need_mad_lo_stats: bool,
+        need_ref_ctx_extras: bool,
         pulse: Option<&dyn how_far::Pulse>,
     ) -> ZensimCResult<Self> {
         check_pulse(pulse)?;
@@ -348,7 +351,9 @@ impl ZensimCPreparedRef {
                 stripe_ref_g[0] += pb.ref_g[0];
                 stripe_ref_g[1] += pb.ref_g[1];
                 stripe_ref_g[2] += pb.ref_g[2];
-                stripe_ref_ctx.add_block(&pb);
+                if need_ref_ctx_extras {
+                    stripe_ref_ctx.add_block(&pb);
+                }
                 blocks.push(pb);
             }
             if need_mad_lo_stats {
@@ -374,7 +379,9 @@ impl ZensimCPreparedRef {
             ref_g_tot[0] += stripe_ref_g[0];
             ref_g_tot[1] += stripe_ref_g[1];
             ref_g_tot[2] += stripe_ref_g[2];
-            ref_ctx_acc.merge(&stripe_ref_ctx);
+            if need_ref_ctx_extras {
+                ref_ctx_acc.merge(&stripe_ref_ctx);
+            }
         }
         let ref_f1 = ref_f1_from_g(ref_g_tot, n_blks as u64);
         let ref_ctx = ref_ctx_acc.finalize(ref_f1);

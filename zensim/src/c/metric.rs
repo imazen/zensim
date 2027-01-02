@@ -460,6 +460,7 @@ impl ZensimC {
             p8,
             need_mad_l0_theta,
             need_mad_lo_stats,
+            plan.need_ref_ctx_extras,
             pulse,
         )
     }

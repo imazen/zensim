@@ -600,6 +600,7 @@ pub(crate) struct ModelExecPlan {
     pub(crate) coarse_l5: bool,
     // Context
     pub(crate) need_ref_ctx: bool,
+    pub(crate) need_ref_ctx_extras: bool,
 }
 
 impl ModelExecPlan {
@@ -653,6 +654,7 @@ impl ModelExecPlan {
         coarse_l4_v26_swd: true,
         coarse_l5: true,
         need_ref_ctx: true,
+        need_ref_ctx_extras: true,
     };
 
     #[inline]
@@ -781,6 +783,7 @@ impl ModelExecPlan {
             coarse_l4_v26_swd: col_active(180),
             coarse_l5: any_range(202..206),
             need_ref_ctx,
+            need_ref_ctx_extras: false,
         }
     }
 }
