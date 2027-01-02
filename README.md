@@ -59,6 +59,7 @@ Enable `zenpsy` to score Zenpixels 0.6 frames through `zensim::zenpsy::ZenpsyMet
 |---|---|---|
 | `A` (`latest()`) | `zensim-a` | General purpose, the default: compression, noise, blur, colour and contrast changes |
 | `B` (`codec_target()`) | `zensim-b` | Fast codec-tuning dial: 2-moment luma + `2×2` Haar chroma with cached-reference candidate scoring |
+| `zensim::c` (`ZensimC`) | `quality-1` / `rdo-1` / `map-rdo-1` | Pure safe-Rust unified SDR+HDR JND metric (`0.0` = identical, lower is better), 1:1 masked diffmap, and zero-halo `16×16` `PatchSession` (`c` feature, on by default; see [docs/RDO_PROFILES.md](https://github.com/imazen/zensim/blob/main/docs/RDO_PROFILES.md)) |
 
 `A` uses a network constrained to be monotone in its multi-scale SSIM, edge,
 detail-loss and high-frequency damage features in XYB. `B` uses an ultra-fast

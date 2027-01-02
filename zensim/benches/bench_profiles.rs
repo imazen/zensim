@@ -4,6 +4,8 @@
 //! `compute_with_ref_and_diffmap_linear_planar`.
 
 use std::hint::black_box;
+#[cfg(feature = "c")]
+use zensim::c::{PixelFrame, ZensimC, ZensimCPreparedRef};
 use zensim::{DiffmapOptions, RgbSlice, Zensim, ZensimProfile, ZensimScratch};
 
 fn make_pair(w: usize, h: usize) -> (Vec<[u8; 3]>, Vec<[u8; 3]>) {
@@ -79,6 +81,25 @@ fn bench_cold_compute(suite: &mut zenbench::Suite) {
                         })
                     });
                 }
+                #[cfg(feature = "c")]
+                for &(cname, is_rdo) in &[("zensim-c-quality-1", false), ("zensim-c-rdo-1", true)] {
+                    let (src, dst) = make_pair(w, h);
+                    let src_u8: Vec<u8> = src.iter().flat_map(|p| *p).collect();
+                    let dst_u8: Vec<u8> = dst.iter().flat_map(|p| *p).collect();
+                    let max_threads = if parallel { 0 } else { 1 };
+                    let zc = if is_rdo {
+                        ZensimC::rdo().with_max_threads(max_threads)
+                    } else {
+                        ZensimC::quality().with_max_threads(max_threads)
+                    };
+                    group.bench(cname, move |b| {
+                        b.iter(|| {
+                            let rf = PixelFrame::srgb_u8(black_box(&src_u8), w, h).unwrap();
+                            let df = PixelFrame::srgb_u8(black_box(&dst_u8), w, h).unwrap();
+                            black_box(zc.score(rf, df, None).unwrap())
+                        })
+                    });
+                }
             });
         }
     }
@@ -107,6 +128,26 @@ fn bench_warm_ref_into(suite: &mut zenbench::Suite) {
                                     .unwrap()
                                     .score(),
                             )
+                        })
+                    });
+                }
+                #[cfg(feature = "c")]
+                for &(cname, is_rdo) in &[("zensim-c-quality-1", false), ("zensim-c-rdo-1", true)] {
+                    let (src, dst) = make_pair(w, h);
+                    let src_u8: Vec<u8> = src.iter().flat_map(|p| *p).collect();
+                    let dst_u8: Vec<u8> = dst.iter().flat_map(|p| *p).collect();
+                    let max_threads = if parallel { 0 } else { 1 };
+                    let zc = if is_rdo {
+                        ZensimC::rdo().with_max_threads(max_threads)
+                    } else {
+                        ZensimC::quality().with_max_threads(max_threads)
+                    };
+                    let rf = PixelFrame::srgb_u8(&src_u8, w, h).unwrap();
+                    let prep = ZensimCPreparedRef::try_new_for_model(rf, zc.model(), None).unwrap();
+                    group.bench(cname, move |b| {
+                        b.iter(|| {
+                            let df = PixelFrame::srgb_u8(black_box(&dst_u8), w, h).unwrap();
+                            black_box(prep.score(df, zc.model(), max_threads, None).unwrap())
                         })
                     });
                 }

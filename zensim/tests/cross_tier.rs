@@ -368,3 +368,76 @@ fn score_reproducibility_512x512() {
         }
     }
 }
+
+#[cfg(feature = "c")]
+#[test]
+fn zensim_c_bit_exact_across_all_simd_tiers() {
+    use zensim::c::{PixelFrame, ZensimC, ZensimCPreset};
+
+    let (w, h) = (73usize, 67usize);
+    let mut r_rgb = vec![0u8; w * h * 3];
+    let mut d_rgb = vec![0u8; w * h * 3];
+    let mut st = 0x9e37_79b9u32;
+    for y in 0..h {
+        for x in 0..w {
+            st ^= st << 13;
+            st ^= st >> 17;
+            st ^= st << 5;
+            let i = (y * w + x) * 3;
+            let rv = ((x * 255 / w) as u8).wrapping_add((st & 31) as u8);
+            let gv = ((y * 255 / h) as u8).wrapping_add(((st >> 5) & 31) as u8);
+            let bv = (((x ^ y) & 255) as u8).wrapping_add(((st >> 10) & 15) as u8);
+            r_rgb[i] = rv;
+            r_rgb[i + 1] = gv;
+            r_rgb[i + 2] = bv;
+            d_rgb[i] = rv.saturating_add(7);
+            d_rgb[i + 1] = gv.saturating_sub(5);
+            d_rgb[i + 2] = bv.saturating_add(3);
+        }
+    }
+    let rf = PixelFrame::srgb_u8(&r_rgb, w, h).unwrap();
+    let df = PixelFrame::srgb_u8(&d_rgb, w, h).unwrap();
+
+    let baselines: Vec<(ZensimCPreset, f64, Vec<f32>)> = ZensimCPreset::all()
+        .iter()
+        .map(|&p| {
+            let m = ZensimC::from_preset(p);
+            let (sc, map) = m.score_with_map(rf, df, None).unwrap();
+            (p, sc, map)
+        })
+        .collect();
+
+    let report = for_each_token_permutation(CompileTimePolicy::Warn, |perm| {
+        for (p, base_sc, base_map) in &baselines {
+            let m = ZensimC::from_preset(*p);
+            let (sc, map) = m.score_with_map(rf, df, None).unwrap();
+            assert_eq!(
+                sc.to_bits(),
+                base_sc.to_bits(),
+                "zensim::c {p:?} score mismatch at tier {perm:?}: {sc} vs {base_sc}"
+            );
+            assert_eq!(
+                map, *base_map,
+                "zensim::c {p:?} diffmap mismatch at tier {perm:?}"
+            );
+            let prep = m.prepare_reference(rf, None).unwrap();
+            let (sc_w, map_w) = prep
+                .score_with_map(df, m.model(), Some(m.resolved_map_weights()), 1, None)
+                .unwrap();
+            assert_eq!(
+                sc_w.to_bits(),
+                base_sc.to_bits(),
+                "zensim::c {p:?} warm score mismatch at tier {perm:?}"
+            );
+            assert_eq!(
+                map_w, *base_map,
+                "zensim::c {p:?} warm diffmap mismatch at tier {perm:?}"
+            );
+        }
+    });
+    if HAS_RUNTIME_TOKENS {
+        assert!(report.permutations_run >= 2);
+    } else {
+        assert_eq!(report.permutations_run, 1);
+    }
+}
