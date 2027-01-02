@@ -113,6 +113,49 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "training")]
+    #[test]
+    fn prepared_ref_for_model_ref_ctx_matches_full_constructor() {
+        use crate::c::input::PixelFrame;
+        use crate::c::model::ZensimCModel;
+
+        for (w, h) in [(128usize, 96usize), (97, 83)] {
+            let (r_buf, _) = make_synthetic_pair(w, h);
+            let r_in = ImageInput::U8 {
+                rgb: &r_buf,
+                w,
+                h,
+                color: ColorKind::SrgbU8,
+            };
+            let r_frame = PixelFrame::srgb_u8(&r_buf, w, h).unwrap();
+
+            let full = ZensimCPreparedRef::try_new(r_in, None).unwrap();
+            let expected = full.ref_ctx();
+            assert!(
+                expected[1..].iter().any(|&v| v > 0.0),
+                "expected non-zero ref_ctx extras on {w}x{h}: {expected:?}"
+            );
+
+            for (label, model) in [
+                ("quality-1", ZensimCModel::quality()),
+                ("rdo-1", ZensimCModel::rdo()),
+            ] {
+                let for_model =
+                    ZensimCPreparedRef::try_new_for_model(r_frame, &model, None).unwrap();
+                let got = for_model.ref_ctx();
+                for k in 0..crate::c::v26::D_REF_CTX {
+                    assert_eq!(
+                        got[k].to_bits(),
+                        expected[k].to_bits(),
+                        "{label} {w}x{h} ref_ctx[{k}] mismatch: got={} expected={}",
+                        got[k],
+                        expected[k]
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn v26_simd_matches_scalar_oracle_and_zero_identity() {
         let mut s = 0x5EED_CAFEu32;

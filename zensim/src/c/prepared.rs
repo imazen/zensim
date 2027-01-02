@@ -36,6 +36,8 @@ pub struct ZensimCPreparedRef {
     has_swd_l0: bool,
     has_swd_l1: bool,
     has_p8_std: bool,
+    #[cfg(feature = "training")]
+    has_ref_ctx_extras: bool,
     pub(crate) w: usize,
     pub(crate) h: usize,
     pub(crate) nbx: usize,
@@ -408,6 +410,8 @@ impl ZensimCPreparedRef {
             has_swd_l0: need_swd_l0,
             has_swd_l1: need_swd_l1,
             has_p8_std: need_p8_std,
+            #[cfg(feature = "training")]
+            has_ref_ctx_extras: need_ref_ctx_extras,
             w,
             h,
             nbx,
@@ -472,10 +476,26 @@ impl ZensimCPreparedRef {
     }
 
     /// 5-scalar reference-only context vector (requires `feature = "training"`).
+    ///
+    /// When this reference was built via [`Self::try_new_for_model`] (which skips eager
+    /// `ref_ctx[1..5]` accumulation during preparation), slots `1..5` are computed on demand
+    /// from the retained [`PreparedBlock16`] stripes with `0-ULP` parity against [`Self::try_new`].
     #[cfg(feature = "training")]
     #[must_use]
-    pub const fn ref_ctx(&self) -> [f64; D_REF_CTX] {
-        self.ref_ctx
+    pub fn ref_ctx(&self) -> [f64; D_REF_CTX] {
+        if self.has_ref_ctx_extras {
+            return self.ref_ctx;
+        }
+        let mut acc = v26::RefCtxAcc::default();
+        for by in 0..self.nby {
+            let mut stripe = v26::RefCtxAcc::default();
+            let row_base = by * self.nbx;
+            for bx in 0..self.nbx {
+                stripe.add_block(&self.blocks[row_base + bx]);
+            }
+            acc.merge(&stripe);
+        }
+        acc.finalize(self.ref_f1)
     }
 
     /// Retained heap memory in bytes across all cached reference blocks and coarse planes.
